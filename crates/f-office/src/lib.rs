@@ -69,7 +69,7 @@ pub mod docx {
     pub use f_office_docx::{
         ChartReason, Drawing, DrawingMlFeature, DrawingMlWarning, Feature, FontOutcome, FontRecord,
         GroupTransform, Limit, MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason,
-        SubstituteLayout, UnicodeBlock, ValuePlace, Warning,
+        SubstituteLayout, SvgWarning, UnicodeBlock, ValuePlace, Warning,
     };
     pub use f_office_fonts::ShapeFailure;
 }
@@ -304,6 +304,8 @@ pub struct Document {
     text_map: TextMap,
     revisions: Vec<Revision>,
     comments: Vec<CommentInfo>,
+    page_numbers: Vec<String>,
+    bookmark_pages: std::collections::BTreeMap<String, String>,
     fidelity: FidelityReport,
     fonts: FontDb,
 }
@@ -467,6 +469,21 @@ impl Document {
     #[must_use]
     pub fn page(&self, index: usize) -> Option<&Page> {
         self.pages().get(index)
+    }
+
+    /// The formatted page number text of the page at `index` (counted from 0), respecting section
+    /// restarts, page number formats, and chapter prefixes, or none past the last page.
+    #[must_use]
+    pub fn page_number(&self, index: usize) -> Option<&str> {
+        self.page_numbers.get(index).map(String::as_str)
+    }
+
+    pub(crate) fn page_numbers(&self) -> &[String] {
+        &self.page_numbers
+    }
+
+    pub(crate) fn bookmark_pages(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.bookmark_pages
     }
 
     /// The width and the height of the page at `index`, counted from 0, without drawing it, or

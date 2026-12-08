@@ -9,8 +9,8 @@
 use crate::{
     Angle, ColoredLayer, Column, ColumnChart, FillRule, Gradient, GradientKind, GradientStop,
     InnerShadow, MaskFormat, MaskSource, Outline, Picture, PictureMask, Pie, PixelLength, Place,
-    Reflection, ReflectionContent, Scene, Segment, Shadow, Share, Slice, SoftEdge, SoftEdgeBorder,
-    Stencil, SurfaceReflection, WallLine,
+    Reflection, ReflectionContent, Scene, Segment, Shadow, Share, Slice, SliceGradient, SoftEdge,
+    SoftEdgeBorder, Stencil, SurfaceReflection, WallLine,
 };
 
 /// The first bytes of a picture.
@@ -278,6 +278,25 @@ fn write_pie(pie: &Pie, out: &mut Vec<u8>) {
             }
             None => out.push(0),
         }
+        match &slice.gradient {
+            Some(grad) => {
+                out.push(1);
+                for v in [grad.start[0], grad.start[1], grad.end[0], grad.end[1]] {
+                    out.extend(v.to_le_bytes());
+                }
+                write_gradient_stops(&grad.stops, out);
+            }
+            None => out.push(0),
+        }
+    }
+}
+
+/// Appends a length-prefixed list of [`GradientStop`]s to `out`.
+fn write_gradient_stops(stops: &[GradientStop], out: &mut Vec<u8>) {
+    out.extend(count(stops.len()));
+    for stop in stops {
+        out.extend(stop.place.to_le_bytes());
+        out.extend(stop.rgba);
     }
 }
 
@@ -352,11 +371,7 @@ fn write_gradient(gradient: &Gradient, out: &mut Vec<u8>) {
             out.extend(center.y.0.to_le_bytes());
         }
     }
-    out.extend(count(gradient.stops.len()));
-    for stop in &gradient.stops {
-        out.extend(stop.place.to_le_bytes());
-        out.extend(stop.rgba);
-    }
+    write_gradient_stops(&gradient.stops, out);
 }
 
 /// The kind and the values of `reflection`, added to `out`.
@@ -507,13 +522,39 @@ fn read_slice(input: &mut Input) -> Option<Slice> {
         [1] => Some((PixelLength(input.i64()?), input.take::<3>()?)),
         _ => return None,
     };
+    let gradient = read_optional_part(input, read_slice_gradient).ok()?;
     Some(Slice {
         start,
         swing,
         color,
         explosion,
         outline,
+        gradient,
     })
+}
+
+/// Reads a [`SliceGradient`] payload from `input` after its `1` tag.
+fn read_slice_gradient(input: &mut Input) -> Option<SliceGradient> {
+    let start = [input.i32()?, input.i32()?];
+    let end = [input.i32()?, input.i32()?];
+    let stops = read_gradient_stops(input)?;
+    Some(SliceGradient::new(start, end, stops))
+}
+
+/// Reads a bounded list of [`GradientStop`]s from `input`.
+fn read_gradient_stops(input: &mut Input) -> Option<Vec<GradientStop>> {
+    let stop_count = input.u32()?;
+    if stop_count > MAX_GRADIENT_STOPS {
+        return None;
+    }
+    (0..stop_count)
+        .map(|_| {
+            Some(GradientStop {
+                place: input.u32()?,
+                rgba: input.take::<4>()?,
+            })
+        })
+        .collect()
 }
 
 /// Reads one wall surface from `input`.
@@ -835,18 +876,7 @@ fn read_soft_edge(input: &mut Input) -> Option<SoftEdge> {
 fn read_gradient(input: &mut Input) -> Option<Gradient> {
     let outline = read_outline(input)?;
     let kind = read_gradient_kind(input)?;
-    let stop_count = input.u32()?;
-    if stop_count > MAX_GRADIENT_STOPS {
-        return None;
-    }
-    let stops = (0..stop_count)
-        .map(|_| {
-            Some(GradientStop {
-                place: input.u32()?,
-                rgba: input.take::<4>()?,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let stops = read_gradient_stops(input)?;
     Some(Gradient {
         outline,
         kind,

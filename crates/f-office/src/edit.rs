@@ -26,10 +26,10 @@ pub use image::{ImageError, image_file};
 #[cfg(feature = "json")]
 pub use json::{EntryFault, ListContext, ListError, ParsedList, list_schema, parse};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 
-use f_office_docx::patch::{self, PatchError};
+use f_office_docx::patch::{self, PatchError, TocLayout};
 use f_office_opc::{Limits, Package, Relationship, WriteError, write_package};
 
 use f_office_docx::package_check::PackageCheck;
@@ -37,7 +37,7 @@ use f_office_docx::package_check::PackageCheck;
 use crate::package_check::{Finding, FindingKind, Severity};
 use crate::{
     ConfigurationError, Document, FontDatabase, NumberSeparators, Options, Target, TextBlock,
-    TextStory, Warned, Warning, Warnings,
+    Warned, Warning, Warnings,
 };
 
 /// Maximum number of layout-and-rewrite iterations for fixed-point TOC/TOF page convergence.
@@ -125,6 +125,8 @@ pub enum EditFault {
     Patch(PatchFault),
     /// The package writer could not write the new package.
     Write(WriteError),
+    /// Laying out the document to resolve table-of-contents entries and page numbers failed.
+    Layout(crate::Error),
     /// The new file has more errors of the package check than the file before of one kind in
     /// one part: the new file's errors of each such kind and part.
     AddsErrors(Vec<Finding>),
@@ -168,6 +170,9 @@ impl fmt::Display for EditFault {
             }
             Self::Patch(fault) => fault.fmt(f),
             Self::Write(_) => f.write_str("the new package could not be written"),
+            Self::Layout(_) => {
+                f.write_str("the document could not be laid out to refresh table-of-contents pages")
+            }
             Self::AddsErrors(findings) => {
                 f.write_str("the edits add errors that the package check finds: ")?;
                 for (index, finding) in findings.iter().take(NAMED_FINDINGS).enumerate() {
@@ -196,6 +201,7 @@ impl std::error::Error for EditFault {
             Self::Configuration(error) => Some(error),
             Self::Patch(fault) => fault.source(),
             Self::Write(error) => Some(error),
+            Self::Layout(error) => Some(error),
             _ => None,
         }
     }
@@ -334,7 +340,9 @@ fn refresh_fields_inner(
             .map_err(|error| whole(EditFault::Write(error)))?;
     }
 
-    report.updated_tocs = run_toc_passes(&mut current, &options.limits, layout)?;
+    if let Some((fonts, open_opts)) = layout {
+        report.updated_tocs = run_toc_passes(&mut current, &options.limits, fonts, open_opts)?;
+    }
 
     if current == docx {
         return Ok(Warned::new(
@@ -366,91 +374,54 @@ fn refresh_fields_inner(
 fn run_toc_passes(
     current: &mut Vec<u8>,
     limits: &Limits,
-    layout: Option<(&FontDatabase, &Options)>,
+    fonts: &FontDatabase,
+    open_opts: &Options,
 ) -> Result<usize, EditError> {
-    let before_toc = current.clone();
-    let seed_pages = layout
-        .and_then(|(fonts, open_opts)| Document::open(current, fonts, open_opts).ok())
-        .map_or_default(|opened| collect_bookmark_pages(&opened.value));
-
-    let pkg = Package::open(current, limits).map_err(|error| whole(EditFault::Package(error)))?;
-    let pass1 = patch::plan_toc_refresh(&pkg, &seed_pages, &limits.xml)
-        .map_err(|fault| whole(EditFault::Patch(fault)))?;
-    if pass1.toc_count == 0 {
+    let initial_pkg =
+        Package::open(current, limits).map_err(|error| whole(EditFault::Package(error)))?;
+    if !patch::has_unlocked_toc(&initial_pkg, &limits.xml)
+        .map_err(|fault| whole(EditFault::Patch(fault)))?
+    {
         return Ok(0);
     }
-    let mut updated_tocs = pass1.updated_tocs;
-    if !pass1.is_empty() {
-        *current = write_package(current, &pass1.part_changes(), limits)
-            .map_err(|error| whole(EditFault::Write(error)))?;
-    }
 
-    let Some((fonts, open_opts)) = layout else {
-        return Ok(updated_tocs);
-    };
+    let before_toc = current.clone();
+    let mut prev_pages: Option<(Vec<String>, std::collections::BTreeMap<String, String>)> = None;
+    let mut updated_tocs = 0usize;
 
-    let mut prev_pages = seed_pages;
-    for _ in 0..MAX_TOC_PASSES {
-        let Ok(opened) = Document::open(current, fonts, open_opts) else {
-            break;
+    for pass_index in 0..=MAX_TOC_PASSES {
+        let opened = Document::open(current, fonts, open_opts)
+            .map_err(|error| whole(EditFault::Layout(error)))?;
+        let toc_layout = TocLayout {
+            text_blocks: opened.value.text_blocks(),
+            page_numbers: opened.value.page_numbers(),
+            bookmark_pages: opened.value.bookmark_pages(),
         };
-        let page_map = collect_bookmark_pages(&opened.value);
         let pkg =
             Package::open(current, limits).map_err(|error| whole(EditFault::Package(error)))?;
-        let next_plan = patch::plan_toc_refresh(&pkg, &page_map, &limits.xml)
+        let plan = patch::plan_toc_refresh(&pkg, &toc_layout, &limits.xml)
             .map_err(|fault| whole(EditFault::Patch(fault)))?;
-        if next_plan.is_empty() {
+        if plan.toc_count == 0 || plan.is_empty() {
             break;
         }
-        updated_tocs = updated_tocs.max(next_plan.updated_tocs);
-        *current = write_package(current, &next_plan.part_changes(), limits)
+        updated_tocs = updated_tocs.max(plan.updated_tocs);
+        *current = write_package(current, &plan.part_changes(), limits)
             .map_err(|error| whole(EditFault::Write(error)))?;
-        if page_map == prev_pages {
+
+        let snapshot = (
+            opened.value.page_numbers().to_vec(),
+            opened.value.bookmark_pages().clone(),
+        );
+        if pass_index > 0 && prev_pages.as_ref() == Some(&snapshot) {
             break;
         }
-        prev_pages = page_map;
+        prev_pages = Some(snapshot);
     }
+
     if *current == before_toc {
         return Ok(0);
     }
     Ok(updated_tocs)
-}
-
-fn collect_bookmark_pages(doc: &Document) -> BTreeMap<String, usize> {
-    let mut para_first_page: HashMap<usize, usize> = HashMap::new();
-    for page_idx in 0..doc.page_count() {
-        for line in doc.text_map(page_idx) {
-            if line.story == TextStory::Body {
-                para_first_page
-                    .entry(line.paragraph)
-                    .or_insert(page_idx + 1);
-            }
-        }
-    }
-    let mut block_first_page: HashMap<&crate::Address, usize> = HashMap::new();
-    for block in doc.text_blocks() {
-        if let Some(range) = &block.page_indices {
-            block_first_page
-                .entry(&block.address)
-                .or_insert(*range.start() + 1);
-        }
-    }
-    let mut pages = BTreeMap::new();
-    for (idx, para) in doc.story_text(TextStory::Body).into_iter().enumerate() {
-        let page = para_first_page
-            .get(&idx)
-            .copied()
-            .or_else(|| {
-                para.address
-                    .as_ref()
-                    .and_then(|addr| block_first_page.get(addr).copied())
-            })
-            .unwrap_or(1);
-        for bm in para.bookmarks {
-            pages.entry(bm.name).or_insert(page);
-        }
-    }
-    pages
 }
 
 /// The errors of the package check `check` of the new file `after` of each kind, part and

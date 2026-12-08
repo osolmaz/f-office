@@ -81,6 +81,10 @@ pub struct Face {
     pub(crate) border_spec: Option<RunBorderIndex>,
     /// Which unit balanced spaces and East Asian auto-space use for this face.
     pub(crate) balance_width: BalanceWidth,
+    /// Layout units per em of the synthetic bold face (own face if synthetic bold, else the run's
+    /// East Asian face if synthetic bold) whose half font unit widens half-em balanced spaces
+    /// under `w:balanceSingleByteDoubleByteWidth`, or `None` when neither is synthetic bold.
+    pub(crate) balance_bold_upm: Option<u16>,
     /// The symbol font of a `w:sym` run inside an equation (`props.math == Some(true)`), which
     /// draws in its symbol font without triggering italic correction on a preceding slanted glyph.
     pub(crate) math_symbol: Option<super::SymbolFont>,
@@ -622,6 +626,25 @@ impl FaceIndex {
     }
 }
 
+impl Glyph {
+    /// Whether this glyph participates as a full-width East Asian character in East Asian line
+    /// breaking and justified inter-character gap spread: any character in
+    /// [`crate::character_class::CharacterClass::FullWidthCell`] or the Supplementary Ideographic
+    /// Plane, or any BMP non-halfwidth, non-whitespace, non-soft-hyphen, non-PUA character routed
+    /// to [`FontSide::EastAsian`].
+    #[must_use]
+    pub(crate) fn is_east_asian_cell(&self) -> bool {
+        crate::character_class::CharacterClass::FullWidthCell.contains(self.ch)
+            || ('\u{20000}'..='\u{2FFFF}').contains(&self.ch)
+            || (self.side == FontSide::EastAsian
+                && self.ch <= '\u{FFFF}'
+                && !crate::character_class::is_halfwidth_east_asian(self.ch)
+                && !self.ch.is_whitespace()
+                && self.ch != '\u{00AD}'
+                && !('\u{E000}'..='\u{F8FF}').contains(&self.ch))
+    }
+}
+
 #[cfg(test)]
 impl Glyph {
     /// A glyph of the face `face` that shows `ch`, for tests: the glyph ID 1 and an advance of
@@ -647,6 +670,7 @@ impl Glyph {
             label: false,
             space: SpaceKind::Free,
             starts_run: false,
+            no_break_space_width: NoBreakSpaceWidth::PlainSpace,
             left_out_before: LeftOutBefore::Nothing,
             direction: RunDirection::LeftToRight,
             side: FontSide::Open,
@@ -660,6 +684,8 @@ impl Glyph {
             fit_text: None,
             shaped_break: ShapedBreak::None,
             gap_island: GapIsland::None,
+            symbol_source: None,
+            unsticky_ea_face: None,
         }
     }
 }
@@ -764,6 +790,20 @@ pub enum LineSizing {
     Nothing,
 }
 
+/// How a no-break space (`U+00A0`) chooses its advance under `FixedSpaceWidths::DashWidths` and
+/// `w:balanceSingleByteDoubleByteWidth`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoBreakSpaceWidth {
+    /// Continues a non-East-Asian text object in the same face: takes `U+0020`'s advance and may
+    /// widen under `w:balanceSingleByteDoubleByteWidth`.
+    #[default]
+    PlainSpace,
+    /// Standalone (at the start of a text object without a preceding matching tab, after an East
+    /// Asian glyph, or after a face change): under East Asian run defaults keeps its own `U+00A0`
+    /// glyph advance and does not widen under `w:balanceSingleByteDoubleByteWidth`.
+    OwnGlyph,
+}
+
 /// One measured glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Glyph {
@@ -834,6 +874,9 @@ pub struct Glyph {
     pub space: SpaceKind,
     /// Whether the glyph is the first glyph of a run of the document (`w:r`).
     pub starts_run: bool,
+    /// Whether this no-break space (`U+00A0`) continues a non-East-Asian text object in the same
+    /// face or stands alone with its own glyph advance.
+    pub no_break_space_width: NoBreakSpaceWidth,
     /// What the shaper left out of its run's text right before the glyph's character, in
     /// reading order.
     pub left_out_before: LeftOutBefore,
@@ -874,6 +917,13 @@ pub struct Glyph {
     /// auto-numbered footnote or endnote mark under an East Asian default font) whose outer
     /// boundaries receive Phase-3 East Asian gap spread on justified lines.
     pub(crate) gap_island: GapIsland,
+    /// Original source character before symbol-font text remapping (`SymbolText`), when it
+    /// differs from `ch`, so East Asian auto-space classifies the glyph by its source codepoint.
+    pub(crate) symbol_source: Option<char>,
+    /// Fresh (non-sticky) East Asian fallback face when this glyph inherited a sticky fallback
+    /// face from the preceding glyph that differs from the top-of-chain fallback; used to reset
+    /// sticky fallback at the start of a wrapped line.
+    pub(crate) unsticky_ea_face: Option<FaceIndex>,
 }
 
 /// Whether a glyph belongs to an inline East Asian gap-spread island whose outer boundaries
@@ -885,6 +935,8 @@ pub(crate) enum GapIsland {
     None,
     /// Glyph of an auto-numbered footnote or endnote mark under an East Asian default font.
     NoteMark,
+    /// Glyph of an inline equation (`m:oMath`) under an East Asian default font.
+    Equation,
 }
 
 /// Line-break and cluster-boundary role of a glyph produced by complex-script shaping.
@@ -989,8 +1041,10 @@ pub enum PunctuationHalf {
     /// own advance (for example, the second opening bracket in a pair of opening brackets).
     Closed,
     /// Punctuation kerning already removed this glyph's blank half and shortened its advance by
-    /// half an em (for example, the closing mark before an opening bracket).
-    ClosedShortened,
+    /// `taken` (for example, the closing mark before an opening bracket). `reopen` records whether
+    /// this glyph's own blank half was open before that pair so un-kerning at a line break restores
+    /// [`Self::Open`] vs [`Self::Closed`].
+    ClosedShortened { taken: Length, reopen: bool },
     /// The glyph carries no blank half: a stop ([`crate::lines::stop_mark`]) of a run whose
     /// East Asian language is not East Asian, which names no script to say where the stop's
     /// blank part lies.
@@ -1002,30 +1056,65 @@ impl PunctuationHalf {
     /// has and that kerning has not closed.
     #[must_use]
     pub const fn is_open(self) -> bool {
-        !matches!(self, Self::Closed | Self::ClosedShortened | Self::Absent)
+        !matches!(
+            self,
+            Self::Closed | Self::ClosedShortened { .. } | Self::Absent
+        )
     }
 
     /// Whether East Asian punctuation kerning shortened this glyph's advance by half an em.
     #[must_use]
     pub const fn is_shortened(self) -> bool {
-        matches!(self, Self::OpenShortened(_) | Self::ClosedShortened)
+        matches!(self, Self::OpenShortened(_) | Self::ClosedShortened { .. })
+    }
+
+    /// The kerning reduction to restore when this glyph ends a line. When `restore_closed` is
+    /// `false` (pre-mode-15 `compressPunctuation`), [`Self::ClosedShortened`] keeps its half-em
+    /// reduction while [`Self::OpenShortened`] still restores its advance.
+    #[must_use]
+    pub const fn taken_at_line_end(self, restore_closed: bool) -> Length {
+        match self {
+            Self::OpenShortened(taken) => taken,
+            Self::ClosedShortened { taken, .. } if restore_closed => taken,
+            _ => Length::ZERO,
+        }
+    }
+
+    /// The state this glyph returns to when a line break separates it from the following mark it
+    /// was kerned against.
+    #[must_use]
+    pub const fn unshorten_at_line_end(self, restore_closed: bool) -> Self {
+        match self {
+            Self::OpenShortened(_) => Self::Open,
+            Self::ClosedShortened { reopen: true, .. } if restore_closed => Self::Open,
+            Self::ClosedShortened { reopen: false, .. } if restore_closed => Self::Closed,
+            other => other,
+        }
+    }
+
+    /// Scales any recorded kerning reduction by `f` when horizontal character scaling (`w:w`)
+    /// scales the glyph's advance and `auto_space`.
+    pub fn scale_taken(&mut self, f: impl FnOnce(Length) -> Length) {
+        if let Self::OpenShortened(taken) | Self::ClosedShortened { taken, .. } = self {
+            *taken = f(*taken);
+        }
     }
 
     /// Records the half of a character-grid pitch (`w:charSpace`) withheld when a shortened mark
     /// takes half of the grid pitch instead of the full pitch, keeping [`Self::full_em`] equal to
     /// the full gridded cell.
     pub fn add_grid_pitch(&mut self, pitch: Length) {
-        if let Self::OpenShortened(taken) = self {
+        if let Self::OpenShortened(taken) | Self::ClosedShortened { taken, .. } = self {
             *taken += pitch - pitch.div_toward_zero(2);
         }
     }
 
-    /// The glyph's full-width em before any half-em taken by kerning a following opening bracket.
+    /// The glyph's full-width em before any half-em taken by kerning a following mark.
     #[must_use]
     pub fn full_em(self, advance: Length) -> Length {
         match self {
-            Self::OpenShortened(taken) => advance + taken,
-            Self::Open | Self::Closed | Self::ClosedShortened | Self::Absent => advance,
+            Self::OpenShortened(taken) | Self::ClosedShortened { taken, .. } => advance + taken,
+            Self::Open | Self::Closed | Self::Absent => advance,
         }
     }
 }
@@ -1121,6 +1210,7 @@ impl Face {
             border_room: Length::ZERO,
             border_spec: None,
             balance_width: BalanceWidth::AverageWidth,
+            balance_bold_upm: None,
             math_symbol: None,
             color_emoji: ColorEmojiMode::Color,
             standing: Standing::default(),

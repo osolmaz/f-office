@@ -17,7 +17,8 @@ use super::categories;
 use super::legend::{KeyFill, filled_key_item};
 use super::wrap::{WrapOutcome, WrapRules, wrap_text};
 use super::{
-    Across, BarDirection, Clusters, LabelLines, ONE, ValueAxis, chart_props, marker_size, share,
+    Across, BarDirection, Clusters, LabelLines, ONE, ValueAxis, category_props, chart_props,
+    marker_size, share, styled_props,
 };
 use crate::chart::{
     Columns, DataLabelPosition, DataLabelText, DataLabelTurn, Decimal, LabelFormat, LabelPiece,
@@ -49,29 +50,32 @@ impl Layout<'_> {
         };
         let (mut items, mut all) = self.shown_value_labels(chart, axis, plot, value_lines);
         if let (Some(sec), Some(sec_axis)) = (chart.secondary_axis.as_deref(), secondary) {
-            let (sec_items, sec_all) =
-                self.shown_secondary_value_labels(chart, sec, sec_axis, plot);
+            let (sec_items, sec_all) = self.shown_secondary_value_labels(sec, sec_axis, plot);
             items.extend(sec_items);
             all &= sec_all;
         }
         if chart.axis_forms.category_hidden || chart.data_table.is_some() {
             return (items, all);
         }
+        let anchor = if axis.crossing == axis.low || chart.axis_forms.low_labels {
+            plot.bottom
+        } else {
+            crossing
+        };
         if let Across::Values(x_axis, _) = across {
             let general = LabelFormat::all_digits();
-            let x_labels = (axis.crossing == axis.low)
-                .then(|| self.x_labels(chart, (&x_axis, &general, chart.label_size), plot, lines))
-                .flatten();
+            let props = category_props(chart, chart.label_size);
+            let color = self.label_color(chart.category_label_fill.as_ref());
+            let x_labels = self.x_labels(
+                (&x_axis, &general, &props, color),
+                (plot, anchor, false),
+                lines,
+            );
             all &= x_labels.is_some();
             items.extend(x_labels.into_iter().flatten());
         } else {
             // A chart without cached category names shows numbers, which these rules do not
             // draw.
-            let anchor = if axis.crossing == axis.low || chart.axis_forms.low_labels {
-                plot.bottom
-            } else {
-                crossing
-            };
             let categories = self.category_labels(chart, (plot, anchor, frame), lines);
             all &= categories.is_some();
             items.extend(categories.into_iter().flatten());
@@ -98,7 +102,6 @@ impl Layout<'_> {
     /// gap right of `plot.right`.
     fn shown_secondary_value_labels(
         &mut self,
-        chart: &Columns,
         sec: &SecondaryValueAxis,
         axis: &ValueAxis,
         plot: Edges<Length>,
@@ -106,7 +109,7 @@ impl Layout<'_> {
         if sec.labels_hidden {
             return (Vec::new(), true);
         }
-        let props = chart_props(chart, sec.label_size);
+        let props = styled_props(&sec.font, sec.label_size, sec.style);
         let Some(lines) = self.lines_of(&props) else {
             return (Vec::new(), false);
         };
@@ -151,7 +154,12 @@ impl Layout<'_> {
         ) else {
             return (Vec::new(), false);
         };
-        let end = plot.left - gap;
+        let at_right = super::primary_value_at_right(chart);
+        let edge = if at_right {
+            plot.right + gap
+        } else {
+            plot.left - gap
+        };
         let color = self.label_color(chart.value_label_fill.as_ref());
         let props = chart_props(chart, chart.value_label_size);
         let mut items = Vec::new();
@@ -162,7 +170,8 @@ impl Layout<'_> {
             if let Some(at) = axis.along((plot.bottom, plot.top), value)
                 && let Some(label_items) =
                     self.value_label(&props, (format, value), color, |room| {
-                        Some((end - room, at + down))
+                        let x = if at_right { edge } else { edge - room };
+                        Some((x, at + down))
                     })
             {
                 items.extend(label_items);
@@ -251,7 +260,16 @@ impl Layout<'_> {
                 else {
                     continue;
                 };
-                let start = direction.at(plot, clusters.start((category, index))?);
+                let (first, last) = direction.part_in(
+                    plot,
+                    clusters.start((category, index))?,
+                    clusters.thickness,
+                    chart.axis_forms.is_reversed(),
+                );
+                let start = match direction {
+                    BarDirection::Up => first,
+                    BarDirection::Right => last,
+                };
                 let key_fill = KeyFill::of_point(&one.fill, cat_idx);
                 let point = LabelPoint {
                     series_name: one.name.as_deref(),
@@ -288,7 +306,7 @@ impl Layout<'_> {
         &mut self,
         chart: &Columns,
         looks: &[LineLook],
-        axis: &ValueAxis,
+        (axis, secondary): (&ValueAxis, Option<&ValueAxis>),
         (plot, frame): (Edges<Length>, Edges<Length>),
     ) -> Option<Vec<Item>> {
         let stacked = stacked_line_values(chart)?;
@@ -298,6 +316,7 @@ impl Layout<'_> {
             let SeriesLabels::Values(series_labels) = &one.labels else {
                 continue;
             };
+            let series_axis = super::line_axis_for(chart, index, axis, secondary);
             let clearance = line_label_clearance(look, &self.shaper.theme().shapes);
             let plotted = stacked
                 .get(index)
@@ -316,7 +335,7 @@ impl Layout<'_> {
                 };
                 let (_, x) =
                     self.point_across(chart, Across::Bands, plot, (offset + index, category))?;
-                let y = axis.along((plot.bottom, plot.top), place_value)?;
+                let y = series_axis.along((plot.bottom, plot.top), place_value)?;
                 let point = LabelPoint {
                     series_name: one.name.as_deref(),
                     category_name: category_name_at(chart, cat_idx),
@@ -443,7 +462,7 @@ impl Layout<'_> {
         color: Rgb,
         place: impl FnOnce(Length) -> Option<(Length, Length)>,
     ) -> Option<Vec<Item>> {
-        let shaped = self.chart_text(&chart_props(chart, chart.label_size), text)?;
+        let shaped = self.chart_text(&category_props(chart, chart.label_size), text)?;
         let (x, baseline) = place(shaped.width())?;
         shaped.into_items(x, baseline, color)
     }

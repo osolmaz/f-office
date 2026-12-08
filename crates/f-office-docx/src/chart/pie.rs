@@ -5,6 +5,7 @@
 //! of it.
 
 use f_office_drawingml::color::DrawColor;
+use f_office_drawingml::gradient::LinearGradient;
 use f_office_drawingml::shape::{Geometry, ShapeLook};
 use f_office_units::scale::{DEGREE, FULL_TURN, PERCENT, QUARTER_TURN};
 use f_office_warnings::{Warned, Warnings};
@@ -14,8 +15,8 @@ use super::{
     AxisTitles, BarPointFill, ChartGroup, ChartModel, ChartReason, ChartSeries, Columns,
     DataLabelPosition, DrawingMlWarning, DrawnLines, ElementLook, FILLS, Flag, Group, LabelMarkup,
     LineJoin, Look, Part, PatternFill, PieLabelPlace, PlotRules, Series, SeriesFill, SetScale,
-    SliceOutline, StyleLineMode, StylePalette, categories_of, category_names, drawn_legend,
-    drawn_title, plot_place, read_value, style_color_for,
+    SliceFill, SliceOutline, StyleLineMode, StylePalette, categories_of, category_names,
+    drawn_legend, drawn_title, plot_place, read_value, style_color_for,
 };
 use crate::ns::{A, C};
 use crate::params::{
@@ -165,6 +166,9 @@ pub(super) struct PointFill {
     index: usize,
     /// Its solid fill (`a:solidFill` of its `c:spPr`).
     fill: Look<Option<DrawColor>>,
+    /// Its linear gradient fill (`a:gradFill` with `a:lin` of its `c:spPr`), when it has no solid
+    /// fill.
+    gradient: Option<LinearGradient>,
     /// Its preset pattern fill (`a:pattFill` of its `c:spPr`), when it has no solid fill.
     pattern: Option<PatternFill>,
     /// Whether its properties name a fill of any kind, such as `a:solidFill`, `a:gradFill` or
@@ -417,7 +421,7 @@ pub(super) fn point_fills_of(reader: &mut PartReader, ser: NodeId) -> Vec<PointF
     points_of(reader, ser).fills
 }
 
-/// The own solid or pattern fill of the point `point` at `index` (`c:dPt`).
+/// The own solid, linear gradient, or pattern fill of the point `point` at `index` (`c:dPt`).
 fn point_fill(doc: &f_office_xml::Document, point: NodeId, index: usize) -> PointFill {
     let mut warnings = Warnings::new();
     let props = doc.child(point, C, "spPr");
@@ -426,14 +430,19 @@ fn point_fill(doc: &f_office_xml::Document, point: NodeId, index: usize) -> Poin
     let fill = props
         .and_then(|props| doc.child(props, A, "solidFill"))
         .and_then(|solid| DrawColor::read(doc, solid, &mut warnings));
-    let pattern = props
+    let gradient = props
         .filter(|_| fill.is_none())
+        .and_then(|props| doc.child(props, A, "gradFill"))
+        .and_then(|grad| LinearGradient::read(doc, grad, &mut warnings));
+    let pattern = props
+        .filter(|_| fill.is_none() && gradient.is_none())
         .and_then(|props| doc.child(props, A, "pattFill"))
         .and_then(|patt| PatternFill::read(doc, patt, &mut warnings));
     let no_fill = props.is_some_and(|props| doc.child(props, A, "noFill").is_some());
     PointFill {
         index,
         fill: Warned::new(fill, warnings),
+        gradient,
         pattern,
         written,
         no_fill,
@@ -499,10 +508,10 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
     let values = first.values.drawn((true, blanks), rules)?;
     let slices = slice_explosions(values.len(), pie.series_explosion, &pie.point_explosions);
     let explosion = rules.pie_explosion(pie.series_explosion, slices)?;
-    let fills = slice_fills(
-        first.fill,
+    let fills = pie_slice_fills(
+        (first.fill, first.gradient),
         pie.point_fills,
-        (values.len(), style),
+        (values.len(), style, rules.draws_style_look()),
         &mut warnings,
     )?;
     let outlines = pie.outlines.slices(values.len());
@@ -511,8 +520,12 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
         &text,
         &mut warnings,
     );
+    let series_fill = match fills.first().ok_or(ChartReason::NoSeries)? {
+        SliceFill::Color(color) => SeriesFill::Color(color.clone()),
+        SliceFill::Gradient(gradient) => SeriesFill::Gradient(gradient.clone()),
+    };
     let series = vec![Series {
-        fill: SeriesFill::Color(fills.first().cloned().ok_or(ChartReason::NoSeries)?),
+        fill: series_fill,
         values,
         name: first.name,
         labels,
@@ -693,8 +706,8 @@ fn radial_part(
     };
     let lines = DrawnLines::of(
         frame.area,
-        (ElementLook::none(), None),
-        (None, ElementLook::none(), None),
+        (None, None, ElementLook::none(), None),
+        (None, None, ElementLook::none(), None),
         (false, line_mode),
         &mut warnings,
     );
@@ -714,7 +727,12 @@ fn radial_part(
             legend_size: label_size,
             value_label_size: label_size,
             font: legend.font.clone(),
+            category_font: None,
+            axis_styles: super::AxisStyles::default(),
             gridlines: None,
+            minor_gridlines: None,
+            x_gridlines: None,
+            x_minor_gridlines: None,
             axis: none(),
             value_axis: none(),
             ticks: lines.ticks,
@@ -743,6 +761,8 @@ fn radial_part(
                 .flatten()
                 .map(Box::new),
             series_outlines: Vec::new(),
+            series_error_bars: Vec::new(),
+            empty_date_slots: Vec::new(),
         },
     };
     Ok(Warned::new(part, warnings))
@@ -783,6 +803,49 @@ impl SliceStyle {
         };
         color.ok_or(ChartReason::StyleColors)
     }
+}
+
+/// Resolves the [`SliceFill`] of each of `count` pie slices: its point's own solid or (when
+/// `allow_gradients` holds) linear gradient fill, else the series' solid or linear gradient fill,
+/// else, when the point names no fill, the color that `style` gives it.
+fn pie_slice_fills(
+    (own, own_gradient): (Look<Option<DrawColor>>, Option<LinearGradient>),
+    mut point_fills: Vec<PointFill>,
+    (count, style, allow_gradients): (usize, SliceStyle, bool),
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<Vec<SliceFill>, ChartReason> {
+    let mut series_warnings = Some(own.warnings);
+    (0..count)
+        .map(|index| {
+            let point = point_fills
+                .iter()
+                .position(|p| p.index == index)
+                .map(|at| point_fills.swap_remove(at));
+            let written = point.as_ref().is_some_and(|p| p.written);
+            if let Some(p) = point {
+                warnings.extend(p.fill.warnings, std::convert::identity);
+                if let Some(color) = p.fill.value {
+                    return Ok(SliceFill::Color(color));
+                }
+                if allow_gradients && let Some(gradient) = p.gradient {
+                    return Ok(SliceFill::Gradient(gradient));
+                }
+                if written {
+                    return Err(ChartReason::SeriesFill);
+                }
+            }
+            if let Some(w) = series_warnings.take() {
+                warnings.extend(w, std::convert::identity);
+            }
+            if let Some(color) = &own.value {
+                Ok(SliceFill::Color(color.clone()))
+            } else if allow_gradients && let Some(gradient) = &own_gradient {
+                Ok(SliceFill::Gradient(gradient.clone()))
+            } else {
+                style.color(index, count).map(SliceFill::Color)
+            }
+        })
+        .collect()
 }
 
 /// The fill of each of `count` slices: its point's own solid fill, else the series' fill `own`,

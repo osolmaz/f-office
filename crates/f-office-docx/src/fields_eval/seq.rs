@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use super::decimal::FormulaDecimal;
 use super::picture::format_numeric_picture;
+use crate::body::field_code;
 use crate::configuration::NumberSeparators;
 use crate::numbering::{Form, Format, format_number};
 use crate::params::HEADING_LEVELS;
@@ -73,17 +74,15 @@ pub struct ParsedSeqField {
 /// Returns `None` when `instruction` is not a `SEQ` field or has no identifier.
 #[must_use]
 pub fn parse_seq_field(instruction: &str) -> Option<ParsedSeqField> {
-    let trimmed = instruction.trim();
-    let (head, rest) = split_first_word(trimmed)?;
-    if !head.eq_ignore_ascii_case("SEQ") {
+    if !field_code::kind(instruction)?.eq_ignore_ascii_case("SEQ") {
         return None;
     }
-    let (id_token, mut tail) = next_arg(rest.trim_start())?;
-    if id_token.is_empty() || id_token.starts_with('\\') {
+    let id = field_code::quoted_argument(field_code::after_kind(instruction));
+    if id.text.is_empty() || id.text.starts_with('\\') {
         return None;
     }
     let mut parsed = ParsedSeqField {
-        identifier: id_token.to_ascii_uppercase(),
+        identifier: id.text.to_ascii_uppercase(),
         reset: None,
         repeat_current: false,
         hidden: false,
@@ -93,12 +92,10 @@ pub fn parse_seq_field(instruction: &str) -> Option<ParsedSeqField> {
     };
 
     // Optional bookmark argument before the first switch.
-    let trimmed_tail = tail.trim_start();
-    if !trimmed_tail.is_empty()
-        && !trimmed_tail.starts_with('\\')
-        && let Some((_, after_bm)) = next_arg(trimmed_tail)
-    {
-        tail = after_bm;
+    let mut tail = id.rest;
+    let maybe_bm = field_code::quoted_argument(tail);
+    if !maybe_bm.text.is_empty() && !maybe_bm.text.starts_with('\\') {
+        tail = maybe_bm.rest;
     }
 
     parse_seq_switches(tail, &mut parsed);
@@ -106,73 +103,67 @@ pub fn parse_seq_field(instruction: &str) -> Option<ParsedSeqField> {
 }
 
 fn parse_seq_switches(mut tail: &str, out: &mut ParsedSeqField) {
-    while let Some(pos) = tail.find('\\') {
-        let Some(after_bs) = tail.get(pos + 1..) else {
+    loop {
+        let token = field_code::quoted_argument(tail);
+        if token.text.is_empty() && token.rest.trim().is_empty() {
             break;
+        }
+        tail = token.rest;
+        let Some(after_bs) = token.text.strip_prefix('\\') else {
+            continue;
         };
         let mut chars = after_bs.chars();
         let Some(flag) = chars.next() else {
-            break;
+            continue;
         };
-        let after_flag = chars.as_str();
-        tail = apply_seq_switch(flag, after_flag, out);
+        let inline = chars.as_str();
+        apply_seq_switch(flag, inline, &mut tail, out);
     }
 }
 
-fn apply_seq_switch<'a>(flag: char, after_flag: &'a str, out: &mut ParsedSeqField) -> &'a str {
+fn next_seq_arg<'a>(inline: &'a str, rest: &mut &'a str) -> Option<&'a str> {
+    if !inline.is_empty() {
+        return Some(inline);
+    }
+    let arg = field_code::quoted_argument(rest);
+    if !arg.text.is_empty() && !arg.text.starts_with('\\') {
+        *rest = arg.rest;
+        Some(arg.text)
+    } else {
+        None
+    }
+}
+
+fn apply_seq_switch<'a>(flag: char, inline: &'a str, rest: &mut &'a str, out: &mut ParsedSeqField) {
     match flag.to_ascii_lowercase() {
-        'c' => {
-            out.repeat_current = true;
-            after_flag
-        }
-        'h' => {
-            out.hidden = true;
-            after_flag
-        }
-        'n' => {
-            out.repeat_current = false;
-            after_flag
-        }
+        'c' => out.repeat_current = true,
+        'h' => out.hidden = true,
+        'n' => out.repeat_current = false,
         'r' => {
-            let trimmed = after_flag.trim_start();
-            if let Some((arg, rest)) = next_arg(trimmed)
-                && let Ok(val) = arg.parse::<i64>()
-            {
-                out.reset = Some(val);
-                return rest;
-            }
-            out.reset = Some(0);
-            after_flag
+            let val = next_seq_arg(inline, rest)
+                .and_then(|arg| arg.parse::<i64>().ok())
+                .unwrap_or(0);
+            out.reset = Some(val);
         }
         's' => {
-            let trimmed = after_flag.trim_start();
-            if let Some((arg, rest)) = next_arg(trimmed)
-                && let Ok(lvl) = arg.parse::<u8>()
+            if let Some(lvl) = next_seq_arg(inline, rest)
+                .and_then(|arg| arg.parse::<u8>().ok())
+                .filter(|lvl| (1..=HEADING_LEVELS).contains(lvl))
             {
-                if (1..=HEADING_LEVELS).contains(&lvl) {
-                    out.reset_heading_level = Some(lvl);
-                }
-                return rest;
+                out.reset_heading_level = Some(lvl);
             }
-            after_flag
         }
         '*' => {
-            let trimmed = after_flag.trim_start();
-            if let Some((arg, rest)) = next_arg(trimmed) {
-                apply_format_switch(&arg, out);
-                return rest;
+            if let Some(arg) = next_seq_arg(inline, rest) {
+                apply_format_switch(arg, out);
             }
-            after_flag
         }
         '#' => {
-            let trimmed = after_flag.trim_start();
-            if let Some((arg, rest)) = next_arg(trimmed) {
-                out.picture = Some(arg);
-                return rest;
+            if let Some(arg) = next_seq_arg(inline, rest) {
+                out.picture = Some(arg.to_owned());
             }
-            after_flag
         }
-        _ => after_flag,
+        _ => {}
     }
 }
 
@@ -194,48 +185,6 @@ fn apply_format_switch(arg: &str, out: &mut ParsedSeqField) {
             SeqFormat::LowerAlphabetic
         };
     }
-}
-
-pub(super) fn split_first_word(s: &str) -> Option<(&str, &str)> {
-    let trimmed = s.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => Some((trimmed.get(..idx)?, trimmed.get(idx..)?)),
-        None => Some((trimmed, "")),
-    }
-}
-
-pub(super) fn next_arg(s: &str) -> Option<(String, &str)> {
-    let trimmed = s.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(after_open) = trimmed.strip_prefix('"') {
-        let mut out = String::new();
-        let mut escaped = false;
-        for (idx, ch) in after_open.char_indices() {
-            if escaped {
-                out.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                let rest = after_open.get(idx + 1..).unwrap_or_default();
-                return Some((out, rest));
-            } else {
-                out.push(ch);
-            }
-        }
-        return Some((out, ""));
-    }
-    let end = trimmed
-        .find(|c: char| c.is_whitespace() || c == '\\')
-        .unwrap_or(trimmed.len());
-    let token = trimmed.get(..end)?;
-    let rest = trimmed.get(end..).unwrap_or_default();
-    Some((token.to_owned(), rest))
 }
 
 #[derive(Clone, Debug, Default)]

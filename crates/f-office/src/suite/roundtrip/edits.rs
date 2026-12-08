@@ -559,6 +559,7 @@ fn fault_kind(fault: &EditFault) -> String {
         EditFault::XmlTooLarge { .. } => "xml-too-large",
         EditFault::FileTooLarge { .. } => "file-too-large",
         EditFault::Write(_) => "write",
+        EditFault::Layout(_) => "layout",
         EditFault::AddsErrors(findings) => {
             let first = findings.first().map_or("", |finding| finding.kind.name());
             return format!("adds {first}");

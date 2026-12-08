@@ -1912,6 +1912,113 @@ fn shifts_legacy_column_anchor_beside_earlier_left_wrap() {
     assert_eq!(x_of(14, "column", -30, SQUARE_WRAP, true), m15);
 }
 
+fn column_shift_box(label: &str, across: (&str, i64), size: (i64, i64), wrap: &str) -> String {
+    let pt = |n: i64| n * 12_700;
+    let blocks = format!("<w:p><w:r><w:t>{label}</w:t></w:r></w:p>");
+    AnchoredShape {
+        across: (across.0, pt(across.1)),
+        down: ("paragraph", 0),
+        size: (pt(size.0), pt(size.1)),
+        wrap,
+        outline: None,
+        text: Some(ShapeText {
+            blocks: &blocks,
+            body: r#"<wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/>"#,
+        }),
+    }
+    .drawing()
+}
+
+#[test]
+fn shifts_legacy_same_para_wrap_none_column_anchor_in_either_order() {
+    let obs = column_shift_box("O", ("column", 10), (60, 28), SQUARE_WRAP);
+    let probe_none = column_shift_box("X", ("column", 20), (40, 14), "<wp:wrapNone/>");
+    let probe_sq = column_shift_box("X", ("column", 20), (40, 14), SQUARE_WRAP);
+    let x_of = |mode: u32, runs: &str| {
+        let body = format!("<w:p>{runs}<w:r><w:t>A</w:t></w:r></w:p>");
+        find(
+            &crate::layout::testing::passes_mode(&body, Some(mode)).list,
+            'X',
+        )
+        .1
+    };
+    let probe_first = format!("<w:r>{probe_none}</w:r><w:r>{obs}</w:r>");
+    let obs_first = format!("<w:r>{obs}</w:r><w:r>{probe_none}</w:r>");
+    let wrapped = format!("<w:r>{probe_sq}</w:r><w:r>{obs}</w:r>");
+    let m15 = x_of(15, &probe_first);
+    let shifted_ref = x_of(
+        14,
+        &format!(
+            "<w:r>{}</w:r>",
+            column_shift_box("X", ("column", 90), (40, 14), "<wp:wrapNone/>")
+        ),
+    );
+    // In modes below 15, a same-paragraph wrapNone column anchor shifts by the left wrap edge
+    // regardless of XML order, while a same-paragraph wrapSquare anchor and mode 15 do not.
+    assert_eq!(x_of(14, &probe_first), shifted_ref);
+    assert_eq!(x_of(12, &probe_first), shifted_ref);
+    assert_eq!(x_of(14, &obs_first), shifted_ref);
+    assert_eq!(x_of(14, &wrapped), m15);
+    assert_ne!(m15, shifted_ref);
+}
+
+#[test]
+fn shifts_legacy_column_anchor_in_body_and_header_table_cells_only() {
+    use crate::layout::testing::{NORMAL, lay_out_with_header};
+    let obs = column_shift_box("O", ("column", 10), (60, 28), SQUARE_WRAP);
+    let probe = column_shift_box("X", ("column", 20), (40, 14), "<wp:wrapNone/>");
+    let cell = |inner: &str| {
+        format!(
+            concat!(
+                r#"<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#,
+                r#"<w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr>"#,
+                r#"<w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="7200" w:type="dxa"/></w:tcPr>"#,
+                "{}</w:tc></w:tr></w:tbl>"
+            ),
+            inner
+        )
+    };
+    let same_para = format!("<w:p><w:r>{probe}</w:r><w:r>{obs}</w:r><w:r><w:t>A</w:t></w:r></w:p>");
+    let two_paras =
+        format!("<w:p><w:r>{obs}</w:r><w:r><w:t>A</w:t></w:r></w:p><w:p><w:r>{probe}</w:r></w:p>");
+    let body_cell_same = cell(&same_para);
+    let body_cell_two = cell(&two_paras);
+    let x_body = |mode: u32, xml: &str| {
+        find(
+            &crate::layout::testing::passes_mode(xml, Some(mode)).list,
+            'X',
+        )
+        .1
+    };
+    let x_hdr = |mode: u32, hdr: &str| {
+        find(
+            &lay_out_with_header(
+                "<w:p><w:r><w:t>z</w:t></w:r></w:p>",
+                NORMAL,
+                Some(mode),
+                Some(hdr),
+            ),
+            'X',
+        )
+        .1
+    };
+    let unshifted = x_body(15, &body_cell_same);
+    let shifted = x_body(
+        14,
+        &cell(&format!(
+            "<w:p><w:r>{}</w:r></w:p>",
+            column_shift_box("X", ("column", 90), (40, 14), "<wp:wrapNone/>")
+        )),
+    );
+    assert_eq!(x_body(14, &body_cell_same), shifted);
+    assert_eq!(x_body(14, &body_cell_two), shifted);
+    assert_eq!(x_hdr(14, &body_cell_same), shifted);
+    assert_eq!(x_hdr(15, &body_cell_same), unshifted);
+    // Non-cell header paragraphs do not shift in mode 14.
+    assert_eq!(x_hdr(14, &same_para), unshifted);
+    assert_eq!(x_hdr(14, &two_paras), unshifted);
+}
+
 #[test]
 fn sizes_wrap_none_empty_space_only_and_custom_geom_shapes() {
     let shape_width = |geom: &str, blocks: &str| {

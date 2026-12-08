@@ -681,6 +681,7 @@ impl IncrementalLayout {
     ) -> Result<LayoutStep, Error> {
         let mut taken = Pass {
             list: std::mem::replace(&mut pass.list, DisplayList::new(Vec::new())),
+            page_numbers: std::mem::take(&mut pass.page_numbers),
             wraps: std::mem::take(&mut pass.wraps),
             bookmarks: std::mem::take(&mut pass.bookmarks),
             bookmark_numbers: std::mem::take(&mut pass.bookmark_numbers),
@@ -802,5 +803,119 @@ fn collect_mid_pass_preview(
         text_block_pages,
         initial_text_map: initial_text_map.take(),
         text_map_delta: (!delta.is_empty()).then_some(delta),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use f_office_fonts::FontDb;
+    use f_office_opc::Package;
+    use f_office_paint::Page;
+
+    use super::{LayoutStep, PreparedDocx};
+    use crate::testing::{WordParts as _, docx};
+    use crate::{ArtPictures, Options};
+
+    fn run_incremental_pages(
+        bytes: &[u8],
+        fonts: &FontDb,
+        art: &ArtPictures,
+        max_new_pages: Option<usize>,
+        max_blocks: usize,
+    ) -> (Vec<Page>, Vec<Page>) {
+        let package = Package::open(bytes, &f_office_opc::Limits::default()).unwrap();
+        let mut incremental = PreparedDocx::open(package, &Options::base())
+            .unwrap()
+            .into_incremental();
+        let mut previews = Vec::new();
+        loop {
+            match incremental
+                .step((fonts, art), max_new_pages, max_blocks)
+                .unwrap()
+            {
+                LayoutStep::Progress { new_pages, .. } => previews.extend(new_pages),
+                LayoutStep::Finished { laid_out, .. } => {
+                    return (previews, laid_out.value.list.into_pages());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_layout_matches_full_layout_across_page_size_and_continuous_sections() {
+        let portrait = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+        let landscape = r#"<w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+        let mut body = String::new();
+        // Section 1: portrait, single column.
+        body.push_str("<w:p><w:r><w:t>Section 1 portrait opening.</w:t></w:r></w:p>");
+        write!(
+            body,
+            "<w:p><w:pPr><w:sectPr>{portrait}</w:sectPr></w:pPr><w:r><w:t>Section 1 end.</w:t></w:r></w:p>"
+        )
+        .unwrap();
+        // Section 2: landscape on a new page with two columns, followed by a continuous landscape
+        // section so its columns must balance.
+        for i in 1..=5 {
+            write!(
+                body,
+                "<w:p><w:r><w:t>Landscape two-column paragraph {i}.</w:t></w:r></w:p>"
+            )
+            .unwrap();
+        }
+        write!(
+            body,
+            r#"<w:p><w:pPr><w:sectPr><w:type w:val="nextPage"/>{landscape}<w:cols w:num="2" w:space="720"/></w:sectPr></w:pPr><w:r><w:t>Landscape two-column paragraph 6.</w:t></w:r></w:p>"#
+        )
+        .unwrap();
+        // Section 3: continuous landscape, single column.
+        body.push_str("<w:p><w:r><w:t>Section 3 continuous landscape.</w:t></w:r></w:p>");
+        write!(
+            body,
+            r#"<w:sectPr><w:type w:val="continuous"/>{landscape}</w:sectPr>"#
+        )
+        .unwrap();
+
+        let bytes = docx(&body)
+            .word_part(
+                "styles",
+                "styles",
+                "styles.xml",
+                "styles",
+                r#"<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Cambria" w:hAnsi="Cambria"/><w:sz w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults>"#,
+            )
+            .zip()
+            .unwrap();
+        let mut fonts = FontDb::new();
+        f_office_fonts::open_fonts::add_missing(&mut fonts).unwrap();
+        let art = ArtPictures::new();
+        let package = Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let full_pages = crate::layout_lines(&package, (&fonts, &art), &Options::base())
+            .unwrap()
+            .value
+            .list
+            .into_pages();
+        assert_eq!(full_pages.len(), 2);
+        let right_col_in_full = full_pages[1].items().iter().any(|item| match item {
+            f_office_paint::Item::Glyphs(g) => g
+                .glyphs
+                .iter()
+                .any(|gl| gl.x.units() > full_pages[1].width().units() / 2),
+            _ => false,
+        });
+        assert!(
+            right_col_in_full,
+            "section 2 must balance across both columns on page 2 (items: {})",
+            full_pages[1].items().len()
+        );
+
+        let (page_previews, page_stepped) =
+            run_incremental_pages(&bytes, &fonts, &art, Some(1), usize::MAX);
+        assert_eq!(page_stepped, full_pages);
+        assert_eq!(page_previews, full_pages[..page_previews.len()]);
+
+        let (_, block_stepped) = run_incremental_pages(&bytes, &fonts, &art, None, 1);
+        assert_eq!(block_stepped, full_pages);
     }
 }

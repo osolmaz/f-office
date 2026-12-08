@@ -73,6 +73,38 @@ impl LinePlace {
     }
 }
 
+/// How `EdgeSteps` checks glyph edges across a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LineSteps {
+    /// Normal right-edge check and segment restarts.
+    #[default]
+    Checked,
+    /// Pure device steps with no edge check and no segment restarts (line numbers).
+    Alone,
+    /// Pure device steps inside words, moving only word starts (first glyph after a space)
+    /// forward to the nearest dot of their exact place (kashida/Thai-distributed last lines).
+    WordStartsForward,
+    /// Pure device steps inside words, moving only word starts (first glyph after a space) to
+    /// the nearest dot of their exact place (non-last kashida/Thai-distributed justified lines).
+    WordStartsNearest,
+}
+
+impl LineSteps {
+    fn for_paragraph(props: &ParaProps, last: bool) -> Self {
+        let script_justified = props
+            .kashidas
+            .is_some_and(|k| k != crate::props::Kashidas::None)
+            || props.alignment == Some(Alignment::ThaiDistribute);
+        if !script_justified {
+            Self::Checked
+        } else if last {
+            Self::WordStartsForward
+        } else {
+            Self::WordStartsNearest
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Origin {
     x: Length,
@@ -146,9 +178,8 @@ struct Origin {
     /// the dot from which its glyphs take their places: the text after a tab or a list label's
     /// gap adds it to its exact place before it lands on a dot. Zero for every other line.
     segment_rest: Length,
-    /// Whether each glyph lies one step of the glyph before after it ([`Layout::alone_width`])
-    /// and no edge check moves it, as a line number's digits do (`DeviceAdvance`).
-    steps_alone: bool,
+    /// How the right-edge steps check glyph edges across this line.
+    line_steps: LineSteps,
     /// Whole-dot excess beyond the one-dot tolerance between a justified right-to-left line's
     /// far edge ([`crate::grid::Device::right_to_left_far_edge`]) and its shifted start `x`,
     /// absorbed one dot per slot into the trailing reading-order slots of the line's leftmost
@@ -244,7 +275,11 @@ impl Layout<'_> {
         let spacing = free_glyphs(line)
             .filter(|glyph| glyph.spacing != Length::ZERO)
             .map(|glyph| crate::grid::counted_spacing_excess(&self.device, glyph.spacing));
-        self.free_roundings(line).chain(spacing).fold(
+        let bold = free_glyphs(line).filter_map(|glyph| {
+            let (size, per) = self.shaper.bold_counted_extra(glyph)?;
+            Some((size - glyph.counted.units() * per, per))
+        });
+        self.free_roundings(line).chain(spacing).chain(bold).fold(
             (0, 1),
             |(lost, per), (glyph_lost, glyph_per)| {
                 let glyph_per = i128::from(glyph_per.max(1));
@@ -268,7 +303,7 @@ impl Layout<'_> {
     ) -> Option<CountedShares> {
         decisions::counted_edge_shares(&self.context.quirks, || {
             let mut lost = self.free_rounding(line);
-            if line.width() + shift.spread == place.width {
+            if line.fit_width() + shift.spread == place.width {
                 let (w_lost, w_per) =
                     width_parts_rounding(self.column.width, place.start, place.width);
                 lost =
@@ -560,17 +595,10 @@ impl Layout<'_> {
         if let Some(steps) = Self::thai_distribute_steps(line, props, shift.spread) {
             return steps;
         }
-        let has_ea_spread_trigger = line.placed.iter().any(|p| {
-            matches!(
-                p.piece,
-                Piece::Glyph(g)
-                    if g.space == crate::text::SpaceKind::BalancedShrink
-                        || g.gap_island != crate::text::GapIsland::None
-            )
-        });
-        if self.settings.gap_spread == crate::styles::GapSpread::Spread
+        if self
+            .shaper
+            .names_east_asian_default(self.styles.default_run())
             || line.hung
-            || has_ea_spread_trigger
         {
             let pre_mode15_cap =
                 (!self.uses_width_share_mode()).then(|| self.pre_mode15_space_spread_cap(line));
@@ -833,7 +861,14 @@ impl Layout<'_> {
         let centered = if every_line {
             end_mark_share(line, remaining_over, sides, (end, self.device.dots(1)))
         } else {
-            centered_end_mode15(line, remaining_over, sides, end, hung_mode15)
+            centered_end_mode15(
+                line,
+                remaining_over,
+                sides,
+                end,
+                hung_mode15,
+                self.device.dots(1),
+            )
         };
         let (mark_shrink, auto_space, end_share) = centered.unwrap_or_default();
         EastAsianSteps {
@@ -1229,7 +1264,7 @@ impl Layout<'_> {
         // drawing's wrap edge can count from that edge's own dot (`Self::line_edge`).
         let (left, from) = self.line_edge(&place, props);
         let last = self.line_aligned_as_last(line, place);
-        let ea = self.punctuation_steps(line, props, &shift, place.width - line.width(), last);
+        let ea = self.punctuation_steps(line, props, &shift, place.width - line.fit_width(), last);
         let (shift, shares, narrowing) = self.narrowed_shift(line, props, shift, ea);
         let counted_shares = self.counted_shares(line, place, &shift, (shares, ea.mark_shrink));
         let origin = &Origin {
@@ -1258,7 +1293,7 @@ impl Layout<'_> {
             right_to_left: props.flags().bidi.then(|| self.right_to_left_shift(left)),
             starts_at_indent: alignment.starts_at_indent(),
             segment_rest: Length::ZERO,
-            steps_alone: false,
+            line_steps: LineSteps::for_paragraph(props, last),
             rtl_end_excess: 0,
         };
         let (free_space, free_rounding_thousandths) =

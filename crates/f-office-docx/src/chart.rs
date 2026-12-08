@@ -19,8 +19,9 @@ use crate::ns::{A, C, R};
 use crate::params::{
     CHART_DATA_LABEL_INSETS, CHART_EXPONENT_LIMIT, CHART_GAP_WIDTH, CHART_OVERLAP,
     CHART_QUOTIENT_DIGITS, CHART_STYLE_C14_OFFSET, CHART_STYLE_COLUMNS, CHART_STYLE_DARK_TINTS,
-    CHART_STYLE_FLAT_ROWS, CHART_STYLE_LINE_TINT, CHART_STYLE_MAX, CHART_STYLE_SHADE_FLOOR,
-    CHART_STYLED_TITLE_SIZE, CHART_TEXT_SIZE, CHART_TITLE_TEXT_SCALE, MAX_CHART_POINTS,
+    CHART_STYLE_FLAT_ROWS, CHART_STYLE_LINE_TINT, CHART_STYLE_MAX, CHART_STYLE_MINOR_GRID_TINT,
+    CHART_STYLE_SHADE_FLOOR, CHART_STYLED_TITLE_SIZE, CHART_TEXT_SIZE, CHART_TITLE_TEXT_SCALE,
+    MAX_CHART_POINTS,
 };
 use crate::props::FontRef;
 use crate::reader::settings::PlotRules;
@@ -160,12 +161,26 @@ pub struct Columns {
     /// The size of the value axis' labels, in half-points: the size that their own text sets,
     /// else the chart text's; [`Self::label_size`] when the value axis is deleted.
     pub value_label_size: i64,
-    /// The font of the labels (`a:latin` of their `a:defRPr`), the theme's body font when
-    /// they name none.
+    /// The font of the value axis' labels (`a:latin` of their `a:defRPr`), the theme's body font
+    /// when they name none (or the category axis' font when the value axis is deleted).
     pub font: FontRef,
+    /// The font of the category axis' (or scatter x-axis') labels when it differs from
+    /// [`Self::font`], or `None` when both axes share [`Self::font`].
+    pub category_font: Option<FontRef>,
+    /// Bold and italic emphasis of the category axis' and value axis' labels.
+    pub axis_styles: AxisStyles,
     /// The line of the value axis' major gridlines (`c:majorGridlines/c:spPr`), or `None`
     /// without them.
     pub gridlines: Option<ShapeLook>,
+    /// The line of the value axis' minor gridlines (`c:minorGridlines/c:spPr`), or `None`
+    /// without them.
+    pub minor_gridlines: Option<ShapeLook>,
+    /// The line of the category axis' (or scatter x-axis') major gridlines
+    /// (`c:majorGridlines/c:spPr`), or `None` without them.
+    pub x_gridlines: Option<ShapeLook>,
+    /// The line of a scatter chart's x-axis minor gridlines (`c:minorGridlines/c:spPr`), or
+    /// `None` without them.
+    pub x_minor_gridlines: Option<ShapeLook>,
     /// The line of the category axis (`c:spPr` of `c:catAx`).
     pub axis: ShapeLook,
     /// The line of the value axis (`c:spPr` of `c:valAx`), which only a target that draws the
@@ -230,9 +245,23 @@ pub struct Columns {
     /// Optional explicit `<c:ser><c:spPr><a:ln>` outline for each bar/column series, in series
     /// order, drawn under `ChartStyleLook::StyleTwo`.
     pub series_outlines: Vec<Option<ShapeLook>>,
+    /// Per-series resolved error bars (`<c:ser><c:errBars>`), in series order, drawn under
+    /// `ChartStyleLook::StyleTwo`.
+    pub series_error_bars: Vec<Option<ErrorBars>>,
+    /// Per-series mask of unpopulated calendar slots expanded from a serial numeric `<c:dateAx>`,
+    /// used so line series connect across calendar gaps while still breaking on explicit blank
+    /// values. Empty for non-date axes.
+    pub empty_date_slots: Vec<Vec<bool>>,
 }
 
 impl Columns {
+    /// The font of the category axis' (or scatter x-axis') labels: [`Self::category_font`] when
+    /// it differs from the value axis', else [`Self::font`].
+    #[must_use]
+    pub(crate) fn category_font(&self) -> &FontRef {
+        self.category_font.as_ref().unwrap_or(&self.font)
+    }
+
     /// Whether a value axis of the chart, the value axis or the secondary one, writes display
     /// units.
     #[must_use]
@@ -299,9 +328,10 @@ impl Columns {
             .as_ref()
             .and_then(|axis| axis.display_units)
             .map(|units| units.unit);
-        let first_secondary = match self.group {
-            ChartGroup::Combo { bar_count, .. } if self.secondary_axis.is_some() => bar_count,
-            _ => self.series.len(),
+        let first_secondary = if self.secondary_axis.is_some() {
+            self.group.secondary_start().unwrap_or(self.series.len())
+        } else {
+            self.series.len()
         };
         let mut chart = self.clone();
         for (index, series) in chart.series.iter_mut().enumerate() {
@@ -311,6 +341,9 @@ impl Columns {
                 secondary
             };
             series.divide_by(unit)?;
+            if let Some(Some(eb)) = chart.series_error_bars.get_mut(index) {
+                eb.divide_by(unit)?;
+            }
         }
         chart.divide_axes_by(primary, secondary)?;
         Some(chart)
@@ -380,6 +413,10 @@ pub struct SecondaryValueAxis {
     pub format: LabelFormat,
     /// Label size in half-points.
     pub label_size: i64,
+    /// Label font of the secondary right value axis.
+    pub font: FontRef,
+    /// Bold and italic emphasis of the secondary right value axis' labels.
+    pub style: AxisTextStyle,
     /// Label fill color, or `None` for automatic black.
     pub label_fill: Option<DrawColor>,
     /// Axis line look (`c:spPr`).
@@ -421,6 +458,17 @@ pub enum CategoryRotation {
     Vertical,
 }
 
+/// Order of categories along the category axis (`<c:catAx><c:scaling><c:orientation>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CategoryOrder {
+    /// Normal order (`minMax`).
+    #[default]
+    Normal,
+    /// Reversed order (`maxMin`) on a 2-D Cartesian chart under `ChartStyleLook::StyleTwo`,
+    /// also moving the perpendicular value axis to the opposite side.
+    Reversed,
+}
+
 /// The forms of a drawn chart's axes besides both axes shown with their labels next to them,
 /// each on a target that draws it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -445,6 +493,16 @@ pub struct AxisForms {
     pub category_label_skip: Option<u32>,
     /// Explicit category label orientation from `<c:catAx><c:txPr><a:bodyPr rot="..."/>`.
     pub category_rotation: CategoryRotation,
+    /// Category axis ordering (`Normal` for `minMax`, `Reversed` for `maxMin`).
+    pub category_order: CategoryOrder,
+}
+
+impl AxisForms {
+    /// Whether categories run in reversed (`maxMin`) order.
+    #[must_use]
+    pub const fn is_reversed(self) -> bool {
+        matches!(self.category_order, CategoryOrder::Reversed)
+    }
 }
 
 /// Where the category axis crosses the value axis on a target that draws explicit crossings.
@@ -625,6 +683,9 @@ pub enum ChartGroup {
         stacking: BarStacking,
         /// Drop lines and high-low lines, when present (`c:dropLines`, `c:hiLowLines`).
         extras: Option<Box<LineExtras>>,
+        /// Secondary line group `(first_secondary_index, secondary_stacking)` when `<c:plotArea>`
+        /// holds two `<c:lineChart>` groups.
+        secondary: Option<(usize, BarStacking)>,
     },
     /// 2-D areas (`c:areaChart` with `standard`, `stacked`, or `percentStacked` grouping): each
     /// series a filled polygon closed against the category-axis crossing (or stacked onto the
@@ -665,7 +726,7 @@ pub enum ChartGroup {
         /// The view of a 3-D pie, `None` for a 2-D pie.
         view: Option<pie::PieView>,
         /// The fill of each point's slice, in the order of the points.
-        fills: Vec<DrawColor>,
+        fills: Vec<SliceFill>,
         /// The outline of each point's slice, in the order of the points, or `None` for a slice
         /// without one.
         outlines: Vec<Option<SliceOutline>>,
@@ -775,6 +836,31 @@ impl ChartGroup {
     /// Whether category points lie at tick edges (`midCat`) rather than band centers (`between`).
     pub(crate) const fn is_mid_cat(&self) -> bool {
         matches!(*self, Self::Areas { mid_cat: true, .. })
+    }
+
+    /// Index of the first secondary-group series in `Columns::series` for a two-group chart
+    /// (`Combo` or dual `Lines`), or `None` for a single-group chart.
+    pub(crate) const fn secondary_start(&self) -> Option<usize> {
+        match *self {
+            Self::Combo { bar_count, .. } => Some(bar_count),
+            Self::Lines {
+                secondary: Some((start, _)),
+                ..
+            } => Some(start),
+            _ => None,
+        }
+    }
+
+    /// Stacking of the secondary line group in a `Combo` or dual `Lines` chart.
+    pub(crate) const fn secondary_line_stacking(&self) -> Option<BarStacking> {
+        match *self {
+            Self::Combo { line_stacking, .. } => Some(line_stacking),
+            Self::Lines {
+                secondary: Some((_, stacking)),
+                ..
+            } => Some(stacking),
+            _ => None,
+        }
     }
 }
 
@@ -899,6 +985,15 @@ pub enum StyleWidth {
     Automatic,
 }
 
+/// The fill of one slice of a pie chart (`c:pieChart` or `c:pie3DChart`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SliceFill {
+    /// A solid color fill (`a:solidFill` or chart-style color).
+    Color(DrawColor),
+    /// A linear gradient fill (`a:gradFill` with `a:lin`), evaluated over the slice's tight box.
+    Gradient(LinearGradient),
+}
+
 /// A marker at each point of a line chart's series (`c:marker`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Marker {
@@ -911,8 +1006,12 @@ pub struct Marker {
     /// [`CHART_STYLE_MARKER_BASE`]: crate::params::CHART_STYLE_MARKER_BASE
     /// [`CHART_STYLE_MARKER_LINES`]: crate::params::CHART_STYLE_MARKER_LINES
     pub size: Option<Length>,
-    /// Its fill (`a:solidFill` of its `c:spPr`), or `None` for the series' color.
+    /// Its solid fill (`a:solidFill` of its `c:spPr`), or `None` for the series' color (or
+    /// `gradient` when set).
     pub fill: Option<DrawColor>,
+    /// Its linear gradient fill (`a:gradFill` with `a:lin` of its `c:spPr`), taking precedence
+    /// over `fill` when present.
+    pub gradient: Option<LinearGradient>,
     /// Its outline, or `None` for a marker without one (an `a:ln` of `a:noFill`).
     pub outline: Option<MarkerOutline>,
 }
@@ -1018,6 +1117,25 @@ pub struct LegendEntry {
 }
 
 /// What a chart's legend sets of its names beyond their font, size and fill.
+/// Bold and italic emphasis of one chart axis' labels (`b` and `i` of its `a:defRPr`, with
+/// `b` inheriting from `<c:chartSpace><c:txPr>` when omitted).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AxisTextStyle {
+    /// Whether the axis' labels are bold.
+    pub bold: bool,
+    /// Whether the axis' labels are italic.
+    pub italic: bool,
+}
+
+/// Emphasis of a chart's category (or scatter x) axis and primary value axis labels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AxisStyles {
+    /// Emphasis of the category axis' (or scatter x-axis') labels.
+    pub category: AxisTextStyle,
+    /// Emphasis of the primary value axis' labels.
+    pub value: AxisTextStyle,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LegendText {
     /// Whether its names are bold (`b` of the legend's `a:defRPr`).
@@ -2410,16 +2528,18 @@ pub enum LegendBox {
     Other,
 }
 
-/// What a value axis sets of its scale (`c:scaling` and `c:majorUnit`), each `None` when the
-/// application chooses it.
+/// What a value axis sets of its scale (`c:scaling`, `c:majorUnit`, and `c:minorUnit`), each
+/// `None` when the application chooses it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SetScale {
     /// The lowest value (`c:min`).
     pub min: Option<Decimal>,
     /// The highest value (`c:max`).
     pub max: Option<Decimal>,
-    /// The step between two gridlines (`c:majorUnit`), above zero.
+    /// The step between two major gridlines (`c:majorUnit`), above zero.
     pub major_unit: Option<Decimal>,
+    /// The step between two minor gridlines (`c:minorUnit`), above zero.
+    pub minor_unit: Option<Decimal>,
 }
 
 impl SetScale {
@@ -2434,6 +2554,7 @@ impl SetScale {
             min: divided(self.min)?,
             max: divided(self.max)?,
             major_unit: divided(self.major_unit)?,
+            minor_unit: divided(self.minor_unit)?,
         })
     }
 }
@@ -3332,6 +3453,8 @@ struct ChartModel {
     style: Option<ChartStyleInfo>,
     /// The chart text: the size and font that the chart space's text sets for every element.
     text: ChartText,
+    /// Whether `<c:date1904>` is turned on in `<c:chartSpace>`.
+    date_1904: bool,
 }
 
 /// The text properties that a chart part sets for all of its elements (`c:txPr` of
@@ -4178,8 +4301,10 @@ enum SeriesMarker {
 
 /// The look of a series' marker as its `c:spPr` writes it.
 struct MarkerLook {
-    /// Its solid fill (`a:solidFill`), or `None` for no fill element.
+    /// Its solid fill (`a:solidFill`), or `None` for no solid fill element.
     fill: Option<DrawColor>,
+    /// Its linear gradient fill (`a:gradFill` with `a:lin`), when it has no solid fill.
+    gradient: Option<LinearGradient>,
     /// Its outline (`a:ln`).
     outline: WrittenOutline,
 }
@@ -4194,13 +4319,23 @@ enum WrittenOutline {
     Solid(DrawColor, Option<Length>),
 }
 
+/// Resolved marker paint and outline returned by [`MarkerLook::parts`].
+type MarkerParts = (
+    Option<DrawColor>,
+    Option<LinearGradient>,
+    Option<MarkerOutline>,
+);
+
 impl MarkerLook {
-    /// The marker's fill and outline, each `None` as [`Marker`] reads it: the look's own when
-    /// it writes them whole (a solid fill, and an outline of a solid fill with its width), else,
-    /// when `fills` holds ([`PlotRules::fills_marker_looks`]), the chart style's for each part
-    /// that it leaves out and no outline for an outline of `a:noFill`. `None` when `fills` does
-    /// not hold and the look is not whole.
-    fn parts(&self, fills: bool) -> Option<(Option<DrawColor>, Option<MarkerOutline>)> {
+    /// The marker's fill, gradient, and outline, each `None` as [`Marker`] reads it: the look's
+    /// own when it writes them whole (a solid fill, and an outline of a solid fill with its
+    /// width), else, when `fills` holds ([`PlotRules::fills_marker_looks`]), the chart style's for
+    /// each part that it leaves out, a linear gradient fill when written, and no outline for an
+    /// outline of `a:noFill`. `None` when `fills` does not hold and the look is not whole.
+    fn parts(&self, fills: bool) -> Option<MarkerParts> {
+        if self.gradient.is_some() && !fills {
+            return None;
+        }
         let outline = match &self.outline {
             WrittenOutline::Solid(color, Some(width)) => Some(MarkerOutline {
                 color: Some(color.clone()),
@@ -4214,7 +4349,7 @@ impl MarkerLook {
             WrittenOutline::Unwritten => Some(MarkerOutline::STYLE),
             WrittenOutline::Hidden => None,
         };
-        (self.fill.is_some() || fills).then(|| (self.fill.clone(), outline))
+        (self.fill.is_some() || fills).then(|| (self.fill.clone(), self.gradient.clone(), outline))
     }
 }
 
@@ -4260,6 +4395,8 @@ struct ChartSeries {
     point_fills: Vec<pie::PointFill>,
     /// Optional explicit `<c:spPr><a:ln>` outline for bar/column series.
     outline: Option<ShapeLook>,
+    /// Unresolved `<c:errBars>` children on this series.
+    error_bars: Vec<error_bars::ErrorBarsMarkup>,
     /// Its name, as [`series_name`] reads it.
     name: Option<String>,
     /// Its cached values (`c:numCache` of `c:val`), as [`cached_values`] reads them.
@@ -4357,14 +4494,16 @@ struct Axis {
     id: Option<String>,
     /// The side of the plot area that it stands at (`c:axPos`), `None` when it does not read.
     place: Option<AxisPlace>,
-    /// Whether it draws minor gridlines (`c:minorGridlines`).
-    minor_gridlines: bool,
+    /// The line of its minor gridlines (`c:minorGridlines`), `None` without them.
+    minor_gridlines: Option<ElementLook>,
     /// Whether the axis is deleted (`c:delete`), as [`Flag::is_on`] reads it.
     deleted: bool,
     /// Its scale's bounds and direction (`c:scaling`).
     scaling: Scaling,
     /// The distance between two major tick marks (`c:majorUnit`), when the axis sets it.
     major_unit: Option<Decimal>,
+    /// The distance between two minor tick marks (`c:minorUnit`), when the axis sets it.
+    minor_unit: Option<Decimal>,
     /// Where its labels stand (`c:tickLblPos`).
     labels: LabelPosition,
     /// Explicit label skip interval (`c:tickLblSkip`, `>= 1`), or `None` when automatic.
@@ -4375,6 +4514,8 @@ struct Axis {
     label_size: Option<i64>,
     /// The font of its labels, as [`text_font`] reads it.
     label_font: Option<FontRef>,
+    /// Bold and italic attributes of its labels (`c:txPr/a:p/a:pPr/a:defRPr`).
+    label_emphasis: Emphasis,
     /// The fill of its labels, as [`text_fill`] reads it.
     label_fill: Look<Option<DrawColor>>,
     /// The line of its major gridlines (`c:majorGridlines/c:spPr`), or `None` without them.
@@ -4391,6 +4532,13 @@ struct Axis {
     /// whose `sourceLinked` is off), or `None` when it sets none or takes the source's, the
     /// format code of the series' caches.
     own_format: Option<FormatCode>,
+    /// The raw `formatCode` attribute of `<c:numFmt>`, even when `sourceLinked` is on (fallback
+    /// for `<c:dateAx>` when the category cache writes `"General"`).
+    raw_format: Option<FormatCode>,
+    /// `<c:baseTimeUnit>` of a `<c:dateAx>`, if written.
+    base_time_unit: Option<date_axis::TimeUnit>,
+    /// `<c:majorTimeUnit>` of a `<c:dateAx>`, if written.
+    major_time_unit: Option<date_axis::TimeUnit>,
     /// Its display units (`c:dispUnits`), as [`DisplayUnits::read`] reads them.
     display_units: Option<DisplayUnits>,
     /// The label of its display units (`c:dispUnitsLbl`) as a title, as [`DisplayUnits::read`]
@@ -4410,6 +4558,7 @@ impl Axis {
             min: self.scaling.min,
             max: self.scaling.max,
             major_unit: self.major_unit,
+            minor_unit: self.minor_unit,
         }
     }
 }
@@ -4563,6 +4712,13 @@ struct DrawnLines {
     area: ShapeLook,
     /// The major gridlines of the value axis, or `None` without them.
     gridlines: Option<ShapeLook>,
+    /// The minor gridlines of the value axis, or `None` without them.
+    minor_gridlines: Option<ShapeLook>,
+    /// The major gridlines of the category axis (or scatter chart's x axis), or `None` without
+    /// them.
+    x_gridlines: Option<ShapeLook>,
+    /// The minor gridlines of a scatter chart's x axis, or `None` without them.
+    x_minor_gridlines: Option<ShapeLook>,
     /// The line of the category axis.
     axis: ShapeLook,
     /// The line of the value axis, without a line when the target does not draw it.
@@ -4594,32 +4750,58 @@ pub(super) enum StyleLineMode {
 }
 
 impl DrawnLines {
-    /// The lines of a chart's `area`, of its `category` axis (its line and tick marks) and of
-    /// its `value` axis (its gridlines, line and tick marks): each element without properties
-    /// in the style look when `style` is active, and the value axis' line and the tick marks only
-    /// when the target draws them (`axis_lines`). Their warnings go to `warnings`.
+    /// The lines of a chart's `area`, of its `category` axis (its major gridlines when drawn,
+    /// line, and tick marks) and of its `value` axis (its gridlines, line and tick marks): each
+    /// element without properties in the style look when `style` is active, and the value axis'
+    /// line and the tick marks only when the target draws them (`axis_lines`). Their warnings go
+    /// to `warnings`.
     fn of(
         area: ElementLook,
-        category: (ElementLook, Option<TickMark>),
-        value: (Option<ElementLook>, ElementLook, Option<TickMark>),
+        category: (
+            Option<ElementLook>,
+            Option<ElementLook>,
+            ElementLook,
+            Option<TickMark>,
+        ),
+        value: (
+            Option<ElementLook>,
+            Option<ElementLook>,
+            ElementLook,
+            Option<TickMark>,
+        ),
         (axis_lines, style): (bool, StyleLineMode),
         warnings: &mut Warnings<DrawingMlWarning>,
     ) -> Self {
-        let mut drawn = |look: ElementLook, fill: Option<DrawColor>| {
+        let mut drawn_with = |look: ElementLook, fill: Option<DrawColor>, tint: i64| {
             let geometry = if fill.is_some() {
                 Geometry::Rect
             } else {
                 Geometry::Line
             };
-            let look = look.drawn(style, (geometry, fill));
+            let look = look.drawn_tinted(style, (geometry, fill), tint);
             warnings.extend(look.warnings, std::convert::identity);
             look.value
         };
-        let area = drawn(area, Some(DrawColor::scheme(SchemeSlot::Light1)));
-        let gridlines = value.0.map(|look| drawn(look, None));
-        let axis = drawn(category.0, None);
+        let area = drawn_with(
+            area,
+            Some(DrawColor::scheme(SchemeSlot::Light1)),
+            CHART_STYLE_LINE_TINT,
+        );
+        let gridlines = value
+            .0
+            .map(|look| drawn_with(look, None, CHART_STYLE_LINE_TINT));
+        let minor_gridlines = value
+            .1
+            .map(|look| drawn_with(look, None, CHART_STYLE_MINOR_GRID_TINT));
+        let x_gridlines = category
+            .0
+            .map(|look| drawn_with(look, None, CHART_STYLE_LINE_TINT));
+        let x_minor_gridlines = category
+            .1
+            .map(|look| drawn_with(look, None, CHART_STYLE_MINOR_GRID_TINT));
+        let axis = drawn_with(category.2, None, CHART_STYLE_LINE_TINT);
         let value_axis = if axis_lines {
-            drawn(value.1, None)
+            drawn_with(value.2, None, CHART_STYLE_LINE_TINT)
         } else {
             ShapeLook::plain(Geometry::Line, None, None)
         };
@@ -4627,11 +4809,14 @@ impl DrawnLines {
         Self {
             area,
             gridlines,
+            minor_gridlines,
+            x_gridlines,
+            x_minor_gridlines,
             axis,
             value_axis,
             ticks: OutsideTicks {
-                category: outside(category.1),
-                value: outside(value.2),
+                category: outside(category.3),
+                value: outside(value.3),
             },
         }
     }
@@ -4679,13 +4864,25 @@ impl ElementLook {
         style: StyleLineMode,
         (geometry, fill): (Geometry, Option<DrawColor>),
     ) -> Look<ShapeLook> {
+        self.drawn_tinted(style, (geometry, fill), CHART_STYLE_LINE_TINT)
+    }
+
+    /// Like [`Self::drawn`], using linear-light tint `tint` for bare tinted lines (e.g.
+    /// [`CHART_STYLE_LINE_TINT`] for axes/major gridlines, [`CHART_STYLE_MINOR_GRID_TINT`] for
+    /// minor gridlines).
+    fn drawn_tinted(
+        self,
+        style: StyleLineMode,
+        (geometry, fill): (Geometry, Option<DrawColor>),
+        tint: i64,
+    ) -> Look<ShapeLook> {
         if self.written || style == StyleLineMode::None {
             return self.look;
         }
         let color = if fill.is_none() && style == StyleLineMode::LegacyDarkAxes {
             DrawColor::scheme(SchemeSlot::Dark1)
         } else {
-            DrawColor::scheme(SchemeSlot::Dark1).tinted(CHART_STYLE_LINE_TINT)
+            DrawColor::scheme(SchemeSlot::Dark1).tinted(tint)
         };
         // The first line style of the theme's format scheme.
         let look = ShapeLook::in_line_style(geometry, fill, (color, 1));
@@ -4904,6 +5101,7 @@ impl ChartModel {
             blanks: BlankPoints::read(doc, chart),
             area,
             plot_area_look,
+            date_1904: Flag::of(doc, space, "date1904").is_on(),
         })
     }
 }
@@ -5218,6 +5416,7 @@ impl ChartSeries {
             no_fill,
             point_fills: Vec::new(),
             outline,
+            error_bars: error_bars::ErrorBarsMarkup::read_all(reader, ser),
             name: series_name(doc, ser),
             values: cached_values(reader, ser, values),
             format,
@@ -5339,6 +5538,7 @@ impl SeriesMarker {
                 symbol: style_symbol()?,
                 size: None,
                 fill: None,
+                gradient: None,
                 outline: Some(MarkerOutline::STYLE),
             })),
             Self::Drawn { symbol, size, look } => {
@@ -5347,15 +5547,16 @@ impl SeriesMarker {
                     None if fills => style_symbol()?,
                     None => return Err(ChartReason::LineMarkers),
                 };
-                let (fill, outline) = match look {
+                let (fill, gradient, outline) = match look {
                     Some(look) => look.parts(fills).ok_or(ChartReason::LineMarkers)?,
-                    None if styled || fills => (None, Some(MarkerOutline::STYLE)),
+                    None if styled || fills => (None, None, Some(MarkerOutline::STYLE)),
                     None => return Err(ChartReason::LineMarkers),
                 };
                 Ok(Some(Marker {
                     symbol,
                     size: *size,
                     fill,
+                    gradient,
                     outline,
                 }))
             }
@@ -5390,6 +5591,14 @@ impl SeriesMarker {
                 .and_then(|solid| DrawColor::read(doc, solid, warnings))
         };
         let fill = solid(doc, props, &mut warnings);
+        let grad_node = doc.child(props, A, "gradFill");
+        let gradient = fill
+            .is_none()
+            .then(|| grad_node.and_then(|g| LinearGradient::read(doc, g, &mut warnings)))
+            .flatten();
+        if grad_node.is_some() && gradient.is_none() {
+            return Self::Other;
+        }
         let outline = match doc.child(props, A, "ln") {
             None => WrittenOutline::Unwritten,
             Some(ln) if doc.child(ln, A, "noFill").is_some() => WrittenOutline::Hidden,
@@ -5404,9 +5613,10 @@ impl SeriesMarker {
                 WrittenOutline::Solid(color, width)
             }
         };
-        // Only a solid fill and an outline: no effect, 3-D look or other fill.
+        // Only a solid or linear gradient fill and an outline: no effect, 3-D look or other fill.
         let plain = doc.child_elements(props).all(|child| {
             doc.is(child, A, "solidFill")
+                || (doc.is(child, A, "gradFill") && gradient.is_some())
                 || doc.is(child, A, "ln")
                 || doc.is(child, A, "effectLst") && doc.child_elements(child).next().is_none()
         });
@@ -5416,7 +5626,11 @@ impl SeriesMarker {
         Self::Drawn {
             symbol,
             size,
-            look: Some(MarkerLook { fill, outline }),
+            look: Some(MarkerLook {
+                fill,
+                gradient,
+                outline,
+            }),
         }
     }
 }
@@ -5493,18 +5707,29 @@ impl Lines {
                 let (width, dash) = line.stroke(rules)?;
                 (Some(width), dash)
             };
+            let bare_hidden = line.hidden && hidden == HiddenLine::MarkersAlone;
             let marker = line.marker.marker(
                 style_index,
-                (line.styled, self.shows_markers),
+                (
+                    line.styled || (bare_hidden && rules.fills_marker_looks()),
+                    self.shows_markers,
+                ),
                 rules.fills_marker_looks(),
             )?;
             if width.is_none() {
-                let fill = marker.as_ref().and_then(|marker| {
+                let mut fill = marker.as_ref().and_then(|marker| {
                     marker
                         .fill
                         .clone()
                         .or_else(|| marker.outline.as_ref().and_then(|o| o.color.clone()))
                 });
+                if fill.is_none() && marker.is_some() && rules.fills_marker_looks() {
+                    let palette = palette.ok_or(ChartReason::ChartStyle)?;
+                    fill = Some(
+                        style_color_for(palette, style_index, style_count)
+                            .ok_or(ChartReason::StyleColors)?,
+                    );
+                }
                 series.fill = Warned::new(fill, Warnings::new());
                 series.no_fill = series.fill.value.is_none() && marker.is_none();
             }
@@ -5697,7 +5922,9 @@ impl Axis {
             kind,
             id: value(doc, node, "axId").map(str::to_owned),
             place: val_case(reader, node, "axPos", AXIS_PLACE),
-            minor_gridlines: doc.child(node, C, "minorGridlines").is_some(),
+            minor_gridlines: doc
+                .child(node, C, "minorGridlines")
+                .map(|lines| line_look(doc, lines)),
             deleted: Flag::of(doc, node, "delete").reads_on(reader.missing_chart_flags(), false),
             scaling: Scaling {
                 min,
@@ -5706,6 +5933,7 @@ impl Axis {
                 orientation,
             },
             major_unit: read_value(reader, node, "majorUnit", Decimal::parse),
+            minor_unit: read_value(reader, node, "minorUnit", Decimal::parse),
             labels: val_case(reader, node, "tickLblPos", LABEL_POSITION)
                 .unwrap_or(LabelPosition::NextTo),
             label_skip: read_value(reader, node, "tickLblSkip", f_office_drawingml::integer)
@@ -5714,6 +5942,7 @@ impl Axis {
             label_rotation: text_rotation(doc, node),
             label_size: text_size(reader, node),
             label_font: text_font(doc, node),
+            label_emphasis: Emphasis::read(doc, node),
             label_fill: text_fill(doc, node),
             gridlines: doc
                 .child(node, C, "majorGridlines")
@@ -5729,6 +5958,9 @@ impl Axis {
                 .child(node, C, "title")
                 .map(|title| shown_title(reader, title, OwnText::Undrawn)),
             own_format: own_format(doc, node),
+            raw_format: date_axis::axis_num_fmt(doc, node),
+            base_time_unit: date_axis::read_time_unit(reader, node, "baseTimeUnit"),
+            major_time_unit: date_axis::read_time_unit(reader, node, "majorTimeUnit"),
             display_units,
             unit_label: unit_label.flatten(),
             no_multi_lvl_lbl: Flag::of(doc, node, "noMultiLvlLbl")
@@ -5837,61 +6069,104 @@ impl Part {
         let (axis_lines, line_palette, style_palette, style) =
             chart_style_modes(chart.style, rules);
         let mut warnings = Warnings::new();
-        let DrawnGroup {
-            mut group,
-            series: mut drawn_series,
-            vary_by_category,
-            x_format,
-            line_ax_ids,
-        } = drawn_group(
+        let mut resolved = drawn_group(
             chart.groups,
+            &chart.axes,
             (line_palette, style_palette),
             rules,
             &mut warnings,
         )?;
-        omit_uncached_series(&mut group, &mut drawn_series, rules)?;
+        omit_uncached_series(&mut resolved.group, &mut resolved.series, rules)?;
         let (category_axis, value_axis, secondary_val_axis, axis_text) = drawn_axes(
             chart.axes,
-            (&mut group, &line_ax_ids, &drawn_series),
+            (&mut resolved.group, &resolved.line_ax_ids, &resolved.series),
             (&chart.text, rules),
         )?;
         let legend = drawn_legend(chart.legend, &chart.text);
-        group_limits(x_format.as_ref(), &category_axis)?;
+        group_limits(resolved.x_format.as_ref(), &category_axis)?;
         let secondary_axis = build_secondary_axis(
             secondary_val_axis,
-            (&group, &drawn_series),
+            (&resolved.group, &resolved.series),
             (&chart.text, rules, axis_lines, style),
             &mut warnings,
         )?;
         let title = drawn_title(chart.title, rules, &chart.text, &mut warnings)?;
         let plot_place = plot_place(chart.plot_layout.as_ref());
-        let category_crossing =
-            category_crossing(&group, (category_axis.crosses, value_axis.crosses), rules);
-        let value_format = value_format(&group, &value_axis, &drawn_series, rules);
+        let category_crossing = category_crossing(
+            &resolved.group,
+            (category_axis.crosses, value_axis.crosses),
+            rules,
+        );
+        let value_format = value_format(&resolved.group, &value_axis, &resolved.series, rules);
+        let group = resolved.group;
+        let date_ctx = (
+            &group,
+            &category_axis,
+            chart.blanks,
+            chart.data_table,
+            chart.date_1904,
+        );
         let resolved = resolve_series_table(
-            (drawn_series, vary_by_category),
-            (&group, &category_axis, chart.blanks, chart.data_table),
+            (resolved.series, resolved.vary_by_category),
+            date_ctx,
             (rules, plot_place, &chart.text, style_palette, style),
             &mut warnings,
         )?;
-        extend_warnings(
-            &mut warnings,
-            [legend.fill.warnings, axis_text.titles.warnings],
-        );
         let (scale, display_units) = (value_axis.set_scale(), value_axis.display_units);
         let (lines, category_label_fill, value_label_fill) = drawn_lines(
             chart.area,
             (category_axis, value_axis),
-            (axis_lines, style),
+            (axis_lines, style, &group),
             &mut warnings,
+        );
+        Ok(Self::assemble(
+            (lines, category_label_fill, value_label_fill),
+            (group, resolved, legend, axis_text),
+            (title, plot_place, scale, category_crossing, value_format),
+            (
+                secondary_axis,
+                display_units,
+                chart.plot_area_look,
+                axis_lines,
+            ),
+            warnings,
+        ))
+    }
+
+    fn assemble(
+        (lines, category_label_fill, value_label_fill): (
+            DrawnLines,
+            Option<DrawColor>,
+            Option<DrawColor>,
+        ),
+        (group, resolved, legend, axis_text): (ChartGroup, ResolvedSeries, DrawnLegend, AxisText),
+        (title, plot_place, scale, category_crossing, value_format): (
+            Option<Title>,
+            PlotPlace,
+            SetScale,
+            Option<CategoryCrossing>,
+            Option<LabelFormat>,
+        ),
+        (secondary_axis, display_units, plot_area_look, axis_lines): (
+            Option<Box<SecondaryValueAxis>>,
+            Option<DisplayUnits>,
+            Option<ShapeLook>,
+            bool,
+        ),
+        mut warnings: Warnings<DrawingMlWarning>,
+    ) -> Look<Self> {
+        let mut axis_forms = axis_text.forms;
+        if let Some(skip) = resolved.date_label_skip {
+            axis_forms.category_label_skip = Some(skip);
+        }
+        extend_warnings(
+            &mut warnings,
+            [legend.fill.warnings, axis_text.titles.warnings],
         );
         let part = Self {
             area: lines.area,
             columns: Columns {
-                other_labels: resolved
-                    .series
-                    .iter()
-                    .any(|s| s.labels == SeriesLabels::Other),
+                other_labels: resolved.other_labels,
                 series: resolved.series,
                 categories: resolved.categories,
                 group,
@@ -5903,7 +6178,12 @@ impl Part {
                 legend_size: legend.size,
                 value_label_size: axis_text.value_size,
                 font: axis_text.font,
+                category_font: axis_text.category_font,
+                axis_styles: axis_text.styles,
                 gridlines: lines.gridlines,
+                minor_gridlines: lines.minor_gridlines,
+                x_gridlines: lines.x_gridlines,
+                x_minor_gridlines: lines.x_minor_gridlines,
                 axis: lines.axis,
                 value_axis: lines.value_axis,
                 ticks: lines.ticks,
@@ -5919,39 +6199,46 @@ impl Part {
                 legend_font: legend.font,
                 legend_fill: legend.fill.value,
                 legend_text: legend.text,
-                axis_forms: axis_text.forms,
+                axis_forms,
                 secondary_axis,
                 data_table: resolved.data_table,
                 display_units,
                 unit_label: axis_text.unit_label,
                 draw_unit_labels: false,
-                plot_area_look: box_look_when(axis_lines, chart.plot_area_look),
+                plot_area_look: box_look_when(axis_lines, plot_area_look),
                 legend_box_look: box_look_when(axis_lines, legend.box_look),
                 series_outlines: resolved.series_outlines,
+                series_error_bars: resolved.series_error_bars,
+                empty_date_slots: resolved.empty_date_slots,
             },
         };
-        Ok(Warned::new(part, warnings))
+        Warned::new(part, warnings)
     }
 }
 
 /// Drawn series, outlines, category names/levels, and optional data table for [`Part::of`].
 struct ResolvedSeries {
     series: Vec<Series>,
+    other_labels: bool,
     series_outlines: Vec<Option<ShapeLook>>,
+    series_error_bars: Vec<Option<ErrorBars>>,
     categories: usize,
     data_table: Option<Box<DataTable>>,
     category_names: Option<Vec<String>>,
     category_levels: Option<CategoryLevels>,
+    date_label_skip: Option<u32>,
+    empty_date_slots: Vec<Vec<bool>>,
 }
 
 /// Resolves drawn series, bar outlines, category labels, and optional data table for a chart part.
 fn resolve_series_table(
     (mut drawn_series, vary_by_category): (Vec<ChartSeries>, bool),
-    (group, category_axis, blanks, data_table_markup): (
+    (group, category_axis, blanks, data_table_markup, date_1904): (
         &ChartGroup,
         &Axis,
         BlankPoints,
         Option<DataTableMarkup>,
+        bool,
     ),
     (rules, plot_place, text, style_palette, style): (
         PlotRules,
@@ -5962,29 +6249,68 @@ fn resolve_series_table(
     ),
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> Result<ResolvedSeries, ChartReason> {
+    let numeric_date = date_axis::is_numeric_date_axis(
+        category_axis,
+        date_axis::has_numeric_categories(&drawn_series),
+        rules,
+    );
+    let raw_categories: Vec<CategoryCache> = if numeric_date {
+        drawn_series.iter().map(|s| s.categories.clone()).collect()
+    } else {
+        Vec::new()
+    };
     let first_categories = first_categories(group, &drawn_series);
     let series_outlines = bar_series_outlines(group, &mut drawn_series, rules);
-    let series = drawn_series_of(
+    let mut series_error_bars =
+        error_bars::resolve_series_error_bars(group, &mut drawn_series, rules, warnings);
+    let mut series = drawn_series_of(
         drawn_series,
         vary_by_category,
         ((group, blanks), rules, text, style_palette),
         warnings,
     )?;
+    let date_expanded = if numeric_date {
+        Some(date_axis::expand_date_axis(
+            category_axis,
+            &raw_categories,
+            &mut series,
+            &mut series_error_bars,
+            (date_1904, rules),
+        )?)
+    } else {
+        None
+    };
     let (categories, data_table) = resolve_categories_and_data_table(
         &series,
         data_table_markup,
         (rules, plot_place, group, text, style),
         warnings,
     )?;
-    let (category_names, category_levels) =
-        category_names_and_levels(first_categories, category_axis, categories, rules);
+    let (category_names, category_levels, date_label_skip, empty_date_slots) =
+        if let Some(expanded) = date_expanded {
+            (
+                Some(expanded.category_names),
+                None,
+                expanded.label_skip,
+                expanded.empty_date_slots,
+            )
+        } else {
+            let (names, levels) =
+                category_names_and_levels(first_categories, category_axis, categories, rules);
+            (names, levels, None, Vec::new())
+        };
+    let other_labels = series.iter().any(|s| s.labels == SeriesLabels::Other);
     Ok(ResolvedSeries {
         series,
+        other_labels,
         series_outlines,
+        series_error_bars,
         categories,
         data_table,
         category_names,
         category_levels,
+        date_label_skip,
+        empty_date_slots,
     })
 }
 
@@ -6085,7 +6411,7 @@ fn extend_warnings<const N: usize>(
 fn drawn_lines(
     area: ElementLook,
     (category_axis, value_axis): (Axis, Axis),
-    (axis_lines, style): (bool, StyleLineMode),
+    (axis_lines, style, group): (bool, StyleLineMode, &ChartGroup),
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> (DrawnLines, Option<DrawColor>, Option<DrawColor>) {
     extend_warnings(
@@ -6097,15 +6423,30 @@ fn drawn_lines(
     );
     let (value_line, value_ticks) =
         shown_axis_line(value_axis.deleted, value_axis.line, value_axis.tick_marks);
-    let cat_line = shown_axis_line(
+    let (cat_line, cat_ticks) = shown_axis_line(
         category_axis.deleted,
         category_axis.line,
         category_axis.tick_marks,
     );
+    let is_2d = !matches!(group, ChartGroup::Columns3D { .. });
+    let x_gridlines = (matches!(group, ChartGroup::Scatter { .. }) || (axis_lines && is_2d))
+        .then_some(category_axis.gridlines)
+        .flatten();
+    let x_minor_gridlines = (matches!(group, ChartGroup::Scatter { .. }) && axis_lines)
+        .then_some(category_axis.minor_gridlines)
+        .flatten();
+    let minor_gridlines = (axis_lines && is_2d)
+        .then_some(value_axis.minor_gridlines)
+        .flatten();
     let lines = DrawnLines::of(
         area,
-        cat_line,
-        (value_axis.gridlines, value_line, value_ticks),
+        (x_gridlines, x_minor_gridlines, cat_line, cat_ticks),
+        (
+            value_axis.gridlines,
+            minor_gridlines,
+            value_line,
+            value_ticks,
+        ),
         (axis_lines, style),
         warnings,
     );
@@ -6273,12 +6614,48 @@ struct DrawnGroup {
     line_ax_ids: Vec<String>,
 }
 
+/// Returns the `<c:axId>` of the secondary right value axis in `axes`, if present.
+fn secondary_val_axis_id(axes: &[Axis]) -> Option<String> {
+    axes.iter()
+        .find(|a| a.kind == AxisKind::Value && a.place == Some(AxisPlace::Right))
+        .and_then(|a| a.id.clone())
+}
+
+/// Resolves a single `<c:lineChart>` group into [`DrawnGroup`].
+fn drawn_single_lines(
+    lines: Lines,
+    line_palette: Option<StylePalette>,
+    hidden_line: HiddenLine,
+    rules: PlotRules,
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<DrawnGroup, ChartReason> {
+    let ResolvedLines {
+        looks,
+        stacking,
+        extras,
+        series,
+    } = lines.drawn(line_palette, hidden_line, rules, warnings)?;
+    Ok(DrawnGroup {
+        group: ChartGroup::Lines {
+            looks,
+            stacking,
+            extras,
+            secondary: None,
+        },
+        series,
+        vary_by_category: false,
+        x_format: None,
+        line_ax_ids: Vec::new(),
+    })
+}
+
 /// The group of a drawn case with its series, or why `groups` are not a drawn case's: not one
 /// group, horizontal bars, bars that are not clustered, lines that are not a drawn case's
 /// ([`Lines::drawn`]), scatter points on a target that does not draw them (`rules`,
 /// [`PlotRules::draws_scatter`]) or that are not a drawn case's ([`Scatter::drawn`]).
 fn drawn_group(
     groups: Vec<Group>,
+    axes: &[Axis],
     (line_palette, style_palette): (Option<StylePalette>, Option<StylePalette>),
     rules: PlotRules,
     warnings: &mut Warnings<DrawingMlWarning>,
@@ -6291,23 +6668,7 @@ fn drawn_group(
     let bars = match <[Group; 1]>::try_from(groups) {
         Ok([Group::Bars(bars)]) => bars,
         Ok([Group::Lines(lines)]) => {
-            let ResolvedLines {
-                looks,
-                stacking,
-                extras,
-                series,
-            } = lines.drawn(line_palette, hidden_line, rules, warnings)?;
-            return Ok(DrawnGroup {
-                group: ChartGroup::Lines {
-                    looks,
-                    stacking,
-                    extras,
-                },
-                series,
-                vary_by_category: false,
-                x_format: None,
-                line_ax_ids: Vec::new(),
-            });
+            return drawn_single_lines(lines, line_palette, hidden_line, rules, warnings);
         }
         Ok([Group::Areas(areas)]) => {
             return drawn_areas(areas, style_palette, rules, warnings);
@@ -6327,7 +6688,16 @@ fn drawn_group(
         }
         // Pies and doughnuts have their own drawn cases ([`pie::part`], [`pie::doughnut_part`]).
         Ok([Group::Pie(_) | Group::Doughnut(_)]) => return Err(ChartReason::OtherGroup),
-        Err(groups) => return drawn_combo(groups, (line_palette, style_palette), rules, warnings),
+        Err(groups) => {
+            let sec_val_id = secondary_val_axis_id(axes);
+            return drawn_combo(
+                groups,
+                (line_palette, style_palette),
+                sec_val_id.as_deref(),
+                rules,
+                warnings,
+            );
+        }
     };
     let (gap, overlap) = (bars.gap, bars.overlap);
     let group = if let Some(solid) = &bars.solid {
@@ -6491,13 +6861,24 @@ fn drawn_areas(
 fn drawn_combo(
     groups: Vec<Group>,
     (line_palette, style_palette): (Option<StylePalette>, Option<StylePalette>),
+    secondary_val_id: Option<&str>,
     rules: PlotRules,
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> Result<DrawnGroup, ChartReason> {
-    let Ok([Group::Bars(bars), Group::Lines(lines)] | [Group::Lines(lines), Group::Bars(bars)]) =
-        <[Group; 2]>::try_from(groups)
-    else {
-        return Err(ChartReason::NotOneGroup);
+    let (bars, lines) = match <[Group; 2]>::try_from(groups) {
+        Ok([Group::Bars(bars), Group::Lines(lines)] | [Group::Lines(lines), Group::Bars(bars)]) => {
+            (bars, lines)
+        }
+        Ok([Group::Lines(first), Group::Lines(second)]) => {
+            return drawn_dual_lines(
+                (first, second),
+                line_palette,
+                secondary_val_id,
+                rules,
+                warnings,
+            );
+        }
+        _ => return Err(ChartReason::NotOneGroup),
     };
     if bars.direction != BarDirection::Vertical {
         return Err(ChartReason::NotOneGroup);
@@ -6561,6 +6942,61 @@ fn drawn_combo(
     })
 }
 
+/// Resolves a two-group `<c:lineChart>` + `<c:lineChart>` chart (typically primary left `valAx` +
+/// secondary right `valAx`) under `ChartStyleLook::StyleTwo`, ordering primary lines before
+/// secondary lines regardless of XML element order.
+fn drawn_dual_lines(
+    (first, second): (Lines, Lines),
+    line_palette: Option<StylePalette>,
+    secondary_val_id: Option<&str>,
+    rules: PlotRules,
+    warnings: &mut Warnings<DrawingMlWarning>,
+) -> Result<DrawnGroup, ChartReason> {
+    if !rules.draws_style_look() {
+        return Err(ChartReason::NotOneGroup);
+    }
+    let uses_sec =
+        |g: &Lines| secondary_val_id.is_some_and(|id| g.ax_ids.iter().any(|ref_id| ref_id == id));
+    let (primary, secondary) = if uses_sec(&first) && !uses_sec(&second) {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let pri_count = primary.series.len();
+    let total = pri_count + secondary.series.len();
+    let line_ax_ids = secondary.ax_ids.clone();
+    let pri = primary.drawn_with(
+        line_palette,
+        HiddenLine::MarkersAlone,
+        rules,
+        Some((0, total)),
+        warnings,
+    )?;
+    let sec = secondary.drawn_with(
+        line_palette,
+        HiddenLine::MarkersAlone,
+        rules,
+        Some((pri_count, total)),
+        warnings,
+    )?;
+    let mut looks = pri.looks;
+    looks.extend(sec.looks);
+    let mut series = pri.series;
+    series.extend(sec.series);
+    Ok(DrawnGroup {
+        group: ChartGroup::Lines {
+            looks,
+            stacking: pri.stacking,
+            extras: None,
+            secondary: Some((pri_count, sec.stacking)),
+        },
+        series,
+        vary_by_category: false,
+        x_format: None,
+        line_ax_ids,
+    })
+}
+
 /// Omits series whose `<c:val>` is a `<c:numRef>` without `<c:numCache>` (`CachedValues::Uncached`)
 /// on targets that draw blank points (`rules.draws_blank_points()`) for groups that support blank
 /// points (`group.has_blank_points()`). Runs after [`drawn_group`] so style-palette colors stay
@@ -6595,9 +7031,19 @@ fn omit_uncached_series(
 /// Drops line looks and updates `bar_count` for `group` matching the surviving series mask `keep`.
 fn retain_group_looks(group: &mut ChartGroup, keep: &[bool]) -> Result<(), ChartReason> {
     match group {
-        ChartGroup::Lines { looks, .. } => {
+        ChartGroup::Lines {
+            looks, secondary, ..
+        } => {
             let mut it = keep.iter().copied();
             looks.retain(|_| it.next().unwrap_or(false));
+            if let Some((start, _)) = secondary {
+                let kept_pri = keep.iter().take(*start).filter(|&&k| k).count();
+                let kept_sec = keep.iter().skip(*start).filter(|&&k| k).count();
+                if kept_pri == 0 || kept_sec == 0 {
+                    return Err(ChartReason::SeriesValues);
+                }
+                *start = kept_pri;
+            }
         }
         ChartGroup::Areas { outlines, .. } => {
             let mut it = keep.iter().copied();
@@ -6825,8 +7271,12 @@ struct AxisText {
     size: i64,
     /// The size of the value axis' labels, in half-points.
     value_size: i64,
-    /// The font of the labels.
+    /// The font of the value axis' labels (or category axis' when the value axis is deleted).
     font: FontRef,
+    /// The font of the category axis' labels when it differs from [`Self::font`].
+    category_font: Option<FontRef>,
+    /// Bold and italic emphasis of the category and value axes' labels.
+    styles: AxisStyles,
     /// The forms of the axes.
     forms: AxisForms,
     /// The titles of the axes ([`axis_titles`]).
@@ -6860,21 +7310,24 @@ fn drawn_axes(
     (text, rules): (&ChartText, PlotRules),
 ) -> Result<(Axis, Axis, Option<Axis>, AxisText), ChartReason> {
     let text_categories = has_text_categories(series);
+    let numeric_categories = date_axis::has_numeric_categories(series);
+    let cat_ctx = (text_categories, numeric_categories, rules);
     let (mut category_axis, mut value_axis, secondary_axis) = match group {
         ChartGroup::Scatter { .. } => {
-            let (x, y) = x_and_y(axes)?;
+            let (x, y) = x_and_y(axes, rules)?;
             (x, y, None)
         }
-        ChartGroup::Combo { .. } if axes.len() > 2 => {
-            combo_secondary_axes(axes, line_ax_ids, text_categories)?
-        }
+        ChartGroup::Combo { .. }
+        | ChartGroup::Lines {
+            secondary: Some(_), ..
+        } if axes.len() > 2 => combo_secondary_axes(axes, line_ax_ids, cat_ctx)?,
         ChartGroup::Columns { .. }
         | ChartGroup::Bars { .. }
         | ChartGroup::Columns3D { .. }
         | ChartGroup::Lines { .. }
         | ChartGroup::Areas { .. }
         | ChartGroup::Combo { .. } => {
-            let (cat, val) = category_and_value(axes, text_categories).ok_or(ChartReason::Axes)?;
+            let (cat, val) = category_and_value(axes, cat_ctx).ok_or(ChartReason::Axes)?;
             (cat, val, None)
         }
         // Pies and doughnuts have no axes and their own drawn cases.
@@ -6886,15 +7339,27 @@ fn drawn_axes(
         check_value_scale(sec)?;
     }
     let size = text.size(category_axis.label_size);
+    let cat_font = text.font(category_axis.label_font.clone());
+    let (cat_bold, cat_italic) = category_axis.label_emphasis.drawn(text.bold);
+    let category_style = AxisTextStyle {
+        bold: cat_bold,
+        italic: cat_italic,
+    };
     // A deleted value axis draws no labels, so that its text sets nothing.
-    let (value_size, font) = if forms.value_deleted {
-        (size, text.font(category_axis.label_font.clone()))
+    let (value_size, font, value_style) = if forms.value_deleted {
+        (size, cat_font.clone(), category_style)
     } else {
+        let (val_bold, val_italic) = value_axis.label_emphasis.drawn(text.bold);
         (
             text.size(value_axis.label_size),
             text.font(value_axis.label_font.clone()),
+            AxisTextStyle {
+                bold: val_bold,
+                italic: val_italic,
+            },
         )
     };
+    let category_font = (cat_font != font).then_some(cat_font);
     let titled_group = rules.draws_axis_titles()
         && matches!(
             group,
@@ -6923,6 +7388,11 @@ fn drawn_axes(
         size,
         value_size,
         font,
+        category_font,
+        styles: AxisStyles {
+            category: category_style,
+            value: value_style,
+        },
         forms,
         titles: Warned::new(titles, warnings),
         unit_label,
@@ -6956,6 +7426,7 @@ fn check_value_scale(axis: &Axis) -> Result<(), ChartReason> {
         scaling.log_base.is_none()
             && scaling.orientation == Orientation::MinMax
             && axis.major_unit.is_none_or(Decimal::is_positive)
+            && axis.minor_unit.is_none_or(Decimal::is_positive)
             && scaling
                 .min
                 .zip(scaling.max)
@@ -6970,11 +7441,11 @@ fn check_value_scale(axis: &Axis) -> Result<(), ChartReason> {
 fn combo_secondary_axes(
     axes: Vec<Axis>,
     line_ax_ids: &[String],
-    text_categories: bool,
+    cat_ctx: (bool, bool, PlotRules),
 ) -> Result<(Axis, Axis, Option<Axis>), ChartReason> {
     let (mut pri_cat, mut pri_val, mut sec_cat, mut sec_val) = (None, None, None, None);
     for axis in axes {
-        if is_text_category_axis(&axis, text_categories) {
+        if is_category_axis(&axis, cat_ctx) {
             match (axis.place, axis.deleted) {
                 (Some(AxisPlace::Bottom), false) if pri_cat.is_none() => pri_cat = Some(axis),
                 (Some(AxisPlace::Bottom | AxisPlace::Top), true) if sec_cat.is_none() => {
@@ -6999,7 +7470,7 @@ fn combo_secondary_axes(
         .id
         .as_ref()
         .is_some_and(|id| line_ax_ids.iter().any(|ref_id| ref_id == id));
-    if !line_uses_sec || sec_val.minor_gridlines || sec_val.gridlines.is_some() {
+    if !line_uses_sec || sec_val.minor_gridlines.is_some() || sec_val.gridlines.is_some() {
         return Err(ChartReason::Axes);
     }
     Ok((pri_cat, pri_val, Some(sec_val)))
@@ -7027,10 +7498,7 @@ fn build_secondary_axis(
     if !labels_hidden && sec.labels != LabelPosition::NextTo {
         return Err(ChartReason::AxisNotShown);
     }
-    let bar_count = match *group {
-        ChartGroup::Combo { bar_count, .. } => bar_count,
-        _ => 0,
-    };
+    let bar_count = group.secondary_start().unwrap_or(0);
     let line_series = series.get(bar_count..).unwrap_or_default();
     let format =
         value_format(group, &sec, line_series, rules).ok_or(ChartReason::OtherNumberFormat)?;
@@ -7060,11 +7528,14 @@ fn build_secondary_axis(
     } else {
         None
     };
+    let (bold, italic) = sec.label_emphasis.drawn(text.bold);
     warnings.extend(sec.label_fill.warnings, std::convert::identity);
     Ok(Some(Box::new(SecondaryValueAxis {
         scale,
         format,
         label_size: text.size(sec.label_size),
+        font: text.font(sec.label_font),
+        style: AxisTextStyle { bold, italic },
         label_fill: sec.label_fill.value,
         line,
         ticks: axis_lines && sec_ticks == Some(TickMark::Outside),
@@ -7119,6 +7590,16 @@ fn axis_forms(
             && rules.draws_low_labels(),
         category_label_skip: category.label_skip,
         category_rotation: category.label_rotation,
+        category_order: if category.scaling.orientation == Orientation::MaxMin
+            && rules.draws_style_look()
+            && !matches!(
+                group,
+                ChartGroup::Scatter { .. } | ChartGroup::Columns3D { .. }
+            ) {
+            CategoryOrder::Reversed
+        } else {
+            CategoryOrder::Normal
+        },
     };
     let category_shown = forms.category_hidden
         || (!category.deleted && (category.labels == LabelPosition::NextTo || forms.low_labels));
@@ -7130,9 +7611,9 @@ fn axis_forms(
 
 /// The x axis and the value axis of a scatter group's `axes`: its two value axes, the one below
 /// the plot area (`c:axPos val="b"`) and the one at its left (`l`), or why not: another set of
-/// axes, an x axis that draws gridlines, or one that sets its scale (its bounds, its major
-/// unit, a logarithm or the other direction).
-fn x_and_y(axes: Vec<Axis>) -> Result<(Axis, Axis), ChartReason> {
+/// axes, an x axis that draws minor gridlines, or one with an unsupported scale (negative
+/// minimum, logarithm, inverted orientation, or non-positive unit).
+fn x_and_y(axes: Vec<Axis>, rules: PlotRules) -> Result<(Axis, Axis), ChartReason> {
     let [first, second] = <[Axis; 2]>::try_from(axes).map_err(|_| ChartReason::ScatterAxes)?;
     let (x, y) = match (first.place, second.place) {
         (Some(AxisPlace::Bottom), Some(AxisPlace::Left)) => (first, second),
@@ -7146,13 +7627,14 @@ fn x_and_y(axes: Vec<Axis>) -> Result<(Axis, Axis), ChartReason> {
             ChartReason::ScatterAxes,
         ),
         (
-            x.gridlines.is_none() && !x.minor_gridlines,
+            x.minor_gridlines.is_none() || rules.draws_style_look(),
             ChartReason::XGridlines,
         ),
         (
             scaling.log_base.is_none()
                 && scaling.orientation == Orientation::MinMax
                 && x.major_unit.is_none_or(Decimal::is_positive)
+                && x.minor_unit.is_none_or(Decimal::is_positive)
                 && scaling.min.is_none_or(|min| !min.digits.is_negative())
                 && scaling.max.is_none_or(Decimal::is_positive)
                 && scaling
@@ -7165,29 +7647,33 @@ fn x_and_y(axes: Vec<Axis>) -> Result<(Axis, Axis), ChartReason> {
     Ok((x, y))
 }
 
-/// Whether `axis` acts as a text category axis: `<c:catAx>` always, or an unscaled `minMax`
-/// `<c:dateAx>` when the chart's series carry string or multi-level string categories
-/// (`text_categories`).
-fn is_text_category_axis(axis: &Axis, text_categories: bool) -> bool {
+/// Whether `axis` acts as a category axis: `<c:catAx>` always, an unscaled `minMax` `<c:dateAx>`
+/// when the series carry string/multi-level categories (`text_categories`), or a serial numeric
+/// `<c:dateAx>` when `numeric_categories` holds under `rules`.
+fn is_category_axis(
+    axis: &Axis,
+    (text_categories, numeric_categories, rules): (bool, bool, PlotRules),
+) -> bool {
     match axis.kind {
         AxisKind::Category => true,
         AxisKind::Date => {
-            text_categories
+            (text_categories
                 && axis.scaling.min.is_none()
                 && axis.scaling.max.is_none()
                 && axis.scaling.log_base.is_none()
-                && axis.scaling.orientation == Orientation::MinMax
+                && axis.scaling.orientation == Orientation::MinMax)
+                || date_axis::is_numeric_date_axis(axis, numeric_categories, rules)
         }
         AxisKind::Value | AxisKind::Series => false,
     }
 }
 
-/// The one category axis (`catAx`, or text-category `dateAx`) and the one value axis of `axes`,
-/// or `None` when it has another number of either.
-fn category_and_value(axes: Vec<Axis>, text_categories: bool) -> Option<(Axis, Axis)> {
+/// The one category axis (`catAx` or supported `dateAx`) and the one value axis of `axes`, or
+/// `None` when it has another number of either.
+fn category_and_value(axes: Vec<Axis>, cat_ctx: (bool, bool, PlotRules)) -> Option<(Axis, Axis)> {
     let (mut category, mut value) = (None, None);
     for axis in axes {
-        let slot = if is_text_category_axis(&axis, text_categories) {
+        let slot = if is_category_axis(&axis, cat_ctx) {
             &mut category
         } else if axis.kind == AxisKind::Value {
             &mut value
@@ -7311,13 +7797,19 @@ fn own_format(doc: &Document, axis: NodeId) -> Option<FormatCode> {
     ))
 }
 
-/// The format code of a series' cached values (`c:formatCode` of the `c:numCache` of its child
-/// `values`, such as `c:val`): General without one. Only line breaks are trimmed so trailing
-/// literal spaces (such as `0.0\ \ `) stay intact.
-fn cache_format(doc: &Document, ser: NodeId, values: &str) -> FormatCode {
-    doc.child(ser, C, values)
-        .and_then(|val| doc.child(val, C, "numRef"))
+/// The numeric data container (`c:numRef/c:numCache` or `c:numLit`) of child `values` of `ser`.
+fn numeric_data_node(doc: &Document, ser: NodeId, values: &str) -> Option<NodeId> {
+    let val = doc.child(ser, C, values)?;
+    doc.child(val, C, "numRef")
         .and_then(|num| doc.child(num, C, "numCache"))
+        .or_else(|| doc.child(val, C, "numLit"))
+}
+
+/// The format code of a series' numeric values (`c:formatCode` of the `c:numCache` or `c:numLit`
+/// of its child `values`, such as `c:val`): General without one. Only line breaks are trimmed so
+/// trailing literal spaces (such as `0.0\ \ `) stay intact.
+fn cache_format(doc: &Document, ser: NodeId, values: &str) -> FormatCode {
+    numeric_data_node(doc, ser, values)
         .and_then(|cache| doc.child(cache, C, "formatCode"))
         .map_or_else(FormatCode::general, |code| {
             FormatCode(doc.text_content(code).trim_matches(['\r', '\n']).to_owned())
@@ -7325,18 +7817,14 @@ fn cache_format(doc: &Document, ser: NodeId, values: &str) -> FormatCode {
 }
 
 /// Sparse per-point `<c:pt idx="..." formatCode="...">` overrides inside a series' `<c:numCache>`
-/// whose format code is non-empty and differs from the cache header `base`.
+/// or `<c:numLit>` whose format code is non-empty and differs from the header `base`.
 fn cache_point_formats(
     doc: &Document,
     ser: NodeId,
     values: &str,
     base: &FormatCode,
 ) -> Vec<(usize, FormatCode)> {
-    let Some(cache) = doc
-        .child(ser, C, values)
-        .and_then(|val| doc.child(val, C, "numRef"))
-        .and_then(|num| doc.child(num, C, "numCache"))
-    else {
+    let Some(cache) = numeric_data_node(doc, ser, values) else {
         return Vec::new();
     };
     doc.child_elements(cache)
@@ -7351,18 +7839,22 @@ fn cache_point_formats(
         .collect()
 }
 
-/// The cached values of a series (`c:numCache` of its child `values`, such as `c:val`), as
-/// [`CachedValues`] tells them apart.
+/// The numeric values of a series (`c:numRef/c:numCache` or `c:numLit` of its child `values`, such
+/// as `c:val`, `c:xVal`, or `c:yVal`), as [`CachedValues`] tells them apart.
 fn cached_values(reader: &mut PartReader, ser: NodeId, values: &str) -> CachedValues {
     let doc = reader.doc;
-    let Some(reference) = doc
-        .child(ser, C, values)
-        .and_then(|val| doc.child(val, C, "numRef"))
-    else {
+    let Some(val) = doc.child(ser, C, values) else {
         return CachedValues::Unread;
     };
-    let Some(cache) = doc.child(reference, C, "numCache") else {
-        return CachedValues::Uncached;
+    let cache = if let Some(reference) = doc.child(val, C, "numRef") {
+        let Some(cache) = doc.child(reference, C, "numCache") else {
+            return CachedValues::Uncached;
+        };
+        cache
+    } else if let Some(literal) = doc.child(val, C, "numLit") {
+        literal
+    } else {
+        return CachedValues::Unread;
     };
     cached_points(reader, cache, Decimal::parse).map_or(CachedValues::Unread, CachedValues::Points)
 }
@@ -8006,7 +8498,12 @@ impl Columns {
             legend_size: 18,
             value_label_size: 18,
             font: FontRef::MinorLatin,
+            category_font: None,
+            axis_styles: AxisStyles::default(),
             gridlines: None,
+            minor_gridlines: None,
+            x_gridlines: None,
+            x_minor_gridlines: None,
             axis: ShapeLook::plain(Geometry::Line, None, None),
             value_axis: ShapeLook::plain(Geometry::Line, None, None),
             ticks: OutsideTicks::default(),
@@ -8032,14 +8529,20 @@ impl Columns {
             plot_area_look: None,
             legend_box_look: None,
             series_outlines: Vec::new(),
+            series_error_bars: Vec::new(),
+            empty_date_slots: Vec::new(),
         }
     }
 }
 
 mod columns_3d;
+mod date_axis;
+mod error_bars;
 mod label_format;
 mod pie;
+
 pub(crate) use columns_3d::{ColumnView, WallLook};
+pub use error_bars::{ErrorBarType, ErrorBarValue, ErrorBars};
 pub(crate) use pie::PieView;
 
 pub(crate) use label_format::all_digits;

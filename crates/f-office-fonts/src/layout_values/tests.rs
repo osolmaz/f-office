@@ -490,7 +490,7 @@ fn keeps_the_characters_of_a_range() {
 
 /// The public methods of the database that give no layout value of a face, each with the
 /// reason.
-const NOT_LAYOUT_VALUES: [(&str, &str); 20] = [
+const NOT_LAYOUT_VALUES: [(&str, &str); 21] = [
     ("new", "makes an empty database"),
     (
         "add_description",
@@ -540,6 +540,10 @@ const NOT_LAYOUT_VALUES: [(&str, &str); 20] = [
     (
         "color_glyph",
         "decodes OpenType color paint layers or bitmaps without affecting layout metrics",
+    ),
+    (
+        "vertical_origin_y",
+        "reads OpenType vertical origin metrics (VORG/vmtx) for upright East Asian vertical text",
     ),
 ];
 

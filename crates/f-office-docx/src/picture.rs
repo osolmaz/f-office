@@ -38,6 +38,8 @@ pub(crate) fn is_svg_part(path: &str) -> bool {
 /// A picture of an inline drawing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
+    /// The name of the part that holds the picture, which a warning of its SVG image names.
+    pub(crate) part: Name,
     /// The relationship ID of the image part (`a:blip r:embed`).
     pub embed: String,
     /// The image, once the relationships of the part that holds the picture resolve `embed`.
@@ -351,7 +353,7 @@ impl Picture {
             opacity: opacity(reader, blip),
             color,
             fill: fill_look.map(Box::new),
-            ..Self::new(embed, frame, crop)
+            ..Self::new(reader.part(), embed, frame, crop)
         })
     }
 
@@ -411,11 +413,12 @@ impl Picture {
         self.compose_outer_isometry(rotation, false)
     }
 
-    /// A picture of the image part `embed` in `frame`, the box of the picture in its drawing's
-    /// box, with the parts `crop` of the image cut off: opaque, in its colors, upright, and
-    /// with no image until the relationships resolve `embed`.
-    pub(crate) fn new(embed: &str, frame: Edges<Length>, crop: Edges<i64>) -> Self {
+    /// A picture of the part `part` that shows the image part `embed` in `frame`, the box of
+    /// the picture in its drawing's box, with the parts `crop` of the image cut off: opaque, in
+    /// its colors, upright, and with no image until the relationships resolve `embed`.
+    pub(crate) fn new(part: &str, embed: &str, frame: Edges<Length>, crop: Edges<i64>) -> Self {
         Self {
+            part: Name::new(part),
             embed: embed.to_owned(),
             image: None,
             svg_embed: None,
@@ -483,7 +486,7 @@ impl Picture {
             bottom: crop_bottom,
         };
         let frame = Edges::placed(left, top, width, height)?;
-        Some(Self::new(embed, frame, crop).with_blip(reader, blip))
+        Some(Self::new(reader.part(), embed, frame, crop).with_blip(reader, blip))
     }
 
     /// The image item of the picture when the drawing's box has its top left corner at `x` and
@@ -1397,6 +1400,7 @@ mod tests {
         Picture {
             image: Some(Image::new(vec![0xFF, 0xD8, 0xFF])),
             ..Picture::new(
+                "word/document.xml",
                 "rId1",
                 Edges::placed(x, y, width, height).unwrap(),
                 Edges::from(crop),

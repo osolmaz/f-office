@@ -1535,3 +1535,184 @@ fn toc_and_tof_two_pass_rebuild_resolves_pages_and_converges() {
     assert_eq!(again.value.report.total_updated(), 0);
     assert_eq!(again.value.docx, refreshed.value.docx);
 }
+
+#[test]
+fn refresh_fields_without_fonts_keeps_toc_bytes_untouched() {
+    let toc_xml = concat!(
+        r#"<w:p>"#,
+        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+        r#"<w:r><w:instrText xml:space="preserve"> TOC \o "1-2" \h </w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+        r#"<w:r><w:t>Chapter One</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>2</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:t>Chapter Two</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>3</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+    );
+    let body = format!(
+        concat!(
+            "{toc}",
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Chapter One</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Chapter Two</w:t></w:r></w:p>"#,
+            r#"<w:p>{seq}</w:p>"#,
+        ),
+        toc = toc_xml,
+        seq = complex_field_xml("SEQ Item", "99", "", ""),
+    );
+    let original = testing::docx(&body).plain_styles().zip().unwrap();
+
+    let refreshed = super::refresh_fields(
+        &original,
+        crate::Target::default(),
+        &super::RefreshFieldsOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(refreshed.value.report.updated_seq, 1);
+    assert_eq!(refreshed.value.report.updated_tocs, 0);
+
+    let pkg = Package::open(&refreshed.value.docx, &Limits::default()).unwrap();
+    let main_xml = std::str::from_utf8(pkg.part("word/document.xml").unwrap()).unwrap();
+    assert!(main_xml.contains(toc_xml), "TOC XML bytes were modified");
+    assert!(!main_xml.contains("_Toc"), "unexpected _Toc bookmark added");
+}
+
+#[test]
+fn refresh_fields_with_fonts_fails_on_layout_error_instead_of_writing_page_one() {
+    let original = toc_tof_sample_docx();
+    let mut bad_opts = crate::Options::default();
+    bad_opts.configuration.target = None;
+    let err = super::refresh_fields_with_fonts(&original, &carlito(), &bad_opts).unwrap_err();
+    assert!(
+        matches!(err.fault, EditFault::Layout(crate::Error::Configuration(_))),
+        "expected EditFault::Layout(Configuration), got {err:?}"
+    );
+}
+
+#[test]
+fn toc_rebuild_supports_a_switch_and_t_only_switch() {
+    let styles_inner = concat!(
+        r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="CustomId"><w:name w:val="Custom Display"/></w:style>"#,
+    );
+    let body = format!(
+        concat!(
+            r#"<w:p>{tof_a}</w:p>"#,
+            r#"<w:p>{toc_t}</w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Main Heading</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="CustomId"/></w:pPr><w:r><w:t>Custom Entry</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Figure </w:t></w:r>{fig}<w:r><w:t xml:space="preserve"> Architecture</w:t></w:r></w:p>"#,
+        ),
+        tof_a = complex_field_xml(r#"TOC \a "Figure" \h"#, "Stale TOF", "", ""),
+        toc_t = complex_field_xml(r#"TOC \t "Custom Display,1" \h"#, "Stale T", "", ""),
+        fig = complex_field_xml("SEQ Figure", "9", "", ""),
+    );
+    let docx = testing::docx(&body)
+        .word_part("styles", "styles", "styles.xml", "styles", styles_inner)
+        .zip()
+        .unwrap();
+    let refreshed =
+        crate::Document::refresh_fields(&docx, &carlito(), &crate::Options::default()).unwrap();
+    let texts = paragraph_texts(&refreshed.value.docx);
+    assert!(texts.iter().any(|t| t == "Architecture\t1"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Custom Entry\t1"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.starts_with("Main Heading\t")));
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.starts_with("Figure 1") && t.contains('\t'))
+    );
+}
+
+#[test]
+fn toc_and_seq_respect_body_text_outline_level_nine_override() {
+    let styles_inner = concat!(
+        r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="BodyFromH1"><w:name w:val="Body From H1"/><w:basedOn w:val="Heading1"/><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:style>"#,
+    );
+    let body = format!(
+        concat!(
+            r#"<w:p>{toc}</w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Kept Heading</w:t></w:r></w:p>"#,
+            r#"<w:p>{s1}</w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>Direct Body Text</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="BodyFromH1"/></w:pPr><w:r><w:t>Style Body Text</w:t></w:r></w:p>"#,
+            r#"<w:p>{s2}</w:p>"#,
+        ),
+        toc = complex_field_xml(r#"TOC \o "1-3" \h"#, "Stale", "", ""),
+        s1 = complex_field_xml(r"SEQ Sec \s 1", "0", "", ""),
+        s2 = complex_field_xml(r"SEQ Sec \s 1", "0", "", ""),
+    );
+    let docx = testing::docx(&body)
+        .word_part("styles", "styles", "styles.xml", "styles", styles_inner)
+        .zip()
+        .unwrap();
+    let refreshed =
+        crate::Document::refresh_fields(&docx, &carlito(), &crate::Options::default()).unwrap();
+    let texts = paragraph_texts(&refreshed.value.docx);
+    assert!(texts.iter().any(|t| t == "Kept Heading\t1"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.starts_with("Direct Body Text\t")));
+    assert!(!texts.iter().any(|t| t.starts_with("Style Body Text\t")));
+    // Neither outlineLvl=9 paragraph resets SEQ Sec \s 1, so s1=1 and s2=2.
+    assert!(
+        texts.iter().any(|t| t == "2"),
+        "SEQ reset unexpectedly: {texts:?}"
+    );
+}
+
+#[test]
+fn toc_rebuild_uses_section_page_number_restarts_and_formats() {
+    let body = format!(
+        concat!(
+            r#"<w:p>{toc}</w:p>"#,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Preface</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgNumType w:fmt="lowerRoman" w:start="1"/></w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Chapter One</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgNumType w:fmt="decimal" w:start="5"/></w:sectPr>"#,
+        ),
+        toc = complex_field_xml(r#"TOC \o "1-2" \h"#, "Stale", "", ""),
+    );
+    let docx = testing::docx(&body).plain_styles().zip().unwrap();
+    let refreshed =
+        crate::Document::refresh_fields(&docx, &carlito(), &crate::Options::default()).unwrap();
+    let texts = paragraph_texts(&refreshed.value.docx);
+    assert!(texts.iter().any(|t| t == "Preface\ti"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Chapter One\t5"), "{texts:?}");
+}
+
+#[test]
+fn refresh_fields_and_toc_rebuild_work_on_strict_ooxml_package() {
+    let w = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+    let main_xml = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="{w}"><w:body>"#,
+            r#"<w:p>{toc}</w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Strict Heading</w:t></w:r></w:p>"#,
+            r#"<w:p>{seq}</w:p>"#,
+            r#"<w:sectPr/>"#,
+            r#"</w:body></w:document>"#,
+        ),
+        w = w,
+        toc = complex_field_xml(r#"TOC \o "1-2" \h"#, "Stale", "", ""),
+        seq = complex_field_xml("SEQ Fig", "9", "", ""),
+    );
+    let styles_xml = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="{w}">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"</w:styles>"#,
+        ),
+        w = w,
+    );
+    let docx = testing::package(main_xml)
+        .relationship(testing::DOCUMENT, "styles", "styles", "styles.xml")
+        .part("word/styles.xml", styles_xml)
+        .zip()
+        .unwrap();
+    let refreshed =
+        crate::Document::refresh_fields(&docx, &carlito(), &crate::Options::default()).unwrap();
+    assert_eq!(refreshed.value.report.updated_seq, 1);
+    assert_eq!(refreshed.value.report.updated_tocs, 1);
+    let texts = paragraph_texts(&refreshed.value.docx);
+    assert!(texts.iter().any(|t| t == "Strict Heading\t1"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "1"), "{texts:?}");
+}

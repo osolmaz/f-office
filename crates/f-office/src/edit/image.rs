@@ -110,9 +110,11 @@ fn svg_image_file(data: Vec<u8>) -> Result<ImageFile, ImageError> {
         width: size.0,
         height: size.1,
     };
-    let drawings = f_office_svg::play(&data, frame, &f_office_svg::PlayOptions::new())
+    // The fallback leaves out what the player leaves out; the layout warns of it where it
+    // draws the SVG image itself.
+    let played = f_office_svg::play(&data, frame, &f_office_svg::PlayOptions::new())
         .map_err(|_| ImageError::Header)?;
-    let items = flatten_svg_items(drawings);
+    let items = flatten_svg_items(played.value);
     let page =
         f_office_paint::Page::new(size.0, size.1, f_office_paint::Orientation::Portrait, items);
     let max_side_px = w_px.max(h_px).max(1);

@@ -17,27 +17,30 @@ use crate::chart::{BarStacking, Columns, Decimal, SeriesFill, SeriesLabels};
 use crate::layout::Layout;
 
 /// Horizontal position of category `index` of `count` across `plot`: at tick edges
-/// (`plot.left + index * span / (count - 1)`) when `mid_cat` is true, or at category band centers
-/// (`plot.left + (2 * index + 1) * span / (2 * count)`) when false.
+/// (`index * span / (count - 1)`) when `mid_cat` is true, or at category band centers
+/// (`(2 * index + 1) * span / (2 * count)`) when false, mirrored from `plot.right` when
+/// `reversed` is true.
 pub(super) fn category_x(
     plot: Edges<Length>,
     count: i64,
     index: i64,
     mid_cat: bool,
+    reversed: bool,
 ) -> Option<Length> {
     if count <= 0 {
         return None;
     }
+    let idx = if reversed { count - 1 - index } else { index };
     let span = plot.right - plot.left;
     let offset = if mid_cat {
         if count == 1 {
             Length::ZERO
         } else {
-            span.checked_mul(index)?.div_toward_zero(count - 1)
+            span.checked_mul(idx)?.div_toward_zero(count - 1)
         }
     } else {
         let bands = count.checked_mul(2)?;
-        span.checked_mul(index.checked_mul(2)?.checked_add(1)?)?
+        span.checked_mul(idx.checked_mul(2)?.checked_add(1)?)?
             .div_toward_zero(bands)
     };
     Some(plot.left + offset)
@@ -196,8 +199,9 @@ impl Layout<'_> {
         ),
     ) -> Option<Vec<Item>> {
         let count = i64::try_from(chart.categories).ok()?;
+        let reversed = chart.axis_forms.is_reversed();
         let xs: Vec<Length> = (0..count)
-            .map(|i| category_x(plot, count, i, mid_cat))
+            .map(|i| category_x(plot, count, i, mid_cat, reversed))
             .collect::<Option<_>>()?;
         let mut items = Vec::new();
         let theme = &self.shaper.theme().shapes;
@@ -401,7 +405,13 @@ impl Layout<'_> {
                     &stacked,
                     (is_stacked, series_idx, cat, value),
                 )?;
-                let x = category_x(plot, count, i64::try_from(cat).ok()?, mid_cat)?;
+                let x = category_x(
+                    plot,
+                    count,
+                    i64::try_from(cat).ok()?,
+                    mid_cat,
+                    chart.axis_forms.is_reversed(),
+                )?;
                 let point = LabelPoint {
                     series_name: series.name.as_deref(),
                     category_name: category_name_at(chart, cat),

@@ -857,9 +857,14 @@ fn read_symbol(reader: &mut PartReader, node: NodeId, run: &Run) -> Option<Run> 
     let (ch, font) = read_symbol_char(reader, node)?;
     let mut props = run.props.clone();
     if let Some(font) = font {
-        let font = Some(FontRef::Name(font));
-        props.font_ascii.clone_from(&font);
-        props.font_hansi = font;
+        let is_symbol = f_office_fonts::SymbolFont::of(&font).is_some();
+        let font = FontRef::Name(font);
+        props.font_ascii = Some(font.clone());
+        props.font_hansi = Some(font.clone());
+        if !is_symbol && ch > '\u{FF}' {
+            props.font_east_asia = Some(Box::new(font.clone()));
+            props.font_cs = Some(Box::new(font));
+        }
     }
     Some(run.part(props, vec![Content::Text(ch.to_string())]))
 }

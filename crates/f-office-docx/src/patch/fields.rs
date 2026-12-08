@@ -8,19 +8,25 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use f_office_opc::{Package, PartChange};
+use f_office_opc::{Package, PartChange, Relationship};
 use f_office_xml::{Document, Limits as XmlLimits, NodeId};
 
 use super::PatchFault;
 use super::build::{content_after, escaped, prefix, wrap_empty};
+use crate::body::ParagraphIds;
 use crate::configuration::NumberSeparators;
 use crate::fields_eval::{
     BookmarkContext, CellAddr, SeqTracker, TableFormulaCell, TableFormulaGrid, evaluate_formula,
     evaluate_table_formulas, parse_seq_field,
 };
-use crate::ns::W;
+use crate::ns::{self, W};
 use crate::on_off;
-use crate::params::HEADING_LEVELS;
+use crate::params::BODY_TEXT_OUTLINE_LEVEL;
+use crate::parts;
+use crate::props::ParaProps;
+use crate::reader::PartReader;
+use crate::styles::Styles;
+use crate::warnings::Warnings;
 
 /// Summary of cached field updates performed by field refresh.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +96,39 @@ impl FieldRefreshPlan {
     }
 }
 
+/// Opens and parses the main document XML part through [`parts::xml`] (handling both Transitional
+/// and Strict WordprocessingML namespaces).
+pub(super) fn open_main_part<'a>(
+    package: &'a Package,
+    limits: &XmlLimits,
+) -> Result<(String, &'a [u8], Document, NodeId), PatchFault> {
+    let main_name = package
+        .main_document()
+        .map_err(|err| PatchFault::MainPart(err.to_string()))?;
+    let main_bytes = package
+        .part(&main_name)
+        .ok_or_else(|| PatchFault::NoSuchPart(main_name.clone()))?;
+    let (main_doc, root) = parse_part_xml(package, &main_name, main_bytes, limits)?;
+    Ok((main_name, main_bytes, main_doc, root))
+}
+
+fn parse_part_xml(
+    package: &Package,
+    name: &str,
+    bytes: &[u8],
+    limits: &XmlLimits,
+) -> Result<(Document, NodeId), PatchFault> {
+    if limits == &package.limits().xml {
+        parts::xml(package, (name, bytes), &mut Warnings::new()).map_err(PatchFault::PartNotXml)
+    } else {
+        let mut doc = Document::parse_with_aliases(bytes, limits, ns::STRICT_ALIASES)
+            .map_err(PatchFault::PartNotXml)?;
+        doc.strip_namespace_attributes(ns::NOTE);
+        let root = doc.root().map_err(PatchFault::PartNotXml)?;
+        Ok((doc, root))
+    }
+}
+
 /// Computes package-safe cached field updates across the main document story (formulas and `SEQ`)
 /// and any linked headers/footers (formulas and read-only `SEQ \c`).
 ///
@@ -102,15 +141,9 @@ pub fn plan_field_refresh(
     separators: NumberSeparators,
     limits: &XmlLimits,
 ) -> Result<FieldRefreshPlan, PatchFault> {
-    let main_name = package
-        .main_document()
-        .map_err(|err| PatchFault::MainPart(err.to_string()))?;
-    let main_bytes = package
-        .part(&main_name)
-        .ok_or_else(|| PatchFault::NoSuchPart(main_name.clone()))?;
-    let main_doc = Document::parse(main_bytes, limits).map_err(PatchFault::PartNotXml)?;
+    let (main_name, main_bytes, main_doc, _root) = open_main_part(package, limits)?;
 
-    let heading_styles = load_heading_styles(package, &main_name, limits);
+    let styles = read_styles(package, &main_name, limits);
     let bookmarks = collect_bookmarks(&main_doc, separators);
     let mut seq = SeqTracker::new();
     let mut plan = FieldRefreshPlan::default();
@@ -118,7 +151,7 @@ pub fn plan_field_refresh(
     if let Some(updated) = refresh_story(
         &main_doc,
         main_bytes,
-        &heading_styles,
+        &styles,
         &bookmarks,
         &mut seq,
         separators,
@@ -132,13 +165,13 @@ pub fn plan_field_refresh(
         let Some(bytes) = package.part(&part_name) else {
             continue;
         };
-        let Ok(doc) = Document::parse(bytes, limits) else {
+        let Ok((doc, _)) = parse_part_xml(package, &part_name, bytes, limits) else {
             continue;
         };
         if let Some(updated) = refresh_story(
             &doc,
             bytes,
-            &heading_styles,
+            &styles,
             &bookmarks,
             &mut seq,
             separators,
@@ -153,11 +186,11 @@ pub fn plan_field_refresh(
 }
 
 fn header_footer_parts(package: &Package, main_name: &str) -> Vec<String> {
-    let Ok(rels_part) = package.relationships(main_name) else {
+    let Ok(rels) = parts::relationships(package, main_name, &mut Warnings::new()) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for rel in &rels_part.relationships {
+    for rel in rels {
         if !rel.external
             && (rel.rel_type.ends_with("/header") || rel.rel_type.ends_with("/footer"))
             && !out.contains(&rel.target)
@@ -168,113 +201,41 @@ fn header_footer_parts(package: &Package, main_name: &str) -> Vec<String> {
     out
 }
 
-pub(super) fn load_heading_styles(
-    package: &Package,
-    main_name: &str,
-    limits: &XmlLimits,
-) -> HashMap<String, u8> {
-    let mut resolved = HashMap::new();
-    let Some(styles_name) = find_styles_part(package, main_name) else {
-        return resolved;
+/// Reads the package's `styles.xml` using the library's own [`Styles::read`] and Strict-aware
+/// [`parts::xml`] parser.
+pub(super) fn read_styles(package: &Package, main_name: &str, limits: &XmlLimits) -> Styles {
+    let Ok(rels) = parts::relationships(package, main_name, &mut Warnings::new()) else {
+        return Styles::default();
     };
-    let Some(bytes) = package.part(&styles_name) else {
-        return resolved;
+    let Some(styles_name) = Relationship::by_type(rels, ns::REL_STYLES)
+        .filter(|rel| !rel.external)
+        .map(|rel| rel.target.as_str())
+    else {
+        return Styles::default();
     };
-    let Ok(doc) = Document::parse(bytes, limits) else {
-        return resolved;
+    let Some(bytes) = package.part(styles_name) else {
+        return Styles::default();
     };
-    let Ok(root) = doc.root() else {
-        return resolved;
+    let Ok((doc, root)) = parse_part_xml(package, styles_name, bytes, limits) else {
+        return Styles::default();
     };
-    let mut direct: HashMap<String, Option<u8>> = HashMap::new();
-    let mut based_on: HashMap<String, String> = HashMap::new();
-    for child in doc.child_elements(root) {
-        if !doc.is(child, W, "style") {
-            continue;
-        }
-        let Some(style_id) = doc.attribute(child, Some(W), "styleId") else {
-            continue;
-        };
-        let lvl = doc
-            .child(child, W, "pPr")
-            .and_then(|ppr| read_outline_level(&doc, ppr));
-        direct.insert(style_id.to_owned(), lvl);
-        if let Some(parent) = doc
-            .child(child, W, "basedOn")
-            .and_then(|node| doc.attribute(node, Some(W), "val"))
-        {
-            based_on.insert(style_id.to_owned(), parent.to_owned());
-        }
-    }
-    for style_id in direct.keys() {
-        if let Some(lvl) = resolve_style_level(style_id, &direct, &based_on) {
-            resolved.insert(style_id.clone(), lvl);
-        }
-    }
-    resolved
+    let ids = ParagraphIds::default();
+    let mut reader = PartReader::of_part(&doc, styles_name, &ids);
+    Styles::read(&mut reader, root)
 }
 
-fn find_styles_part(package: &Package, main_name: &str) -> Option<String> {
-    let rels_part = package.relationships(main_name).ok()?;
-    for rel in &rels_part.relationships {
-        if !rel.external && rel.rel_type.ends_with("/styles") {
-            return Some(rel.target.clone());
-        }
-    }
-    None
-}
-
-fn resolve_style_level(
-    style_id: &str,
-    direct: &HashMap<String, Option<u8>>,
-    based_on: &HashMap<String, String>,
-) -> Option<u8> {
-    let max_hops = usize::from(HEADING_LEVELS) * 2;
-    let mut cur = style_id;
-    for _ in 0..max_hops {
-        if let Some(Some(lvl)) = direct.get(cur) {
-            return Some(*lvl);
-        }
-        if let Some(parent) = based_on.get(cur) {
-            cur = parent;
-        } else {
-            break;
-        }
-    }
-    fallback_heading_level(style_id)
-}
-
-fn fallback_heading_level(style_id: &str) -> Option<u8> {
-    let rest = style_id
-        .strip_prefix("Heading")
-        .or_else(|| style_id.strip_prefix("heading"))?;
-    let level: u8 = rest.trim().parse().ok()?;
-    (1..=HEADING_LEVELS).contains(&level).then_some(level)
-}
-
-fn read_outline_level(doc: &Document, ppr: NodeId) -> Option<u8> {
-    let node = doc.child(ppr, W, "outlineLvl")?;
-    let val = doc.attribute(node, Some(W), "val")?.parse::<u8>().ok()?;
-    let max_zero_based = HEADING_LEVELS - 1;
-    (val <= max_zero_based).then_some(val + 1)
-}
-
-pub(super) fn paragraph_heading_level(
-    doc: &Document,
-    para: NodeId,
-    heading_styles: &HashMap<String, u8>,
-) -> Option<u8> {
+/// Returns the 1-based heading level (`1..=9`) of `para` using the library's own paragraph
+/// property reader and style inheritance rules (respecting `w:outlineLvl w:val="9"` body text).
+fn paragraph_heading_level(doc: &Document, para: NodeId, styles: &Styles) -> Option<u8> {
     let ppr = doc.child(para, W, "pPr")?;
-    if let Some(lvl) = read_outline_level(doc, ppr) {
-        return Some(lvl);
-    }
-    let style_id = doc
-        .child(ppr, W, "pStyle")
-        .and_then(|node| doc.attribute(node, Some(W), "val"))?;
-    heading_styles
-        .get(style_id)
-        .copied()
-        .or_else(|| fallback_heading_level(style_id))
+    let ids = ParagraphIds::default();
+    let mut reader = PartReader::of_part(doc, "", &ids);
+    let direct = ParaProps::read(&mut reader, ppr);
+    let resolved = styles.paragraph_properties_without_list_level(&direct, None);
+    resolved
+        .outline_level
+        .filter(|level| *level < BODY_TEXT_OUTLINE_LEVEL)
+        .map(|level| level + 1)
 }
 
 fn collect_bookmarks(doc: &Document, separators: NumberSeparators) -> BookmarkContext {
@@ -369,7 +330,7 @@ struct StoryContext<'a> {
     doc: &'a Document,
     bytes: &'a [u8],
     w_prefix: String,
-    heading_styles: &'a HashMap<String, u8>,
+    styles: &'a Styles,
     bookmarks: &'a BookmarkContext,
     seq: &'a mut SeqTracker,
     separators: NumberSeparators,
@@ -394,7 +355,7 @@ pub(super) fn w_prefix_with_colon(doc: &Document, root: NodeId) -> Option<String
 fn refresh_story(
     doc: &Document,
     bytes: &[u8],
-    heading_styles: &HashMap<String, u8>,
+    styles: &Styles,
     bookmarks: &BookmarkContext,
     seq: &mut SeqTracker,
     separators: NumberSeparators,
@@ -412,7 +373,7 @@ fn refresh_story(
         doc,
         bytes,
         w_prefix,
-        heading_styles,
+        styles,
         bookmarks,
         seq,
         separators,
@@ -441,7 +402,7 @@ impl StoryContext<'_> {
 
     fn process_paragraph(&mut self, para: NodeId) {
         if self.is_main_body
-            && let Some(level) = paragraph_heading_level(self.doc, para, self.heading_styles)
+            && let Some(level) = paragraph_heading_level(self.doc, para, self.styles)
         {
             self.seq.on_heading(level);
         }
@@ -573,7 +534,7 @@ impl StoryContext<'_> {
         visible_text: &mut String,
     ) {
         if self.is_main_body
-            && let Some(level) = paragraph_heading_level(self.doc, para, self.heading_styles)
+            && let Some(level) = paragraph_heading_level(self.doc, para, self.styles)
         {
             self.seq.on_heading(level);
         }

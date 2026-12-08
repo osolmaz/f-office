@@ -1,17 +1,18 @@
 //! Lightweight `<text>` / `<tspan>` extractor for SVGs parsed without `fontdb`.
 //!
-//! Walks the raw SVG XML tree using `usvg::roxmltree` (rejecting DTDs and enforcing
-//! [`MAX_SVG_DEPTH`] and [`MAX_SVG_NODES`]), resolves inherited SVG text styling and transforms
-//! relative to the root `viewBox`, and emits [`Drawing::Text`] items for the format crate to
-//! shape with its own font database.
+//! Walks the XML document from which `usvg` built the tree, so that the text and the drawing
+//! of a picture follow one parse and one set of limits (enforcing [`MAX_SVG_DEPTH`] and
+//! [`MAX_SVG_NODES`] on the walk), resolves inherited SVG text styling and transforms relative
+//! to the root `viewBox`, and emits [`Drawing::Text`] items for the format crate to shape with
+//! its own font database. A text that cannot be placed on the page gives a [`Warning`].
 
-use usvg::roxmltree::{Document, Node, ParsingOptions};
+use usvg::roxmltree::{Document, Node};
 use usvg::{Color, Tree};
 
 use crate::lower::Affine;
 use crate::{
     Drawing, Frame, MAX_SVG_DEPTH, MAX_SVG_NODES, PlayOptions, SvgError, SvgText, TextAnchor,
-    resolve_rgb, units_to_length,
+    Warning, Warnings, resolve_rgb, units_to_length,
 };
 
 #[derive(Clone, Debug)]
@@ -39,34 +40,33 @@ impl Default for TextStyle {
     }
 }
 
+/// The text runs read so far, with the warnings of the texts that are not drawn.
+struct Texts<'w> {
+    drawings: Vec<Drawing>,
+    warnings: &'w mut Warnings,
+}
+
+/// The text runs of the SVG document `xml`, from which `usvg` built `tree` (whose root element
+/// is therefore `svg`), mapped into `frame`, with a warning in `warnings` for each text that is
+/// not drawn.
 pub(crate) fn extract_texts(
-    bytes: &[u8],
+    xml: &Document<'_>,
     tree: &Tree,
     frame: Frame,
     options: &PlayOptions,
+    warnings: &mut Warnings,
 ) -> Result<Vec<Drawing>, SvgError> {
-    let Ok(xml) = std::str::from_utf8(bytes) else {
-        return Ok(Vec::new());
+    let has_element = |name: &str| {
+        xml.descendants()
+            .any(|node| node.is_element() && node.tag_name().name() == name)
     };
-    let xml = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
-    if !xml.contains("<text") {
+    if !has_element("text") {
         return Ok(Vec::new());
     }
-    if !options.allow_opaque_blend && (xml.contains("<style") || xml.contains("<textPath")) {
+    if !options.allow_opaque_blend && (has_element("style") || has_element("textPath")) {
         return Err(SvgError::Unsupported("styled svg text"));
     }
-    let parse_opts = ParsingOptions {
-        allow_dtd: false,
-        nodes_limit: u32::try_from(MAX_SVG_NODES).unwrap_or(u32::MAX),
-        ..ParsingOptions::default()
-    };
-    let Ok(doc) = Document::parse_with_options(xml, parse_opts) else {
-        return Ok(Vec::new());
-    };
-    let root = doc.root_element();
-    if root.tag_name().name() != "svg" {
-        return Ok(Vec::new());
-    }
+    let root = xml.root_element();
     let page_ts = Affine::svg_to_page(tree.size(), frame, options);
     let vb_ts = viewbox_transform(root, tree.size());
     let base_ts = page_ts.concat(vb_ts);
@@ -75,7 +75,10 @@ pub(crate) fn extract_texts(
         ..TextStyle::default()
     };
     apply_style_attrs(root, &mut base_style);
-    let mut out = Vec::new();
+    let mut out = Texts {
+        drawings: Vec::new(),
+        warnings,
+    };
     let mut visited = 0_usize;
     walk_element(
         root,
@@ -86,7 +89,7 @@ pub(crate) fn extract_texts(
         &mut visited,
         &mut out,
     )?;
-    Ok(out)
+    Ok(out.drawings)
 }
 
 fn walk_element(
@@ -96,7 +99,7 @@ fn walk_element(
     options: &PlayOptions,
     depth: u32,
     visited: &mut usize,
-    out: &mut Vec<Drawing>,
+    out: &mut Texts<'_>,
 ) -> Result<(), SvgError> {
     if depth > MAX_SVG_DEPTH {
         return Err(SvgError::Limit);
@@ -165,7 +168,7 @@ fn emit_text_element(
     ts: Affine,
     style: &TextStyle,
     options: &PlayOptions,
-    out: &mut Vec<Drawing>,
+    out: &mut Texts<'_>,
 ) {
     let base_x = parse_coord(elem.attribute("x")).unwrap_or(0.0);
     let base_y = parse_coord(elem.attribute("y")).unwrap_or(0.0);
@@ -204,7 +207,7 @@ fn push_svg_text(
     ts: Affine,
     style: &TextStyle,
     options: &PlayOptions,
-    out: &mut Vec<Drawing>,
+    out: &mut Texts<'_>,
 ) {
     if content.is_empty() || style.opacity <= 0.0 {
         return;
@@ -212,17 +215,18 @@ fn push_svg_text(
     let Some(fill) = style.fill else {
         return;
     };
-    let Some(origin) = ts.apply_point(x, y) else {
-        return;
-    };
-    let Some(size) = units_to_length(style.font_size * ts.vertical_scale()) else {
+    let placed = ts
+        .apply_point(x, y)
+        .zip(units_to_length(style.font_size * ts.vertical_scale()));
+    let Some((origin, size)) = placed else {
+        out.warnings.push(Warning::TextNotPlaced);
         return;
     };
     if size <= f_office_units::Length::ZERO {
         return;
     }
     let color = resolve_rgb(fill, style.opacity, &options.color);
-    out.push(Drawing::Text(SvgText {
+    out.drawings.push(Drawing::Text(SvgText {
         text: content.to_owned(),
         family: style.family.clone(),
         size,

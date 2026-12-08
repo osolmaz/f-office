@@ -28,7 +28,7 @@ use super::{
 };
 use crate::chart::{
     BarPointFill, BarStacking, ChartGroup, Columns, LegendBox, LegendEntryStyle, LegendPlace,
-    LineLook, Marker, PatternFill, SeriesFill,
+    LineLook, Marker, PatternFill, SeriesFill, SliceFill,
 };
 use crate::layout::Layout;
 use crate::params::{
@@ -803,6 +803,14 @@ pub(super) enum KeyFill<'a> {
 }
 
 impl<'a> KeyFill<'a> {
+    /// Converts a [`SliceFill`] into a [`KeyFill`].
+    pub(super) const fn of_slice(fill: &'a SliceFill) -> Self {
+        match fill {
+            SliceFill::Color(color) => Self::Color(color),
+            SliceFill::Gradient(gradient) => Self::Gradient(gradient),
+        }
+    }
+
     /// Converts a [`BarPointFill`] into a [`KeyFill`].
     const fn of_bar_point(fill: &'a BarPointFill) -> Self {
         match fill {
@@ -844,7 +852,9 @@ impl<'a> KeyFill<'a> {
 /// bars vary color/pattern by category.
 fn category_legend_fills(chart: &Columns) -> Option<Vec<KeyFill<'_>>> {
     match &chart.group {
-        ChartGroup::Pie { fills, .. } => return Some(fills.iter().map(KeyFill::Color).collect()),
+        ChartGroup::Pie { fills, .. } => {
+            return Some(fills.iter().map(KeyFill::of_slice).collect());
+        }
         ChartGroup::Doughnut { .. } => {
             return chart.series.first().and_then(|series| match &series.fill {
                 SeriesFill::Points(fills) => Some(fills.iter().map(KeyFill::Color).collect()),

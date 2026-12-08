@@ -16,7 +16,7 @@ use super::wrap::{
     Overwide, SpacedWrap, WrapOutcome, WrapRules, WrappedLines, trailing_space_shift,
     truncate_with_ellipsis, wrap_spaced_paragraphs, wrap_text,
 };
-use super::{LabelLines, chart_props, layout_edges};
+use super::{LabelLines, category_props, layout_edges};
 use crate::chart::{CategoryLevels, CategoryRotation, ChartGroup, Columns, PlotPlace};
 use crate::layout::Layout;
 use crate::params::{CHART_LINES_OUTER_GAP, CHART_MULTI_LEVEL_PAD, CHART_TURNED_LABEL_CUT_SHARE};
@@ -212,7 +212,7 @@ impl Layout<'_> {
         match &layout.form {
             CategoryForm::Upright(rows) => {
                 let last_rows = rows.get(last_idx)?;
-                let props = chart_props(chart, chart.label_size);
+                let props = category_props(chart, chart.label_size);
                 let mut widest = Length::ZERO;
                 for row in last_rows {
                     widest = widest.max(self.chart_text(&props, row)?.width());
@@ -397,7 +397,7 @@ impl Layout<'_> {
         (skip, max_lines): (usize, usize),
     ) -> Option<(Length, Vec<WrappedLines>)> {
         let names = chart.category_names.as_ref()?;
-        let props = chart_props(chart, chart.label_size);
+        let props = category_props(chart, chart.label_size);
         let step = skip.max(1);
         let mut rows = Vec::with_capacity(names.len());
         let mut widest = Length::ZERO;
@@ -517,7 +517,7 @@ impl Layout<'_> {
         overwide: Overwide,
     ) -> Option<UprightWrap> {
         let names = chart.category_names.as_ref()?;
-        let props = chart_props(chart, chart.label_size);
+        let props = category_props(chart, chart.label_size);
         let space_w = self.chart_text(&props, " ")?.width();
         let em_w = Length::from_half_points(chart.label_size)?;
         let mut rows = Vec::with_capacity(names.len());
@@ -587,7 +587,7 @@ impl Layout<'_> {
     /// Measures widths of drawn categories (`idx % skip == 0`), setting skipped/empty slots to
     /// `Length::ZERO`.
     fn measured_category_widths(&mut self, chart: &Columns, skip: usize) -> Option<Vec<Length>> {
-        let props = chart_props(chart, chart.label_size);
+        let props = category_props(chart, chart.label_size);
         let step = skip.max(1);
         let mut widths = Vec::new();
         for (idx, name) in chart.category_names.iter().flatten().enumerate() {
@@ -649,7 +649,13 @@ impl Layout<'_> {
             .filter(|(idx, name)| idx % step == 0 && !name.is_empty())
         {
             let index = i64::try_from(idx).ok()?;
-            let middle = super::areas::category_x(plot, count, index, chart.group.is_mid_cat())?;
+            let middle = super::areas::category_x(
+                plot,
+                count,
+                index,
+                chart.group.is_mid_cat(),
+                chart.axis_forms.is_reversed(),
+            )?;
             let shift = layout
                 .upright_shifts
                 .get(idx)
@@ -911,7 +917,7 @@ impl Layout<'_> {
         color: Rgb,
         (middle, bottom, lines): (Length, Length, LabelLines),
     ) -> Option<Vec<Item>> {
-        let shaped = self.chart_text(&chart_props(chart, chart.label_size), name)?;
+        let shaped = self.chart_text(&category_props(chart, chart.label_size), name)?;
         let half = lines.line.div_toward_zero(2);
         let end_middle = bottom + lines.category_baseline()? - lines.top + diagonal(half)?;
         // From the end's middle down the glyphs to the baseline, then back along the text.
@@ -944,7 +950,7 @@ impl Layout<'_> {
         color: Rgb,
         (middle, bottom, lines): (Length, Length, LabelLines),
     ) -> Option<Vec<Item>> {
-        let shaped = self.chart_text(&chart_props(chart, chart.label_size), name)?;
+        let shaped = self.chart_text(&category_props(chart, chart.label_size), name)?;
         let half = lines.line.div_toward_zero(2);
         let start = (
             middle + lines.top - half,
@@ -967,7 +973,7 @@ impl Layout<'_> {
         (middle, bottom, lines): (Length, Length, LabelLines),
     ) -> Option<Vec<Item>> {
         let count = i64::try_from(rows.lines.len()).ok()?;
-        let props = chart_props(chart, chart.label_size);
+        let props = category_props(chart, chart.label_size);
         let half = lines.line.div_toward_zero(2);
         let base_x = middle + lines.top - half;
         let top = bottom + lines.category_baseline()? - lines.top;

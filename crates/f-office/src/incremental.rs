@@ -194,6 +194,8 @@ impl Document {
                     text_map,
                     revisions: Vec::new(),
                     comments: Vec::new(),
+                    page_numbers: Vec::new(),
+                    bookmark_pages: std::collections::BTreeMap::new(),
                     fidelity: crate::FidelityReport::default(),
                     fonts,
                 };
@@ -351,6 +353,8 @@ pub(crate) fn finish_laid_out(
         fonts,
         revisions,
         comments,
+        page_numbers,
+        bookmark_pages,
     } = laid_out.value;
     #[cfg(any(test, feature = "development"))]
     let f_office_docx::LaidOut {
@@ -364,6 +368,8 @@ pub(crate) fn finish_laid_out(
         fonts,
         revisions,
         comments,
+        page_numbers,
+        bookmark_pages,
     } = laid_out.value;
     let list = post_process_list(list, &writer, &mut warnings);
     let fidelity = crate::FidelityReport::from_parts(&font_records, &warnings);
@@ -377,6 +383,8 @@ pub(crate) fn finish_laid_out(
         text_map,
         revisions,
         comments,
+        page_numbers,
+        bookmark_pages,
         fidelity,
         fonts,
     };

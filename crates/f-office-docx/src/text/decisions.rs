@@ -80,6 +80,8 @@ pub struct ShaperSettings {
     /// Whether kerned runs close up pairs of East Asian punctuation marks, the document's
     /// setting.
     pub punctuation_kerning: PunctuationKerning,
+    /// Whether `w:noPunctuationKerning` explicitly disables East Asian punctuation kerning.
+    pub(crate) no_punctuation_kerning: bool,
     /// How much of its run's character spacing a full-width character takes, the document's
     /// setting.
     pub full_width_spacing: FullWidthSpacing,
@@ -114,6 +116,8 @@ impl ShaperSettings {
             ligatures: settings.mode_rules.joins_ligatures(),
             open_type_figures: settings.open_type_figures,
             punctuation_kerning: settings.punctuation_kerning,
+            no_punctuation_kerning: settings.no_punctuation_kerning
+                == crate::styles::CompatFlag::On,
             full_width_spacing: settings.full_width_spacing,
             space_balance: settings.space_balance,
             east_asian_script: settings.east_asian_script,
@@ -165,6 +169,37 @@ impl ShaperSettings {
 }
 
 impl ShaperSettings {
+    /// Half of the full-width cell closed up by East Asian punctuation kerning for a shortened
+    /// mark of size `mark_size` and raw run spacing `mark_spacing`, or `None` when punctuation
+    /// kerning is inactive for a document whose default run properties have `east_asian_default`.
+    #[must_use]
+    pub(super) fn punctuation_kerning_half(
+        self,
+        east_asian_default: bool,
+        mark_size: Length,
+        mark_spacing: Length,
+    ) -> Option<Length> {
+        // quirk: EastAsianAutoSpace (src/quirks.rs)
+        let active = self.punctuation_kerning == PunctuationKerning::On
+            || (east_asian_default
+                && !self.no_punctuation_kerning
+                && self.quirks.east_asian_auto_space
+                    == crate::quirks::EastAsianAutoSpace::AverageWidthHalf);
+        if !active {
+            return None;
+        }
+        let spacing_pitch = if self.full_width_spacing == FullWidthSpacing::Twice {
+            mark_spacing * 2
+        } else {
+            mark_spacing
+        };
+        Some(
+            (mark_size + spacing_pitch)
+                .max(Length::ZERO)
+                .div_toward_zero(2),
+        )
+    }
+
     /// The integer average-width scale ratio `(floor(average * percent / 100), average)` for a
     /// character-scaled run (`w:w`) under `ScaledSteps::NominalSum`, or `None` outside scaled
     /// runs, on targets using `ScaledSteps::DrawnSize`, or when the ratio is degenerate.
@@ -455,6 +490,28 @@ impl ShaperSettings {
             .then_some((size, units_per_em))
     }
 
+    /// Scaled advance of a synthetic bold glyph inside a turned frame (`tbRlV`, `tbRl`, `btLr`)
+    /// when `bold_counted_unit` is active, or `None` elsewhere.
+    pub(crate) fn turned_bold_advance(self, base: Length, units_per_em: u16) -> Option<Length> {
+        let (base_u, upm) = self.bold_counted_unit(base.units(), i64::from(units_per_em.max(1)))?;
+        let parts = i128::from(crate::params::SYNTHETIC_BOLD_PARTS);
+        let upm = i128::from(upm);
+        let num = i128::from(base_u) * (upm + 1) * parts;
+        let den = upm * (parts + 1);
+        Some(Length::from_units(
+            i64::try_from(f_office_units::div_round_i128(num, den)).unwrap_or(base_u),
+        ))
+    }
+
+    /// Downward vertical-origin shift for an upright East Asian glyph of a synthetic bold face
+    /// inside `tbRlV` when `bold_counted_unit` is active, or zero elsewhere.
+    pub(crate) fn upright_bold_shift(self, size: Length) -> Length {
+        self.bold_counted_unit(size.units(), 1)
+            .map_or(Length::ZERO, |_| {
+                size.div_round(crate::params::SYNTHETIC_BOLD_PARTS + 1)
+            })
+    }
+
     /// The exact advance that the edge check of right-edge steps counts for a glyph whose
     /// advance at the size is `advance`, a numerator over a positive denominator in half-EMUs
     /// (the font's advance times the size, over the font's units per em), as a numerator over a
@@ -679,16 +736,16 @@ impl ShaperSettings {
     }
 
     /// The character that the target writes for a symbol `ch` of a symbol font `font`, drawn
-    /// with the glyph `id`: for a code of the symbol area, or a character of one byte of such
-    /// a font, which takes the area's code of its byte. Under `SymbolText::TableOrSymbol`, a
+    /// with the glyph `id`: for a code of the symbol area, or a non-space character of one byte of
+    /// such a font, which takes the area's code of its byte. Under `SymbolText::TableOrSymbol`, a
     /// symbol is the character that the table of symbol text gives for the font and the code,
-    /// and otherwise a character of the area keeps itself. Otherwise, and for a character of
-    /// one byte that the table lacks, it is the bullet U+2022 for the Symbol bullet, the
-    /// replacement character U+FFFD when the font draws the character with its missing glyph
-    /// (`id` 0), and otherwise the character of the low byte.
+    /// and otherwise the symbol-area character `U+F000 + byte` (or `ch` itself). Under
+    /// `SymbolText::LowByte`, it is the bullet U+2022 for the Symbol bullet, the replacement
+    /// character U+FFFD when the font draws the character with its missing glyph (`id` 0), and
+    /// otherwise the character of the low byte.
     pub(super) fn symbol_text(self, ch: char, font: Option<SymbolFont>, id: u32) -> char {
         let (start, end) = SYMBOL_AREA.map(u32::from).into();
-        let one_byte = font.is_some() && (' '..='\u{FF}').contains(&ch);
+        let one_byte = font.is_some() && ('!'..='\u{FF}').contains(&ch);
         let code = if one_byte {
             start + u32::from(ch)
         } else {
@@ -699,15 +756,14 @@ impl ShaperSettings {
         }
         if self.quirks.symbol_text == SymbolText::TableOrSymbol {
             // quirk: SymbolText::TableOrSymbol (src/quirks.rs)
-            let table = font.zip(char::from_u32(code));
-            if let Some(text) =
-                table.and_then(|(font, symbol)| super::symbol_table::text(font, symbol))
+            let symbol = char::from_u32(code);
+            if let Some(text) = font
+                .zip(symbol)
+                .and_then(|(font, symbol)| super::symbol_table::text(font, symbol))
             {
                 return text;
             }
-            if !one_byte {
-                return ch;
-            }
+            return symbol.unwrap_or(ch);
         }
         // quirk: SymbolText::LowByte (src/quirks.rs)
         match code {

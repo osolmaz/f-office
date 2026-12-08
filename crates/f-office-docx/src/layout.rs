@@ -936,6 +936,9 @@ fn last_columns(starts: Vec<TableColumns>) -> Vec<TableColumns> {
 pub struct Pass {
     /// The pages.
     pub list: DisplayList,
+    /// The formatted page number text of each page in order, respecting section restarts,
+    /// number formats, and chapter prefixes.
+    pub page_numbers: Vec<String>,
     /// The wraps of the drawings placed from a page or its margins.
     pub wraps: PageWraps,
     /// The page number text of the bookmarks.
@@ -1027,6 +1030,9 @@ enum StoryKind {
         inside: Option<f_office_units::Edges<Length>>,
         /// Whether this text box belongs to a DrawingML group shape (`wpg:wgp`).
         in_group: bool,
+        /// Whether this text box does not wrap (`wrap="none"` / `mso-wrap-style:none`), keeping
+        /// an overflowing word at line start whole instead of splitting it character by character.
+        fits_width: bool,
     },
     /// The text of a comment balloon.
     Balloon,
@@ -1113,6 +1119,11 @@ struct StoryNumbers {
     page: i64,
     /// The page count, which `NUMPAGES` shows.
     pages: i64,
+    /// For a header or footer story (and any text box or frame laid out inside it), the page
+    /// number of the first page in the current section that uses that header or footer slot.
+    /// Unbroken text boxes fit their width once on that page and reuse it on later pages of the
+    /// section; `Some` also marks that the story belongs to a header or footer.
+    fit_page: Option<i64>,
     /// The label of the footnote that the story belongs to, which a footnote mark shows.
     note: Option<NoteLabel>,
 }
@@ -1127,7 +1138,17 @@ impl StoryNumbers {
         Self {
             page,
             pages,
+            fit_page: None,
             note: None,
+        }
+    }
+
+    /// Marks these numbers as belonging to a header or footer whose section slot first appeared
+    /// on page `fit_page`.
+    const fn with_fit_page(self, fit_page: i64) -> Self {
+        Self {
+            fit_page: Some(fit_page),
+            ..self
         }
     }
 
@@ -1291,7 +1312,10 @@ impl Layout<'_> {
             let number = self.page_number(self.output.pages.len());
             (number, number)
         });
-        StoryNumbers::on_page(page, pages)
+        StoryNumbers {
+            fit_page: self.story.as_ref().and_then(|s| s.numbers.fit_page),
+            ..StoryNumbers::on_page(page, pages)
+        }
     }
 
     /// Warns that F-Office does not apply `feature` where the part `part` sets it
@@ -1950,6 +1974,7 @@ impl<'a> Layout<'a> {
         let note_heights = NoteHeights::of_areas(areas);
         Pass {
             list: DisplayList::new(self.output.pages),
+            page_numbers: self.output.page_numbers,
             wraps: self.output.found,
             bookmarks: self.output.found_bookmarks.into_values(),
             bookmark_numbers: self.output.found_numbers.into_values(),

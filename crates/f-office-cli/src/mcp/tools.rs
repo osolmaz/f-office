@@ -305,7 +305,8 @@ pub(crate) struct ConvertArguments {
     /// The resolution of the page images, in pixels per inch, at most 600, or 200 when the
     /// result carries the images. 96 when not given. Only with to "png".
     dpi: Option<NonZeroU32>,
-    /// Markup display mode: no-markup, simple-markup, all-markup, or original.
+    /// Markup display mode: no-markup, simple-markup, all-markup, or original; all-markup when
+    /// not given, as Word's Save as PDF shows the document's markup.
     #[serde(default)]
     markup_mode: MarkupArg,
     /// Write over output files that exist.

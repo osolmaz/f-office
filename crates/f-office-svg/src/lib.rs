@@ -2,21 +2,34 @@
 //!
 //! Uses pure-Rust `usvg` with external resource resolution disabled (only bounded inline PNG/JPEG
 //! `data:` URIs are accepted) and explicit limits on input size, node count, and tree depth.
-//! Coordinates are evaluated in SVG user space and rounded once when emitted into display-list
-//! integer units ([`Length`]).
+//! Each file is parsed once, under one set of limits: the crate decompresses an SVGZ file itself
+//! up to [`MAX_SVG_BYTES`], refuses a document type definition, and builds both the drawing and
+//! the text runs from one XML document. Coordinates are evaluated in SVG user space and rounded
+//! once when emitted into display-list integer units ([`Length`]).
 
 mod lower;
 mod text;
 
+use std::borrow::Cow;
 use std::fmt;
+use std::io::Read;
 use std::sync::Arc;
 
 use f_office_paint::{GroupClip, ImageColor, Item, Opacity, Rgb, Turn};
 use f_office_units::Length;
+use usvg::roxmltree::{self, Document, ParsingOptions};
 use usvg::{ImageHrefResolver, ImageKind, Options, Tree};
 
-/// Maximum raw byte length of an SVG or SVGZ input accepted by [`inspect`] and [`play`].
+/// Maximum byte length of an SVG or SVGZ input accepted by [`inspect`] and [`play`], and of the
+/// SVG text that an SVGZ input decompresses to.
 pub const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of XML nodes (elements, texts, comments and processing instructions) of the
+/// SVG text: the number of elements that `usvg` itself takes into its tree.
+const MAX_XML_NODES: u32 = 1_000_000;
+
+/// The first two bytes of a gzip stream, which start an SVGZ file.
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
 /// Maximum number of SVG tree nodes visited during one [`play`] call.
 pub const MAX_SVG_NODES: usize = 50_000;
@@ -207,16 +220,54 @@ impl SvgInfo {
     }
 }
 
+/// What [`play`] draws in another way than the file asks, while it draws the rest. A warning
+/// names what is left out, never content of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Warning {
+    /// A text (`text` or `tspan`) whose place or font size on the page is not a finite number,
+    /// such as after a transform whose scale overflows: the text is not drawn.
+    TextNotPlaced,
+}
+
+impl Warning {
+    /// The stable kebab-case name of the warning.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::TextNotPlaced => "svg-text-not-placed",
+        }
+    }
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TextNotPlaced => f.write_str(
+                "a text of the SVG picture whose place or font size on the page is not a finite \
+                 number is not drawn",
+            ),
+        }
+    }
+}
+
+/// The warnings of one [`play`].
+pub type Warnings = f_office_warnings::Warnings<Warning>;
+
+/// A value of [`play`] with its warnings.
+pub type Warned<T> = f_office_warnings::Warned<T, Warning>;
+
 /// Failure returned by [`inspect`] or [`play`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SvgError {
-    /// Input exceeds [`MAX_SVG_BYTES`].
+    /// Input, or the SVG text that an SVGZ input decompresses to, exceeds [`MAX_SVG_BYTES`].
     TooLarge,
     /// Input is not valid SVG/SVGZ XML or has zero viewport dimensions.
     Parse,
     /// SVG uses a feature not supported by the vector lowerer (such as filters, masks, or
-    /// patterns) so callers with a paired raster fallback should use that fallback.
+    /// patterns, or a document type definition, which the parser refuses) so callers with a
+    /// paired raster fallback should use that fallback.
     Unsupported(&'static str),
     /// SVG exceeds [`MAX_SVG_NODES`] or [`MAX_SVG_DEPTH`].
     Limit,
@@ -240,10 +291,13 @@ impl std::error::Error for SvgError {}
 ///
 /// # Errors
 ///
-/// Returns [`SvgError::TooLarge`] when `bytes` exceeds [`MAX_SVG_BYTES`] or [`SvgError::Parse`]
-/// when the input cannot be parsed as SVG.
+/// Returns [`SvgError::TooLarge`] when `bytes` or its decompressed text exceeds
+/// [`MAX_SVG_BYTES`], [`SvgError::Unsupported`] for a document type definition, or
+/// [`SvgError::Parse`] when the input cannot be parsed as SVG.
 pub fn inspect(bytes: &[u8]) -> Result<SvgInfo, SvgError> {
-    let tree = parse_tree(bytes)?;
+    let text = svg_text(bytes)?;
+    let xml = parse_xml(&text)?;
+    let tree = parse_tree(&xml)?;
     let size = tree.size();
     let (width_px, height_px) = (size.width(), size.height());
     if !width_px.is_finite() || !height_px.is_finite() || width_px <= 0.0 || height_px <= 0.0 {
@@ -255,7 +309,8 @@ pub fn inspect(bytes: &[u8]) -> Result<SvgInfo, SvgError> {
     })
 }
 
-/// Lowers an SVG (or SVGZ) document into display-list [`Drawing`] items mapped into `frame`.
+/// Lowers an SVG (or SVGZ) document into display-list [`Drawing`] items mapped into `frame`,
+/// with a [`Warning`] for each text that is not drawn.
 ///
 /// External network and filesystem references are disabled; only bounded inline PNG/JPEG data
 /// URIs are accepted. Filters, masks, radial gradients, and patterns return
@@ -264,15 +319,27 @@ pub fn inspect(bytes: &[u8]) -> Result<SvgInfo, SvgError> {
 /// # Errors
 ///
 /// Returns [`SvgError`] on oversized, malformed, resource-limit-exceeding, or unsupported SVGs.
-pub fn play(bytes: &[u8], frame: Frame, options: &PlayOptions) -> Result<Vec<Drawing>, SvgError> {
+pub fn play(
+    bytes: &[u8],
+    frame: Frame,
+    options: &PlayOptions,
+) -> Result<Warned<Vec<Drawing>>, SvgError> {
     if frame.width <= Length::ZERO || frame.height <= Length::ZERO {
-        return Ok(Vec::new());
+        return Ok(Warned::new(Vec::new(), Warnings::new()));
     }
-    let tree = parse_tree(bytes)?;
+    let text = svg_text(bytes)?;
+    let xml = parse_xml(&text)?;
+    let tree = parse_tree(&xml)?;
     let mut drawings = lower::lower_tree(&tree, frame, options)?;
-    let text_drawings = text::extract_texts(bytes, &tree, frame, options)?;
-    drawings.extend(text_drawings);
-    Ok(drawings)
+    let mut warnings = Warnings::new();
+    drawings.extend(text::extract_texts(
+        &xml,
+        &tree,
+        frame,
+        options,
+        &mut warnings,
+    )?);
+    Ok(Warned::new(drawings, warnings))
 }
 
 /// Builds strict `usvg::Options` that disable all filesystem and network loads.
@@ -297,15 +364,103 @@ fn strict_options() -> Options<'static> {
     }
 }
 
-fn parse_tree(bytes: &[u8]) -> Result<Tree, SvgError> {
+/// The SVG text of `bytes`: the bytes themselves, or the text that an SVGZ file (a gzip stream,
+/// of one or more members) decompresses to, each within [`MAX_SVG_BYTES`].
+fn svg_text(bytes: &[u8]) -> Result<Cow<'_, str>, SvgError> {
     if bytes.len() > MAX_SVG_BYTES {
         return Err(SvgError::TooLarge);
     }
-    if bytes.is_empty() {
-        return Err(SvgError::Parse);
+    if !bytes.starts_with(&GZIP_MAGIC) {
+        return std::str::from_utf8(bytes)
+            .map(Cow::Borrowed)
+            .map_err(|_| SvgError::Parse);
     }
-    let options = strict_options();
-    Tree::from_data(bytes, &options).map_err(|err| match err {
+    // One byte past the limit tells a text at the limit from a longer one, without reading more.
+    let past_limit = u64::try_from(MAX_SVG_BYTES).map_or(u64::MAX, |limit| limit.saturating_add(1));
+    let mut text = Vec::new();
+    flate2::read::MultiGzDecoder::new(bytes)
+        .take(past_limit)
+        .read_to_end(&mut text)
+        .map_err(|_| SvgError::Parse)?;
+    if text.len() > MAX_SVG_BYTES {
+        return Err(SvgError::TooLarge);
+    }
+    String::from_utf8(text)
+        .map(Cow::Owned)
+        .map_err(|_| SvgError::Parse)
+}
+
+/// The XML document of an SVG text, which holds at most [`MAX_XML_NODES`] nodes.
+///
+/// A document type declaration with an internal subset is refused: the subset can declare
+/// entities, and the parser bounds the nesting of their references but not the length of the
+/// text that they expand to. A declaration without one, such as the `<!DOCTYPE svg PUBLIC ...>`
+/// line that many editors write, declares nothing and is taken; nothing is fetched for it.
+fn parse_xml(text: &str) -> Result<Document<'_>, SvgError> {
+    let parse = |allow_dtd| {
+        let options = ParsingOptions {
+            allow_dtd,
+            nodes_limit: MAX_XML_NODES,
+            ..ParsingOptions::default()
+        };
+        Document::parse_with_options(text, options)
+    };
+    let parsed = match parse(false) {
+        Err(roxmltree::Error::DtdDetected) if !has_internal_subset(text) => parse(true),
+        parsed => parsed,
+    };
+    parsed.map_err(|err| match err {
+        roxmltree::Error::DtdDetected => SvgError::Unsupported("document type definition"),
+        roxmltree::Error::NodesLimitReached => SvgError::Limit,
+        _ => SvgError::Parse,
+    })
+}
+
+/// Whether the document type declaration of an XML text has an internal subset (`[` ... `]`),
+/// or cannot be told apart from one. The declaration follows the XML declaration, comments,
+/// processing instructions and white space; its literals (the public and the system ID) may
+/// hold `[` and `>`.
+fn has_internal_subset(text: &str) -> bool {
+    let mut rest = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        let skipped = if let Some(after) = rest.strip_prefix("<?") {
+            after.split_once("?>")
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            after.split_once("-->")
+        } else {
+            break;
+        };
+        let Some((_, after)) = skipped else {
+            return true;
+        };
+        rest = after;
+    }
+    let Some(mut rest) = rest.strip_prefix("<!DOCTYPE") else {
+        return true;
+    };
+    loop {
+        let Some(at) = rest.find(['"', '\'', '[', '>']) else {
+            return true;
+        };
+        let (_, from) = rest.split_at(at);
+        let mut chars = from.chars();
+        match chars.next() {
+            Some('>') => return false,
+            Some(quote @ ('"' | '\'')) => {
+                let Some((_, after)) = chars.as_str().split_once(quote) else {
+                    return true;
+                };
+                rest = after;
+            }
+            _ => return true,
+        }
+    }
+}
+
+/// The tree that `usvg` builds from the XML document of an SVG file, under [`strict_options`].
+fn parse_tree(xml: &Document<'_>) -> Result<Tree, SvgError> {
+    Tree::from_xmltree(xml, &strict_options()).map_err(|err| match err {
         usvg::Error::ElementsLimitReached => SvgError::Limit,
         _ => SvgError::Parse,
     })
@@ -371,7 +526,35 @@ mod tests {
     use f_office_paint::{ImageColor, Item, Opacity, Rgb};
     use f_office_units::Length;
 
-    use super::{Drawing, Frame, MAX_SVG_BYTES, PlayOptions, SvgError, TextAnchor, inspect, play};
+    use std::io::Write;
+
+    use super::{
+        Drawing, Frame, MAX_SVG_BYTES, PlayOptions, SvgError, TextAnchor, Warning, inspect, play,
+    };
+
+    /// `text` as one gzip member, as an SVGZ file holds it.
+    fn gzip(text: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// The texts of `drawings`, in their order.
+    fn texts(drawings: &[Drawing]) -> Vec<&str> {
+        drawings
+            .iter()
+            .filter_map(|drawing| match drawing {
+                Drawing::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const SHAPE_AND_TEXT: &[u8] =
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50" width="100" height="50">
+            <rect x="0" y="0" width="100" height="50" fill="#1A73E8"/>
+            <text x="10" y="30" font-size="20" fill="#000000">Hi</text>
+        </svg>"##;
 
     fn one_inch_frame() -> Frame {
         let inch = Length::from_units(914_400 * 2);
@@ -392,7 +575,9 @@ mod tests {
         let info = inspect(svg).unwrap();
         assert!((info.width_px - 100.0).abs() < 0.01);
         assert!((info.height_px - 50.0).abs() < 0.01);
-        let drawings = play(svg, one_inch_frame(), &PlayOptions::new()).unwrap();
+        let drawings = play(svg, one_inch_frame(), &PlayOptions::new())
+            .unwrap()
+            .value;
         assert_eq!(drawings.len(), 3);
         assert!(matches!(drawings[0], Drawing::Item(Item::Path(_))));
     }
@@ -411,7 +596,9 @@ mod tests {
         let external = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
             <image href="https://example.invalid/secret.png" width="50" height="50"/>
         </svg>"#;
-        let drawings = play(external, one_inch_frame(), &PlayOptions::new()).unwrap();
+        let drawings = play(external, one_inch_frame(), &PlayOptions::new())
+            .unwrap()
+            .value;
         assert_eq!(drawings, Vec::new());
 
         let too_big = vec![b' '; MAX_SVG_BYTES + 1];
@@ -434,7 +621,7 @@ mod tests {
         let opts = PlayOptions::new()
             .with_opacity(Opacity::clamped(50_000))
             .with_color(ImageColor::Gray709);
-        let drawings = play(svg, one_inch_frame(), &opts).unwrap();
+        let drawings = play(svg, one_inch_frame(), &opts).unwrap().value;
         let has_clip = drawings.iter().any(|d| matches!(d, Drawing::Clipped(_)));
         let text = drawings
             .iter()
@@ -462,7 +649,9 @@ mod tests {
         let dashed = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 20">
             <path d="M0,10 H100" fill="none" stroke="#D93025" stroke-width="4" stroke-dasharray="10,10"/>
         </svg>"##;
-        let drawings = play(dashed, one_inch_frame(), &PlayOptions::new()).unwrap();
+        let drawings = play(dashed, one_inch_frame(), &PlayOptions::new())
+            .unwrap()
+            .value;
         let move_count = match &drawings[0] {
             Drawing::Item(Item::Path(path)) => path
                 .commands
@@ -522,7 +711,9 @@ mod tests {
                 <image href="data:image/png;base64,{png_b64}" width="10" height="10"/>
             </svg>"#
         );
-        let drawings = play(svg.as_bytes(), one_inch_frame(), &PlayOptions::new()).unwrap();
+        let drawings = play(svg.as_bytes(), one_inch_frame(), &PlayOptions::new())
+            .unwrap()
+            .value;
         assert_eq!(drawings.len(), 1);
         assert!(matches!(drawings[0], Drawing::Item(Item::Image(_))));
     }
@@ -544,7 +735,7 @@ mod tests {
             width: Length::from_units(200 * 10_000),
             height: Length::from_units(50 * 10_000),
         };
-        let drawings = play(svg, frame, &PlayOptions::new()).unwrap();
+        let drawings = play(svg, frame, &PlayOptions::new()).unwrap().value;
         let Drawing::Item(Item::Gradient(grad)) = &drawings[0] else {
             panic!("expected gradient item");
         };
@@ -571,5 +762,89 @@ mod tests {
             ),
             Err(SvgError::Unsupported("alpha compositing"))
         );
+    }
+
+    #[test]
+    fn an_svgz_file_draws_its_text_and_one_that_expands_past_the_limit_is_too_large() {
+        let plain = play(SHAPE_AND_TEXT, one_inch_frame(), &PlayOptions::new()).unwrap();
+        let svgz = play(&gzip(SHAPE_AND_TEXT), one_inch_frame(), &PlayOptions::new()).unwrap();
+        assert_eq!(texts(&svgz.value), ["Hi"]);
+        assert_eq!(svgz, plain);
+        // A gzip file of two members holds the text of both.
+        let (first, second) = SHAPE_AND_TEXT.split_at(40);
+        let two_members = [gzip(first), gzip(second)].concat();
+        assert_eq!(
+            play(&two_members, one_inch_frame(), &PlayOptions::new()),
+            Ok(plain)
+        );
+
+        let mut cut = gzip(SHAPE_AND_TEXT);
+        cut.truncate(cut.len() / 2);
+        let at_limit = gzip(&vec![b' '; MAX_SVG_BYTES]);
+        let past_limit = gzip(&vec![b' '; MAX_SVG_BYTES + 1]);
+        assert!(past_limit.len() < MAX_SVG_BYTES / 100);
+        assert_eq!(
+            (
+                inspect(&at_limit),
+                inspect(&past_limit),
+                play(&past_limit, one_inch_frame(), &PlayOptions::new()),
+                inspect(&gzip(b"\xff<svg/>")),
+                inspect(&cut),
+            ),
+            (
+                Err(SvgError::Parse),
+                Err(SvgError::TooLarge),
+                Err(SvgError::TooLarge),
+                Err(SvgError::Parse),
+                Err(SvgError::Parse),
+            )
+        );
+    }
+
+    #[test]
+    fn a_doctype_without_an_internal_subset_is_taken_and_one_with_one_is_refused_in_both_parts() {
+        let plain = play(SHAPE_AND_TEXT, one_inch_frame(), &PlayOptions::new()).unwrap();
+        let body = String::from_utf8(SHAPE_AND_TEXT.to_vec()).unwrap();
+        for prolog in [
+            r#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">"#,
+            "<?xml version=\"1.0\"?>\n<!-- a comment -->\n<!DOCTYPE svg SYSTEM 'odd[name].dtd'>",
+            "<!DOCTYPE svg>",
+        ] {
+            let svg = format!("{prolog}\n{body}");
+            assert_eq!(
+                play(svg.as_bytes(), one_inch_frame(), &PlayOptions::new()).as_ref(),
+                Ok(&plain),
+                "{prolog}"
+            );
+        }
+        // An entity of the internal subset would name the text; the file is refused, its
+        // drawing and its text alike.
+        let with_entity = br##"<!DOCTYPE svg [ <!ENTITY word "Hi"> ]>
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50" width="100" height="50">
+            <rect x="0" y="0" width="100" height="50" fill="#1A73E8"/>
+            <text x="10" y="30" font-size="20">&word;</text>
+        </svg>"##;
+        let refused = SvgError::Unsupported("document type definition");
+        assert_eq!(
+            (
+                inspect(with_entity),
+                play(with_entity, one_inch_frame(), &PlayOptions::new()),
+                play(&gzip(with_entity), one_inch_frame(), &PlayOptions::new()),
+            ),
+            (Err(refused), Err(refused), Err(refused))
+        );
+    }
+
+    #[test]
+    fn a_text_whose_place_is_not_a_finite_number_is_left_out_with_a_warning() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50" width="100" height="50">
+            <rect x="0" y="0" width="100" height="50" fill="#1A73E8"/>
+            <text x="10" y="30" font-size="20" transform="scale(1e400)">Far</text>
+            <text x="10" y="30" font-size="20">Near</text>
+        </svg>"##;
+        let played = play(svg, one_inch_frame(), &PlayOptions::new()).unwrap();
+        assert_eq!(texts(&played.value), ["Near"]);
+        assert_eq!(played.warnings.count(&Warning::TextNotPlaced), 1);
+        assert_eq!(played.warnings.len(), 1);
     }
 }

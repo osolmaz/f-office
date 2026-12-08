@@ -11,6 +11,7 @@ use crate::table::{Cell, Row, Table};
 /// A picture whose relationship ID is `label`, which the test reads back as the drawing's name.
 fn picture(label: &str) -> Picture {
     Picture::new(
+        "word/document.xml",
         label,
         Edges::sized(Length::ZERO, Length::ZERO),
         Edges::default(),

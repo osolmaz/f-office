@@ -132,7 +132,7 @@ fn ray_to_boundary(center: (f64, f64), point: (f64, f64), boundary: &[Edge]) -> 
 }
 
 /// Linearly interpolates RGBA across sorted `stops` at `t` in `0.0..=1.0`.
-fn sample_stops(stops: &[GradientStop], t: f64) -> [u8; 4] {
+pub(crate) fn sample_stops(stops: &[GradientStop], t: f64) -> [u8; 4] {
     let (Some(&first), Some(&last)) = (stops.first(), stops.last()) else {
         return [0, 0, 0, 0];
     };

@@ -23,7 +23,7 @@ pub(crate) fn links(code: &str) -> bool {
 
 /// The code after its kind, from the space that ends the kind; empty for a code that holds only
 /// its kind.
-pub(super) fn after_kind(code: &str) -> &str {
+pub(crate) fn after_kind(code: &str) -> &str {
     let code = code.trim_start();
     code.find(char::is_whitespace).map_or("", |at| &code[at..])
 }
@@ -42,20 +42,20 @@ pub(super) fn word_argument(word: &str) -> &str {
 
 /// An argument of the reading "quoted argument", and the code after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct QuotedArgument<'a> {
+pub(crate) struct QuotedArgument<'a> {
     /// The argument without its quotes.
-    pub(super) text: &'a str,
+    pub(crate) text: &'a str,
     /// Whether the argument opens a quote that the code does not close: its text then runs to
     /// the end of the code.
-    pub(super) unclosed: bool,
+    pub(crate) unclosed: bool,
     /// The code after the argument: after its closing quote, or after the space that ends it.
-    pub(super) rest: &'a str,
+    pub(crate) rest: &'a str,
 }
 
 /// Reading "quoted argument" of the code `code`: an argument in quotes, with its spaces, up to
 /// the next quote; else the argument up to the next space. No character escapes a quote: in
 /// `"a \"b\""` the argument is `a \`.
-pub(super) fn quoted_argument(code: &str) -> QuotedArgument<'_> {
+pub(crate) fn quoted_argument(code: &str) -> QuotedArgument<'_> {
     let code = code.trim_start();
     if let Some(inner) = code.strip_prefix('"') {
         return match inner.split_once('"') {

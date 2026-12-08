@@ -5,7 +5,9 @@
 //! end of a line where they do not fit (hanging punctuation, `w:overflowPunct`), which F-Office
 //! does not do; the layout only warns where Word would hang one.
 
-use crate::character_class::{CharacterClass, is_hangul};
+#[cfg(test)]
+use crate::character_class::CharacterClass;
+use crate::character_class::is_hangul;
 use crate::props::{EastAsianLanguage, EastAsianScript};
 
 /// Which adjacent non-space characters may break a line without a space between them.
@@ -177,26 +179,64 @@ impl Kinsoku {
     pub fn hangs(self, ch: char) -> bool {
         self.hanging.contains(ch)
     }
-}
 
-/// Whether `ch` is a full-width East Asian character other than Hangul.
-fn is_cjk_non_hangul(ch: char) -> bool {
-    CharacterClass::FullWidthCell.contains(ch) && !is_hangul(ch)
+    /// Whether East Asian kinsoku forbids breaking across a space run separating `before` and
+    /// `after`: either `before` cannot end a line (`no_end`) or `after` cannot start one
+    /// (`no_start`), resolved using each glyph's run `w:lang w:eastAsia` when `w:kinsoku` is on.
+    #[must_use]
+    pub(crate) fn forbids_break_across_spaces(
+        self,
+        before_lang: Option<EastAsianLanguage>,
+        before: char,
+        after_lang: Option<EastAsianLanguage>,
+        after: char,
+    ) -> bool {
+        let pair = self.for_pair(before_lang, after_lang);
+        pair.no_end.contains(before) || pair.no_start.contains(after)
+    }
 }
 
 /// Whether a line may break between two characters that no space separates. Text without an
 /// East Asian language (`kinsoku` is `None`) breaks only where Latin text does.
+#[cfg(test)]
 #[must_use]
 pub fn breaks_between(before: char, after: char, kinsoku: Option<Kinsoku>) -> bool {
+    breaks_between_cells(
+        before,
+        CharacterClass::FullWidthCell.contains(before),
+        after,
+        CharacterClass::FullWidthCell.contains(after),
+        kinsoku,
+    )
+}
+
+/// Whether a line may break between two glyphs given whether each occupies an East Asian cell
+/// (either [`crate::character_class::CharacterClass::FullWidthCell`] or a non-halfwidth character
+/// routed to the East Asian font slot).
+#[must_use]
+pub(crate) fn breaks_between_cells(
+    before: char,
+    before_ea: bool,
+    after: char,
+    after_ea: bool,
+    kinsoku: Option<Kinsoku>,
+) -> bool {
     let Some(kinsoku) = kinsoku else {
         return false;
     };
+    if before == '\u{00A0}' || after == '\u{00A0}' {
+        return false;
+    }
+    // U+2010 HYPHEN and en dash (U+2013) never permit an East Asian line break immediately before
+    // them, and em dash (U+2014) does not permit one in compatibility modes from 15 onward.
+    let after_allows_before = after_ea
+        && !matches!(after, '\u{2010}' | '\u{2013}')
+        && !(after == '\u{2014}' && kinsoku.hyphen_respects_no_start);
     let allowed = match kinsoku.char_break {
-        CharBreak::CjkNonHangul => is_cjk_non_hangul(before) || is_cjk_non_hangul(after),
-        CharBreak::FullWidth => {
-            CharacterClass::FullWidthCell.contains(before)
-                || CharacterClass::FullWidthCell.contains(after)
+        CharBreak::CjkNonHangul => {
+            (before_ea && !is_hangul(before)) || (after_allows_before && !is_hangul(after))
         }
+        CharBreak::FullWidth => before_ea || after_allows_before,
         CharBreak::Any => true,
     };
     allowed && !kinsoku.no_end.contains(before) && !kinsoku.no_start.contains(after)
@@ -332,5 +372,66 @@ mod tests {
         }
         assert!(!cn_m15.blocks_hyphen_before(None, None, '9'));
         assert!(!cn_m15.blocks_hyphen_before(None, None, 'a'));
+    }
+
+    #[test]
+    fn east_asian_slot_symbols_and_dashes_follow_cell_break_rules() {
+        use super::breaks_between_cells;
+        let cn_m14 = Some(Kinsoku::of(EastAsianScript::Simplified).with_hyphen_no_start(false));
+        let cn_m15 = Some(Kinsoku::of(EastAsianScript::Simplified).with_hyphen_no_start(true));
+        let tw_m14 = Some(Kinsoku::of(EastAsianScript::Traditional).with_hyphen_no_start(false));
+        let cases = [
+            // EA-routed em dash breaks before in pre-mode-15 zh-CN, not in mode 15 or zh-TW,
+            // and always breaks after.
+            ('4', false, '\u{2014}', true, cn_m14, true),
+            ('4', false, '\u{2014}', true, cn_m15, false),
+            ('4', false, '\u{2014}', true, tw_m14, false),
+            ('\u{2014}', true, '5', false, cn_m14, true),
+            ('\u{2014}', true, '5', false, cn_m15, true),
+            ('\u{2014}', true, '5', false, tw_m14, true),
+            // U+2010 HYPHEN and en dash never break before even on the EA slot.
+            ('4', false, '\u{2010}', true, cn_m14, false),
+            ('4', false, '\u{2010}', true, cn_m15, false),
+            ('4', false, '\u{2013}', true, cn_m14, false),
+            ('4', false, '\u{2013}', true, cn_m15, false),
+            // EA-routed symbols break before and after unless blocked by kinsoku.
+            ('4', false, '\u{00D7}', true, cn_m14, true),
+            ('\u{00D7}', true, '5', false, cn_m14, true),
+            ('4', false, '\u{25CB}', true, cn_m15, true),
+            ('4', false, '\u{201C}', true, cn_m14, true),
+            ('\u{201C}', true, '5', false, cn_m14, false),
+            ('4', false, '\u{201D}', true, cn_m14, false),
+            ('\u{201D}', true, '5', false, cn_m14, true),
+            // Middle dot is no_start + no_end in zh-CN, no_start only in zh-TW.
+            ('4', false, '\u{00B7}', true, cn_m14, false),
+            ('\u{00B7}', true, '5', false, cn_m14, false),
+            ('\u{00B7}', true, '5', false, tw_m14, true),
+            // Non-EA-routed symbols do not trigger EA breaks.
+            ('4', false, '\u{00D7}', false, cn_m14, false),
+            ('\u{00D7}', false, '5', false, cn_m14, false),
+            // U+00A0 (no-break space) never breaks before or after a CJK character.
+            ('\u{00A0}', false, '（', true, cn_m14, false),
+            ('丁', true, '\u{00A0}', false, cn_m14, false),
+            ('\u{00A0}', false, '戊', true, Some(Kinsoku::FREE), false),
+        ];
+        for (before, b_ea, after, a_ea, kinsoku, expected) in cases {
+            assert_eq!(
+                breaks_between_cells(before, b_ea, after, a_ea, kinsoku),
+                expected,
+                "before={before:?}({b_ea}) after={after:?}({a_ea}) kinsoku={kinsoku:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn forbids_break_across_spaces_for_no_end_and_no_start_only() {
+        let cn = Kinsoku::of(EastAsianScript::Simplified);
+        assert!(cn.forbids_break_across_spaces(None, '：', None, '。'));
+        assert!(cn.forbids_break_across_spaces(None, '：', None, ')'));
+        assert!(cn.forbids_break_across_spaces(None, '（', None, 'h'));
+        assert!(cn.forbids_break_across_spaces(None, '(', None, 'h'));
+        assert!(!cn.forbids_break_across_spaces(None, '：', None, '戊'));
+        assert!(!Kinsoku::FREE.forbids_break_across_spaces(None, '：', None, '。'));
+        assert!(!Kinsoku::FREE.forbids_break_across_spaces(None, '（', None, 'h'));
     }
 }

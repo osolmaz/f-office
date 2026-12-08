@@ -239,7 +239,8 @@ impl<'a> Layout<'a> {
         self.story_page = Some(index);
         let kind = self.kind(index);
         let info = self.page_info(index);
-        let numbers = StoryNumbers::on_page(info.number, count);
+        let fit_page = self.story_fit_page(index, info.section, kind);
+        let numbers = StoryNumbers::on_page(info.number, count).with_fit_page(fit_page);
         let section = self.page_section(index);
         let part = self.section_layout(info.section);
         let (headers, footers, borders) =
@@ -896,6 +897,23 @@ impl<'a> Layout<'a> {
         result
     }
 
+    /// Page number of the first page in `section` that uses header/footer slot `kind`, up to
+    /// `index`. Word fits the width of an unbroken header or footer text box once on that first
+    /// page of the section and reuses that width on later pages of the section.
+    fn story_fit_page(
+        &self,
+        index: usize,
+        section: super::sections::SectionIndex,
+        kind: Kind,
+    ) -> i64 {
+        (0..=index)
+            .find(|&page| self.page_info(page).section == section && self.kind(page) == kind)
+            .map_or_else(
+                || self.page_number(index),
+                |page| self.page_info(page).number,
+            )
+    }
+
     /// Computes the floating-drawing bands and square wraps present on page `index` (from its
     /// header, footer, and earlier-pass page/upward wraps).
     pub(in crate::layout) fn wraps_for_page(
@@ -904,7 +922,8 @@ impl<'a> Layout<'a> {
     ) -> (Vec<super::Band>, Vec<super::floating::Square>) {
         let kind = self.kind(index);
         let number = self.page_number(index);
-        let numbers = StoryNumbers::on_page(number, number);
+        let fit_page = self.story_fit_page(index, self.section_index, kind);
+        let numbers = StoryNumbers::on_page(number, number).with_fit_page(fit_page);
         let page_section = self.section;
         let section = margin_story(&page_section);
         let body = BodyArea {
@@ -918,17 +937,25 @@ impl<'a> Layout<'a> {
             self.with_story_margin_area(&page_section, &section, body, |layout| {
                 let mut squares = Vec::new();
                 let mut bands = Vec::new();
+                let mut collect = |story: Layout<'_>| {
+                    squares.extend(story.squares);
+                    bands.extend(story.bands);
+                    for shape in story.output.story_frame_wraps {
+                        match shape {
+                            super::UpwardShape::Band(b) => bands.push(b),
+                            super::UpwardShape::Square(s) => squares.push(s),
+                        }
+                    }
+                };
                 if let Some(header) = headers.get(kind) {
                     let hdr = layout.header_layout(&section, header, section.header, numbers);
-                    squares.extend(hdr.squares);
-                    bands.extend(hdr.bands);
+                    collect(hdr);
                 }
                 if let Some(footer) = footers.get(kind) {
                     let height = layout.footer_height(&section, footer, numbers);
                     let top = footer_start(section.height - section.footer, height);
                     let ftr = layout.footer_layout(&section, footer, top, numbers);
-                    squares.extend(ftr.squares);
-                    bands.extend(ftr.bands);
+                    collect(ftr);
                 }
                 (squares, bands)
             });
@@ -1034,6 +1061,9 @@ impl<'a> Layout<'a> {
         self.place_notes();
         let info = self.page_info(index);
         self.output.page_infos.push(info);
+        let page_text =
+            self.chapter_prefix().unwrap_or_default() + &self.section.page_number(info.number);
+        self.output.page_numbers.push(page_text);
         self.output.body_areas.push(area);
         let items = self.page_items();
         // A page keeps its exact size; the target's PDF writer rounds it in the output stage.

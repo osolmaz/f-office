@@ -488,8 +488,13 @@ impl Layout<'_> {
         };
         // quirk: SyntheticBoldWidth (src/quirks.rs): a synthetic bold glyph's extra, which the
         // edge check and the segment rule count, and the ease of one dot by which its edge
-        // check moves it right sooner.
-        let counted_extra = self.shaper.bold_counted_extra(glyph);
+        // check moves it right sooner. Turned frames already fold synthetic bold scaling into the
+        // glyph advance.
+        let turned = matches!(self.column.within, Within::TurnedFrame(..));
+        let counted_extra = (!turned)
+            .then(|| self.shaper.bold_counted_extra(glyph))
+            .flatten();
+        let synthetic_bold = !turned && self.shaper.is_synthetic_bold_glyph(glyph);
         DeviceStep {
             size,
             measured,
@@ -497,7 +502,7 @@ impl Layout<'_> {
             rounding: self.shaper.advance_rounding(glyph),
             spacing: glyph.spacing,
             counted_extra,
-            short_ease: if counted_extra.is_some() {
+            short_ease: if synthetic_bold && counted_extra.is_some() {
                 self.device.dots(1)
             } else {
                 Length::ZERO
@@ -583,7 +588,7 @@ impl Layout<'_> {
             index,
             TrailingSpace {
                 x,
-                end: x + origin.space_rest,
+                end: x + origin.space_rest + (line.fit_width() - line.width()),
                 edge: origin.edge,
                 advance: next.advance,
                 spacing: space.spacing,
@@ -733,6 +738,26 @@ impl Layout<'_> {
         self.settings.mode_rules.draws_legacy_rtl_dash(ch)
     }
 
+    fn stretch_after(
+        &self,
+        placed: &Placed,
+        advance: Length,
+        glyph: Option<crate::text::Glyph>,
+        (mark, past_written): (bool, bool),
+    ) -> After {
+        let trailing_end = mark && past_written && is_trailing_space(&placed.piece);
+        glyph.filter(|g| !g.part).map_or_else(
+            || After::from_gap(placed.piece),
+            |g| {
+                After::Glyph(
+                    advance,
+                    self.device_step(&g, self.size_of(&g)),
+                    trailing_end,
+                )
+            },
+        )
+    }
+
     /// The stretches of right-to-left text (and any embedded left-to-right runs at bidi level
     /// `>= 1` within them) on a line, where `order` gives each piece's bidi level and logical
     /// index, and `mark` says that the line ends its paragraph. A piece with a width that is not
@@ -756,9 +781,8 @@ impl Layout<'_> {
             let level = order.level(index);
             if level == 0 || gap {
                 if let Some(last) = stretches.last_mut().filter(|_| open) {
-                    last.next = glyph.filter(|g| !g.part).map_or(After::Other, |g| {
-                        After::Glyph(advance, self.device_step(&g, self.size_of(&g)))
-                    });
+                    last.next =
+                        self.stretch_after(placed, advance, glyph, (mark, index >= order.written));
                 }
                 open = false;
                 continue;
@@ -777,6 +801,7 @@ impl Layout<'_> {
                 grid_pitch: glyph.grid_pitch,
                 device: self.device_step(&glyph, self.size_of(&glyph)),
                 legacy_dash: level % 2 == 1 && self.legacy_rtl_dash(glyph.ch),
+                is_space: is_word_space(glyph.ch),
             };
             match stretches.last_mut() {
                 Some(last) if open => last.glyphs.push(glyph),
@@ -1456,11 +1481,24 @@ impl Layout<'_> {
         apply_relief_shift(&mut glyphs, &face);
         if emit_glyphs {
             match (self.east_asian_axis, self.column.within) {
-                (Some(axis), Within::TurnedFrame(_, turn, _)) => self.items.extend(
-                    upright_east_asian(glyphs, (face.win_top(), axis), turn)
+                (Some(axis), Within::TurnedFrame(_, turn, _)) => {
+                    let bold_shift = if face.standing.synthetic_bold {
+                        self.shaper.upright_bold_shift(face.size)
+                    } else {
+                        Length::ZERO
+                    };
+                    let fonts = self.shaper.fonts();
+                    self.items.extend(
+                        upright_east_asian(glyphs, axis, turn, |gid| {
+                            fonts
+                                .vertical_origin_y(face.font, gid)
+                                .map_or_else(|| face.win_top(), |v| face.scale(i64::from(v)))
+                                + bold_shift
+                        })
                         .into_iter()
                         .map(Item::Glyphs),
-                ),
+                    );
+                }
                 _ => self
                     .items
                     .extend(super::color_emoji::expand_color_glyph_run(
@@ -1730,9 +1768,14 @@ fn apply_relief_shift(glyphs: &mut GlyphRun, face: &Face) {
 /// `turn`, with each row of
 /// its glyphs of the East Asian font side in a run of its own that stands upright on the page
 /// ([`TurnedGlyphs::EastAsianUpright`]): each of those glyphs is turned back, its em box starting
-/// at its origin along the line, where its face's top `top` above the baseline lies, and centred
-/// across the line on the axis `axis` above the baseline.
-fn upright_east_asian(run: GlyphRun, (top, axis): (Length, Length), turn: Turn) -> Vec<GlyphRun> {
+/// at its origin along the line, where its vertical origin `top_of(glyph)` above the baseline lies,
+/// and centred across the line on the axis `axis` above the baseline.
+fn upright_east_asian(
+    run: GlyphRun,
+    axis: Length,
+    turn: Turn,
+    top_of: impl Fn(u32) -> Length,
+) -> Vec<GlyphRun> {
     let upright = |glyph: &PaintGlyph| {
         run.glyph_text(glyph)
             .and_then(|text| text.chars().next())
@@ -1748,9 +1791,10 @@ fn upright_east_asian(run: GlyphRun, (top, axis): (Length, Length), turn: Turn) 
         xy: turn.yx,
         yy: turn.yy,
     };
-    // The upright glyph's origin lies `top` along the line from the glyph's origin, and its left
-    // edge half an em below the axis, which in a line that runs down the page lies down the frame.
-    let shift = (top, run.size.div_toward_zero(2) - axis);
+    // The upright glyph's origin lies `top_of(glyph)` along the line from the glyph's origin, and
+    // its left edge half an em below the axis, which in a line that runs down the page lies down
+    // the frame.
+    let across_shift = run.size.div_toward_zero(2) - axis;
     let stood = Some(run.turn.map_or(back, |own| after(back, own)));
     let template = GlyphRun {
         text: String::new(),
@@ -1772,8 +1816,13 @@ fn upright_east_asian(run: GlyphRun, (top, axis): (Length, Length), turn: Turn) 
             let glyphs = row
                 .iter()
                 .map(|glyph| PaintGlyph {
-                    x: glyph.x + if stands { shift.0 } else { Length::ZERO },
-                    y: glyph.y + if stands { shift.1 } else { Length::ZERO },
+                    x: glyph.x
+                        + if stands {
+                            top_of(glyph.id)
+                        } else {
+                            Length::ZERO
+                        },
+                    y: glyph.y + if stands { across_shift } else { Length::ZERO },
                     text_start: glyph.text_start - start,
                     text_end: glyph.text_end - start,
                     ..*glyph
@@ -2726,12 +2775,30 @@ struct Stretch {
 /// What follows a stretch of right-to-left text in reading order.
 #[derive(Clone, Copy)]
 enum After {
-    /// A drawn glyph with this advance, which the device steps so.
-    Glyph(Length, DeviceStep),
+    /// A drawn glyph with this advance, which the device steps so; the flag is true when it is a
+    /// trailing space parked after the written text at the end of the paragraph's last line.
+    Glyph(Length, DeviceStep, bool),
     /// The paragraph mark, at the end of the paragraph's last line.
     Mark,
+    /// A tab or list-label tab at the stretch's visual right edge (before the stretch in reading
+    /// order), whose stop anchors the stretch's right edge on the nearest dot.
+    Tab,
     /// Something else, or nothing.
     Other,
+}
+
+impl After {
+    /// Classifies a non-glyph piece that ends a right-to-left stretch on its visual right.
+    const fn from_gap(piece: Piece) -> Self {
+        if matches!(
+            piece,
+            Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..)
+        ) {
+            Self::Tab
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// A drawn glyph of a stretch of right-to-left text (or an embedded left-to-right run within it).
@@ -2757,6 +2824,9 @@ struct StretchGlyph {
     /// Whether the glyph is a pre-Mode-15 breaking dash (`-`, `–`, `—`) in right-to-left text,
     /// placed at the left edge of its stepped slot minus one device dot.
     legacy_dash: bool,
+    /// Whether the glyph is a space (`U+0020` or `U+00A0`), so the next non-space glyph in reading
+    /// order starts a word.
+    is_space: bool,
 }
 
 /// How the device steps one glyph ([`Layout::device_step`]): its size, its measured device
@@ -2963,6 +3033,66 @@ fn place_stepped_stretch(
 /// The places of a line's glyphs under `GridAdvances::RightEdgeSteps` and the text objects in
 /// which the PDF writer draws them, on every line. Word's places continue across runs, since
 /// Word places a line's glyphs before it splits them.
+/// Whether `ch` ends a word for script-justified word-start snapping (`U+0020` or `U+00A0`).
+const fn is_word_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\u{00A0}')
+}
+
+/// Word-start snapping state for script-justified lines (`lowKashida`, `mediumKashida`,
+/// `highKashida`, and `thaiDistribute`).
+#[derive(Clone, Copy, Default)]
+enum WordSteps {
+    /// Normal edge-checked or unchecked stepping; word boundaries do not snap.
+    #[default]
+    Off,
+    /// Last line of a script-justified paragraph: word starts snap forward only, and `ltr` marks
+    /// whether the paragraph is left-to-right (so RTL stretches anchor their visual left edge).
+    Forward { after_space: bool, ltr: bool },
+    /// Non-last justified line of a script-justified paragraph: word starts snap to the nearest
+    /// exact dot in either direction.
+    Nearest { after_space: bool },
+}
+
+impl WordSteps {
+    const fn of(line_steps: super::LineSteps, ltr: bool) -> Self {
+        match line_steps {
+            super::LineSteps::WordStartsForward => Self::Forward {
+                after_space: false,
+                ltr,
+            },
+            super::LineSteps::WordStartsNearest => Self::Nearest { after_space: false },
+            super::LineSteps::Checked | super::LineSteps::Alone => Self::Off,
+        }
+    }
+
+    const fn clear_space(&mut self) {
+        match self {
+            Self::Forward { after_space, .. } | Self::Nearest { after_space } => {
+                *after_space = false;
+            }
+            Self::Off => {}
+        }
+    }
+
+    const fn step(&mut self, edge: &mut crate::grid::EdgeSteps, is_space: bool) {
+        let (after_space, forward) = match self {
+            Self::Forward { after_space, .. } => (after_space, true),
+            Self::Nearest { after_space } => (after_space, false),
+            Self::Off => return,
+        };
+        if is_space {
+            *after_space = true;
+        } else if *after_space {
+            *after_space = false;
+            if forward {
+                edge.at_word_start_forward();
+            } else {
+                edge.at_word_start_nearest();
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct EdgeGlyphs {
     /// The bias, the limit and the segment of the device's steps, or `None` when the target
@@ -2975,6 +3105,8 @@ struct EdgeGlyphs {
     shift: Length,
     /// The place of the first glyph after the line's written text, a trailing space.
     trails_at: Option<Length>,
+    /// Visual right edge of a trailing right-to-left stretch ending at the paragraph mark.
+    rtl_mark_end: Option<Length>,
     /// How the device draws the glyph that comes next, when it is the last visible glyph of a
     /// filled justified line with a space after it ([`LastGlyph`]).
     last_glyph: Option<LastGlyph>,
@@ -2998,6 +3130,8 @@ struct EdgeGlyphs {
     /// Whole-dot excess beyond the one-dot tolerance at the far edge of a justified
     /// right-to-left line, taken once by the line's leftmost bidi stretch.
     rtl_end_excess: i64,
+    /// Word-start snapping state for script-justified lines.
+    word_steps: WordSteps,
 }
 
 impl EdgeGlyphs {
@@ -3017,8 +3151,9 @@ impl EdgeGlyphs {
             .then_some(origin.narrowing)
             .flatten();
         edge_steps.rtl_end_excess = origin.rtl_end_excess;
+        edge_steps.word_steps = WordSteps::of(origin.line_steps, origin.right_to_left.is_none());
         edge_steps.edge.hands_on_start(origin.starts_at_indent);
-        if origin.steps_alone {
+        if origin.line_steps != super::LineSteps::Checked {
             // A limit and a segment as long as the longest length of a file: no glyph of the
             // line ends that far from its exact place.
             let unchecked = Length::from_units(Length::FILE_LIMIT);
@@ -3027,6 +3162,12 @@ impl EdgeGlyphs {
                 .map(|(bias, _, _)| (bias, unchecked, unchecked));
         }
         edge_steps
+    }
+
+    /// Updates space-boundary tracking for script-justified lines (`WordStartsForward` /
+    /// `WordStartsNearest`), snapping the first non-space glyph after a space.
+    const fn step_word_start(&mut self, is_space: bool) {
+        self.word_steps.step(&mut self.edge, is_space);
     }
 
     /// Tells the right-edge steps that the line's piece `index` steps as `step` says, with what
@@ -3066,8 +3207,8 @@ impl EdgeGlyphs {
         self.numbers?;
         self.trails_at.or_else(|| {
             let end = self
-                .edge
-                .end(device, written)
+                .rtl_mark_end
+                .or_else(|| self.edge.end(device, written))
                 .or_else(|| self.tab_end(device, written))?;
             Some(end + self.shift)
         })
@@ -3167,6 +3308,7 @@ impl EdgeGlyphs {
             } else {
                 self.step_non_tab_gap(device, placed.piece, object_step);
             }
+            self.word_steps.clear_space();
             self.objects.restart();
             self.finish(run);
             self.tabs.after_gap(index, placed);
@@ -3245,6 +3387,7 @@ impl EdgeGlyphs {
             // target that keeps them in the advance.
             // quirk: DeviceAdvance (src/quirks.rs)
             self.edge.with_extra(extra);
+            self.step_word_start(is_word_space(glyph_ch));
             if let Some(dot) = self.tabs.take_start(x) {
                 self.edge.with_stop_nudge(dot - x);
             }
@@ -3336,6 +3479,7 @@ impl EdgeGlyphs {
                 (glyph.device.measured, glyph.device.without_bias),
             );
         }
+        self.step_word_start(glyph.is_space);
         self.edge.with_extra(extra);
         self.edge
             .with_counted_share(self.share_excesses.get(glyph.piece).copied().flatten());
@@ -3351,6 +3495,58 @@ impl EdgeGlyphs {
             own,
             legacy_dash: glyph.legacy_dash,
         }
+    }
+
+    /// Visual right edge `end` and final reading-order slot end `tail_end` for a stepped bidi
+    /// stretch whose final glyph stepped at `(last, width)` with exact end `read` and trailing
+    /// extra `pending`.
+    fn stretch_ends(
+        &self,
+        device: &Device,
+        numbers: (Length, Length, Length),
+        next: After,
+        (read, last, width, pending): (Length, Length, Length, Length),
+    ) -> (Length, Length) {
+        let end = match (next, self.word_steps) {
+            // On a script-justified last line (`WordSteps::Forward`), the paragraph mark and a
+            // trailing space ending the line anchor the stretch at the margin: in an LTR
+            // paragraph the stretch is anchored on its visual left and extends rightward to its
+            // stepped end; in an RTL paragraph its visual right edge stays at `device.snap(read)`.
+            (After::Mark | After::Glyph(_, _, true), WordSteps::Forward { ltr, .. }) => {
+                if ltr {
+                    last + width + pending
+                } else {
+                    device.snap(read)
+                }
+            }
+            (After::Glyph(advance, after, _), _) => {
+                let mut ahead = self.edge;
+                after.place(&mut ahead, device, numbers, (read, advance))
+            }
+            // The paragraph mark and a tab stop at the stretch's visual right edge go to the
+            // nearest dot of their exact place.
+            (After::Mark | After::Tab, _) => device.snap(read),
+            // A stretched space that ends the reading spans its share too, as the step to a
+            // glyph after it would count it; otherwise the stretch's visual right edge ends where
+            // the line's own steps end (`EdgeSteps::end`), matching `aligned_start`.
+            (After::Other, _) => {
+                if pending == Length::ZERO {
+                    self.edge.end(device, read).unwrap_or(last + width)
+                } else {
+                    last + width + pending
+                }
+            }
+        };
+        let tail_end = match (next, self.word_steps) {
+            (After::Mark | After::Tab | After::Other, WordSteps::Off)
+                if pending == Length::ZERO =>
+            {
+                self.edge.end(device, read).unwrap_or(last + width)
+            }
+            (After::Glyph(..), _) => end,
+            _ => last + width + pending,
+        };
+        (end, tail_end)
     }
 
     /// Places the glyphs of a bidi stretch (right-to-left text and any embedded left-to-right
@@ -3397,21 +3593,12 @@ impl EdgeGlyphs {
             return;
         };
         let (last, width) = (last_stepped.at, last_stepped.own);
-        let end = match stretch.next {
-            After::Glyph(advance, after) => {
-                let mut ahead = self.edge;
-                after.place(&mut ahead, device, numbers, (read, advance))
-            }
-            // The paragraph mark goes to the nearest dot of its exact place.
-            After::Mark => device.snap(read),
-            // A stretched space that ends the reading spans its share too, as the step to a
-            // glyph after it would count it.
-            After::Other => last + width + self.edge.pending_extra(device),
-        };
-        let tail_end = match stretch.next {
-            After::Mark => last + width,
-            After::Glyph(..) | After::Other => end,
-        };
+        let pending = self.edge.pending_extra(device);
+        let (end, tail_end) =
+            self.stretch_ends(device, numbers, stretch.next, (read, last, width, pending));
+        if matches!(stretch.next, After::Mark) {
+            self.rtl_mark_end = Some(end);
+        }
         let excess_dots = std::mem::take(&mut self.rtl_end_excess);
         place_stepped_stretch(
             device,
@@ -4211,6 +4398,7 @@ mod tests {
             label: false,
             space: SpaceKind::Free,
             starts_run: false,
+            no_break_space_width: crate::text::NoBreakSpaceWidth::PlainSpace,
             left_out_before: crate::text::LeftOutBefore::Nothing,
             direction: crate::text::RunDirection::default(),
             side: crate::text::FontSide::Open,
@@ -4224,6 +4412,8 @@ mod tests {
             fit_text: None,
             shaped_break: crate::text::ShapedBreak::None,
             gap_island: crate::text::GapIsland::None,
+            symbol_source: None,
+            unsticky_ea_face: None,
         }
     }
 
@@ -4466,33 +4656,9 @@ mod tests {
             stretched_bounds: (5, Some(7)),
         };
         let origin = Origin {
-            x: Length::ZERO,
-            edge: Length::ZERO,
-            start: Length::ZERO,
-            own: Length::ZERO,
-            baseline: Length::ZERO,
-            unrounded_baseline: Length::ZERO,
-            grid_shift: Length::ZERO,
             space_extra: Length::from_units(50),
-            space_rest: Length::ZERO,
-            counted_shares: None,
-            mark_shrink: crate::layout::line::MarkShrink::None,
-            mark_sides: crate::layout::line::MarkSides::BlankHalf,
-            end_share: crate::layout::line::EndMarkShare::default(),
-            auto_space: crate::layout::line::AutoSpaceSpread::default(),
-            gap_extra: crate::layout::line::shift::GapExtra::default(),
-            narrowing: None,
-            drop: Length::ZERO,
-            anchor_bottom: None,
-            rule_bottom: None,
-            highlight_band: None,
-            text_from: (0, 0),
-            mark: false,
             right_to_left: Some(Length::ZERO),
-            starts_at_indent: false,
-            segment_rest: Length::ZERO,
-            steps_alone: false,
-            rtl_end_excess: 0,
+            ..test_origin()
         };
         let stretches: Vec<i64> = exact_places(&visual_line, order, &origin, &[], true)
             .into_iter()
@@ -4522,6 +4688,61 @@ mod tests {
         assert_ne!(with_narrowing, stretches);
     }
 
+    fn test_origin() -> super::Origin {
+        super::Origin {
+            x: Length::ZERO,
+            edge: Length::ZERO,
+            start: Length::ZERO,
+            own: Length::ZERO,
+            baseline: Length::ZERO,
+            unrounded_baseline: Length::ZERO,
+            grid_shift: Length::ZERO,
+            space_extra: Length::ZERO,
+            space_rest: Length::ZERO,
+            counted_shares: None,
+            mark_shrink: crate::layout::line::MarkShrink::None,
+            mark_sides: crate::layout::line::MarkSides::BlankHalf,
+            end_share: crate::layout::line::EndMarkShare::default(),
+            auto_space: crate::layout::line::AutoSpaceSpread::default(),
+            gap_extra: crate::layout::line::shift::GapExtra::default(),
+            narrowing: None,
+            drop: Length::ZERO,
+            anchor_bottom: None,
+            rule_bottom: None,
+            highlight_band: None,
+            text_from: (0, 0),
+            mark: false,
+            right_to_left: None,
+            starts_at_indent: false,
+            segment_rest: Length::ZERO,
+            line_steps: super::super::LineSteps::Checked,
+            rtl_end_excess: 0,
+        }
+    }
+
+    fn test_stretch_glyph(
+        piece: usize,
+        logical: usize,
+        level: u8,
+        x: Length,
+        advance: Length,
+        device: super::DeviceStep,
+    ) -> super::StretchGlyph {
+        super::StretchGlyph {
+            piece,
+            logical,
+            level,
+            x,
+            advance,
+            stretch: Length::ZERO,
+            spacing: Length::ZERO,
+            grid_pitch: Length::ZERO,
+            device,
+            legacy_dash: false,
+            is_space: false,
+        }
+    }
+
     #[test]
     fn places_legacy_rtl_dashes_at_stepped_slot_left_minus_one_dot() {
         use super::{After, RightToLeftPlaces, Stretch, StretchGlyph};
@@ -4536,42 +4757,12 @@ mod tests {
             let base = dot * 1000;
             let stretch = Stretch {
                 glyphs: vec![
+                    test_stretch_glyph(0, 2, 1, base, adv, step),
                     StretchGlyph {
-                        piece: 0,
-                        logical: 2,
-                        level: 1,
-                        x: base,
-                        advance: adv,
-                        stretch: Length::ZERO,
-                        spacing: Length::ZERO,
-                        grid_pitch: Length::ZERO,
-                        device: step,
-                        legacy_dash: false,
-                    },
-                    StretchGlyph {
-                        piece: 1,
-                        logical: 1,
-                        level: 1,
-                        x: base + adv,
-                        advance: adv,
-                        stretch: Length::ZERO,
-                        spacing: Length::ZERO,
-                        grid_pitch: Length::ZERO,
-                        device: step,
                         legacy_dash,
+                        ..test_stretch_glyph(1, 1, 1, base + adv, adv, step)
                     },
-                    StretchGlyph {
-                        piece: 2,
-                        logical: 0,
-                        level: 1,
-                        x: base + adv * 2,
-                        advance: adv,
-                        stretch: Length::ZERO,
-                        spacing: Length::ZERO,
-                        grid_pitch: Length::ZERO,
-                        device: step,
-                        legacy_dash: false,
-                    },
+                    test_stretch_glyph(2, 0, 1, base + adv * 2, adv, step),
                 ],
                 next: After::Mark,
             };
@@ -4621,6 +4812,7 @@ mod tests {
             grid_pitch: Length::ZERO,
             device: step,
             legacy_dash: false,
+            is_space: false,
         };
         let stretch = Stretch {
             glyphs: vec![
@@ -4783,33 +4975,11 @@ mod tests {
             .unwrap();
         assert_ne!(counted.excess(1), counted.excess(2));
         let origin = Origin {
-            x: Length::ZERO,
-            edge: Length::ZERO,
-            start: Length::ZERO,
-            own: Length::ZERO,
-            baseline: Length::ZERO,
-            unrounded_baseline: Length::ZERO,
-            grid_shift: Length::ZERO,
             space_extra: shares.per_space,
             space_rest: shares.rest,
             counted_shares: Some(counted),
-            mark_shrink: MarkShrink::None,
-            mark_sides: crate::layout::line::MarkSides::BlankHalf,
-            end_share: crate::layout::line::EndMarkShare::default(),
-            auto_space: crate::layout::line::AutoSpaceSpread::default(),
-            gap_extra: crate::layout::line::shift::GapExtra::default(),
-            narrowing: None,
-            drop: Length::ZERO,
-            anchor_bottom: None,
-            rule_bottom: None,
-            highlight_band: None,
-            text_from: (0, 0),
-            mark: false,
             right_to_left: Some(Length::ZERO),
-            starts_at_indent: false,
-            segment_rest: Length::ZERO,
-            steps_alone: false,
-            rtl_end_excess: 0,
+            ..test_origin()
         };
         let excesses = super::counted_share_excesses(&visual_line, order, &origin);
         // Visual index 3 is logical 1 (1st space in reading order), visual index 1 is logical 3
@@ -4851,41 +5021,11 @@ mod tests {
         let stretch = Stretch {
             glyphs: vec![
                 StretchGlyph {
-                    piece: 0,
-                    logical: 2,
-                    level: 1,
-                    x: Length::ZERO,
-                    advance: u(30_480),
                     stretch: u(15_240),
-                    spacing: Length::ZERO,
-                    grid_pitch: Length::ZERO,
-                    device: step,
-                    legacy_dash: false,
+                    ..test_stretch_glyph(0, 2, 1, Length::ZERO, u(30_480), step)
                 },
-                StretchGlyph {
-                    piece: 1,
-                    logical: 1,
-                    level: 1,
-                    x: u(30_480),
-                    advance: u(66_040),
-                    stretch: Length::ZERO,
-                    spacing: Length::ZERO,
-                    grid_pitch: Length::ZERO,
-                    device: step,
-                    legacy_dash: false,
-                },
-                StretchGlyph {
-                    piece: 2,
-                    logical: 0,
-                    level: 1,
-                    x: u(96_520),
-                    advance: u(66_040),
-                    stretch: Length::ZERO,
-                    spacing: Length::ZERO,
-                    grid_pitch: Length::ZERO,
-                    device: step,
-                    legacy_dash: false,
-                },
+                test_stretch_glyph(1, 1, 1, u(30_480), u(66_040), step),
+                test_stretch_glyph(2, 0, 1, u(96_520), u(66_040), step),
             ],
             next: After::Other,
         };
@@ -4899,7 +5039,7 @@ mod tests {
     #[test]
     fn exact_places_carries_east_asian_gap_extra_as_preceding_glyph_stretch() {
         use crate::layout::line::Origin;
-        use crate::layout::line::shift::{GapExtra, GapSpreadMode, MarkShrink};
+        use crate::layout::line::shift::{GapExtra, GapSpreadMode};
         use crate::lines::{Line, Piece, Placed};
         use crate::text::FaceIndex;
 
@@ -4917,36 +5057,11 @@ mod tests {
             ..Line::default()
         };
         let origin = Origin {
-            x: Length::ZERO,
-            edge: Length::ZERO,
-            start: Length::ZERO,
-            own: Length::ZERO,
-            baseline: Length::ZERO,
-            unrounded_baseline: Length::ZERO,
-            grid_shift: Length::ZERO,
-            space_extra: Length::ZERO,
-            space_rest: Length::ZERO,
-            counted_shares: None,
-            mark_shrink: MarkShrink::None,
-            mark_sides: crate::layout::line::MarkSides::BlankHalf,
-            end_share: crate::layout::line::EndMarkShare::default(),
-            auto_space: crate::layout::line::AutoSpaceSpread::default(),
             gap_extra: GapExtra {
                 width: gap,
                 mode: GapSpreadMode::EastAsian,
             },
-            narrowing: None,
-            drop: Length::ZERO,
-            anchor_bottom: None,
-            rule_bottom: None,
-            highlight_band: None,
-            text_from: (0, 0),
-            mark: false,
-            right_to_left: None,
-            starts_at_indent: false,
-            segment_rest: Length::ZERO,
-            steps_alone: false,
-            rtl_end_excess: 0,
+            ..test_origin()
         };
         let logical = [0, 1, 2];
         let rtl = [false; 3];
@@ -5003,7 +5118,7 @@ mod tests {
     #[test]
     fn exact_places_splits_mark_shrink_and_carries_auto_space_as_stretch() {
         use crate::layout::line::Origin;
-        use crate::layout::line::shift::{AutoSpaceSpread, GapExtra, MarkShrink};
+        use crate::layout::line::shift::{AutoSpaceSpread, MarkShrink};
         use crate::lines::{Line, Piece, Placed};
         use crate::text::FaceIndex;
 
@@ -5034,33 +5149,9 @@ mod tests {
         let shrink = Length::from_units(-50_000);
         let auto_delta = Length::from_units(40_000);
         let origin = Origin {
-            x: Length::ZERO,
-            edge: Length::ZERO,
-            start: Length::ZERO,
-            own: Length::ZERO,
-            baseline: Length::ZERO,
-            unrounded_baseline: Length::ZERO,
-            grid_shift: Length::ZERO,
-            space_extra: Length::ZERO,
-            space_rest: Length::ZERO,
-            counted_shares: None,
             mark_shrink: MarkShrink::Uniform(shrink),
-            mark_sides: crate::layout::line::MarkSides::BlankHalf,
-            end_share: crate::layout::line::EndMarkShare::default(),
             auto_space: AutoSpaceSpread::new(auto_delta, auto),
-            gap_extra: GapExtra::default(),
-            narrowing: None,
-            drop: Length::ZERO,
-            anchor_bottom: None,
-            rule_bottom: None,
-            highlight_band: None,
-            text_from: (0, 0),
-            mark: false,
-            right_to_left: None,
-            starts_at_indent: false,
-            segment_rest: Length::ZERO,
-            steps_alone: false,
-            rtl_end_excess: 0,
+            ..test_origin()
         };
         let logical = [0, 1, 2, 3, 4];
         let rtl = [false; 5];
@@ -5239,5 +5330,206 @@ mod tests {
                 voweled_base[3],
             ]
         );
+    }
+
+    #[test]
+    fn classifies_tab_gaps_for_rtl_stretch_after() {
+        use super::After;
+        use crate::lines::Piece;
+        use crate::props::{TabKind, TabStop};
+
+        let pos_tab = Piece::PositionTab(
+            None,
+            TabStop {
+                position: Length::ZERO,
+                kind: TabKind::Left,
+                leader: None,
+            },
+        );
+        for tab in [Piece::Tab(None), Piece::LabelTab(None), pos_tab] {
+            assert!(matches!(After::from_gap(tab), After::Tab));
+        }
+        assert!(matches!(
+            After::from_gap(Piece::BorderPad(Length::from_units(100))),
+            After::Other
+        ));
+    }
+
+    #[test]
+    fn anchors_rtl_stretch_right_edge_to_tab_stop_dot() {
+        use super::{After, RightToLeftPlaces, Stretch, StretchGlyph};
+        use crate::quirks::RightToLeftSteps;
+
+        let (device, _, step) = end_move_device_with(|p| p.with_variant(RightToLeftSteps::Nearest));
+        let dot = device.dots(1);
+        // Three glyphs each 0.35 dot shorter than a whole dot: stepped end (last + width) drifts
+        // +1.05 dots right of exact `read` (`530d` vs `529d`). `After::Tab`, `After::Mark`, and
+        // `After::Other` (with no pending stretched-space extra) all anchor at `529d`, matching
+        // `EdgeSteps::end` rather than the drifted stepped end `530d`.
+        let short = Length::from_units(dot.units() * 10 - dot.units() * 35 / 100);
+        let base = dot * 500;
+        let run = |next: After| -> (Vec<Length>, Option<Length>) {
+            let stretch = Stretch {
+                glyphs: (0..3)
+                    .map(|i| StretchGlyph {
+                        piece: i,
+                        logical: 2 - i,
+                        level: 1,
+                        x: base + short * i64::try_from(i).unwrap(),
+                        advance: short,
+                        stretch: Length::ZERO,
+                        spacing: Length::ZERO,
+                        grid_pitch: Length::ZERO,
+                        device: step,
+                        legacy_dash: false,
+                        is_space: false,
+                    })
+                    .collect(),
+                next,
+            };
+            let mut edge = EdgeGlyphs::new(&device);
+            let mut places = RightToLeftPlaces::of(3);
+            edge.place_stretch(&device, &stretch, &mut places);
+            let xs = (0..3).map(|i| places.place(i).unwrap()).collect();
+            (xs, edge.end(&device, base + short * 3))
+        };
+
+        let (at_tab, _) = run(After::Tab);
+        let (at_mark, _) = run(After::Mark);
+        let (at_other, line_end) = run(After::Other);
+        assert_eq!(at_tab, at_mark);
+        assert_eq!(at_other, at_mark);
+        assert_eq!(at_tab[2] + dot * 10, device.snap(base + short * 3));
+        assert_eq!(Some(at_other[2] + dot * 10), line_end);
+    }
+
+    #[test]
+    fn keeps_pending_extra_end_for_after_other_ending_with_stretched_space() {
+        use super::{After, RightToLeftPlaces, Stretch, StretchGlyph};
+        use crate::quirks::{RightToLeftJustifiedLine, RightToLeftSteps};
+
+        let (device, _, step) = end_move_device_with(|p| {
+            p.with_variant(RightToLeftSteps::Nearest)
+                .with_variant(RightToLeftJustifiedLine::EndsAtEdge)
+        });
+        let dot = device.dots(1);
+        let short = Length::from_units(dot.units() * 10 - dot.units() * 35 / 100);
+        // Trailing reading-order glyph (piece 0, logical 2) carries a stretched-space share
+        // (`pending = 2d`), so `last + width + pending = 532d`, while `device.snap(read) = 531d`.
+        // `After::Other` keeps `last + width + pending`, 1 dot right of `After::Mark`.
+        let stretch_share = Length::from_units(dot.units() * 2 + dot.units() / 10);
+        let base = dot * 500;
+        let run = |next: After| -> Vec<Length> {
+            let stretch = Stretch {
+                glyphs: vec![
+                    StretchGlyph {
+                        stretch: stretch_share,
+                        ..test_stretch_glyph(0, 2, 1, base, short + stretch_share, step)
+                    },
+                    test_stretch_glyph(1, 1, 1, base + short + stretch_share, short, step),
+                    test_stretch_glyph(2, 0, 1, base + short * 2 + stretch_share, short, step),
+                ],
+                next,
+            };
+            let mut edge = EdgeGlyphs::new(&device);
+            let mut places = RightToLeftPlaces::of(3);
+            edge.place_stretch(&device, &stretch, &mut places);
+            (0..3).map(|i| places.place(i).unwrap()).collect()
+        };
+
+        let at_other = run(After::Other);
+        let at_mark = run(After::Mark);
+        assert_eq!(at_other[2], at_mark[2] + dot);
+    }
+
+    #[test]
+    fn uses_edge_steps_end_for_rtl_tail_end_on_edge_checked_boundaries() {
+        use super::{After, RightToLeftPlaces, Stretch};
+        use crate::quirks::RightToLeftSteps;
+
+        let (device, _, step) = end_move_device_with(|p| p.with_variant(RightToLeftSteps::Nearest));
+        let dot = device.dots(1);
+        // Three glyphs (RTL logical 0, embedded LTR logical 1..2), each 0.35 dot shorter than
+        // 10 dots so `last + width` drifts +1.05 dots past `EdgeSteps::end`. Visually from left:
+        // [LTR1 (piece 0, logical 1), LTR2 (piece 1, logical 2), RTL0 (piece 2, logical 0)].
+        let short = Length::from_units(dot.units() * 10 - dot.units() * 35 / 100);
+        let base = dot * 500;
+        let stretch = |next: After| Stretch {
+            glyphs: vec![
+                test_stretch_glyph(0, 1, 2, base, short, step),
+                test_stretch_glyph(1, 2, 2, base + short, short, step),
+                test_stretch_glyph(2, 0, 1, base + short * 2, short, step),
+            ],
+            next,
+        };
+        let place = |next: After, word_steps: super::WordSteps| -> Vec<Length> {
+            let mut edge = EdgeGlyphs::new(&device);
+            edge.word_steps = word_steps;
+            let mut places = RightToLeftPlaces::of(3);
+            edge.place_stretch(&device, &stretch(next), &mut places);
+            (0..3).map(|i| places.place(i).unwrap()).collect()
+        };
+
+        // Under edge-checked stepping (`WordSteps::Off`) with `pending == 0`, `tail_end` snaps to
+        // `EdgeSteps::end` (529d instead of 530d), shortening the final LTR slot from 10d to 9d so
+        // both embedded LTR glyphs sit 1 dot further right than under `WordSteps::Forward`.
+        let at_mark = place(After::Mark, super::WordSteps::Off);
+        let at_tab = place(After::Tab, super::WordSteps::Off);
+        let at_other = place(After::Other, super::WordSteps::Off);
+        let script_justified = place(
+            After::Mark,
+            super::WordSteps::Forward {
+                after_space: false,
+                ltr: false,
+            },
+        );
+        assert_eq!(at_tab, at_mark);
+        assert_eq!(at_other, at_mark);
+        assert_eq!(at_mark[0], script_justified[0] + dot);
+        assert_eq!(at_mark[1], script_justified[1] + dot);
+        assert_eq!(at_mark[2], script_justified[2]);
+    }
+
+    #[test]
+    fn reports_after_mark_rtl_stretch_end_from_edge_glyphs_end() {
+        use super::{After, RightToLeftPlaces, Stretch};
+        use crate::quirks::{RightToLeftCount, RightToLeftSteps};
+
+        let (device, _, step) = end_move_device_with(|p| {
+            p.with_variant(RightToLeftSteps::Nearest)
+                .with_variant(RightToLeftCount::RightEnd)
+        });
+        let dot = device.dots(1);
+        // Starting at +0.45 dot with three 9.75-dot glyphs (29.25d total): under `RightEnd`,
+        // `EdgeSteps::end` rounds `500d + 29.25d` to `529d`, while `device.snap(read)` rounds
+        // `500.45d + 29.25d = 529.70d` to `530d` (1 dot apart).
+        let short = Length::from_units(dot.units() * 10 - dot.units() * 25 / 100);
+        let base = Length::from_units(dot.units() * 500 + dot.units() * 45 / 100);
+        let stretch = |next: After| Stretch {
+            glyphs: vec![
+                test_stretch_glyph(0, 2, 1, base, short, step),
+                test_stretch_glyph(1, 1, 1, base + short, short, step),
+                test_stretch_glyph(2, 0, 1, base + short * 2, short, step),
+            ],
+            next,
+        };
+        let written = base + short * 3;
+        let run = |next: After| -> (Length, Option<Length>) {
+            let mut edge = EdgeGlyphs::new(&device);
+            let mut places = RightToLeftPlaces::of(3);
+            edge.place_stretch(&device, &stretch(next), &mut places);
+            (
+                places.place(2).unwrap() + dot * 10,
+                edge.end(&device, written),
+            )
+        };
+
+        // Both `After::Mark` and `After::Other` report the stretch's own visual right edge from
+        // `EdgeGlyphs::end`, so `aligned_start` aligns the drawn right edge cleanly to the margin.
+        let (mark_right, mark_end) = run(After::Mark);
+        let (other_right, other_end) = run(After::Other);
+        assert_eq!(mark_end, Some(mark_right));
+        assert_eq!(other_end, Some(other_right));
+        assert_ne!(mark_right, other_right);
     }
 }

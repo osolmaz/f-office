@@ -315,7 +315,7 @@ impl Layout<'_> {
             below: bottom,
             sides: Some(WrapSides::Both),
             line_steps: false,
-            polygon: false,
+            band_only: false,
             outline: None,
             narrowest: NARROWEST_WRAP,
             start_past,

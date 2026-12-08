@@ -21,6 +21,7 @@ fn picture() -> Picture {
                 color,
                 explosion: 0,
                 outline: None,
+                gradient: None,
             };
             start += swing;
             slice
@@ -1050,5 +1051,59 @@ fn encodes_and_draws_3d_pie_slice_outlines() {
     assert!(
         count_rgb([255, 255, 255]) > 200,
         "white outline pixels missing"
+    );
+}
+
+#[test]
+fn encodes_and_draws_3d_pie_slice_linear_gradients() {
+    let mut graded = picture();
+    let Scene::Pie(pie) = &mut graded.scene else {
+        panic!("expected Pie");
+    };
+    pie.slices[0].gradient = Some(SliceGradient::new(
+        [0, -100_000],
+        [0, 100_000],
+        vec![
+            GradientStop {
+                place: 0,
+                rgba: [20, 40, 180, 255],
+            },
+            GradientStop {
+                place: 1_000_000,
+                rgba: [220, 230, 250, 255],
+            },
+        ],
+    ));
+
+    let bytes = graded.encode();
+    let decoded = bytes::read(&bytes).expect("gradient 3-D pie should round-trip");
+    assert_eq!(decoded, graded);
+
+    let rgba = draw(&bytes, u64::MAX).expect("gradient 3-D pie should draw");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * rgba.width + x) * 4) as usize;
+        rgba.pixels[i..i + 4].try_into().unwrap()
+    };
+    let top_p = graded
+        .slice_top_point(Angle(-70 * DEGREE), Share::ratio(8, 10).unwrap(), 0)
+        .unwrap();
+    let low_p = graded
+        .slice_top_point(Angle(70 * DEGREE), Share::ratio(8, 10).unwrap(), 0)
+        .unwrap();
+    let at = |pt: PicturePoint| {
+        px(
+            u32::try_from(u64::from(pt.across.0) * u64::from(rgba.width) / u64::from(WHOLE))
+                .unwrap(),
+            u32::try_from(u64::from(pt.down.0) * u64::from(rgba.height) / u64::from(WHOLE))
+                .unwrap(),
+        )
+    };
+    let top_rgb = at(top_p);
+    let low_rgb = at(low_p);
+    assert_eq!(top_rgb[3], 255);
+    assert_eq!(low_rgb[3], 255);
+    assert!(
+        low_rgb[0] > top_rgb[0] + 80 && low_rgb[1] > top_rgb[1] + 80,
+        "vertical gradient should brighten from top ({top_rgb:?}) to bottom ({low_rgb:?})"
     );
 }

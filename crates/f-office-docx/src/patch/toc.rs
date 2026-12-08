@@ -1,10 +1,10 @@
-//! Package-safe `TOC` (Table of Contents) and `TOF` (`TOC \c`) rebuild and page-number writeback.
+//! Package-safe `TOC` (Table of Contents) and `TOF` (`TOC \c` / `TOC \a`) rebuild and
+//! page-number writeback.
 //!
-//! Pass 1 discovers heading paragraphs (via `w:outlineLvl` or styles) and caption paragraphs (via
-//! `SEQ <id>` fields), ensures every target paragraph carries a stable `_Toc...` bookmark, and
-//! synthesizes WordprocessingML TOC entry paragraphs with dot-leader tabs, optional hyperlinks,
-//! and nested `PAGEREF` fields. Subsequent passes supply laid-out 1-based page numbers to update
-//! the cached `PAGEREF` text until page numbers converge.
+//! Uses the library's laid-out [`TextBlock`] entries (`source`, `outline_level`, `toc_level`,
+//! `page_indices`), [`Styles`], [`crate::body::toc`] switch rules, and formatted layout page numbers
+//! (respecting section restarts, number formats, and chapter prefixes). Missing `_Toc...`
+//! bookmarks are allocated with [`Additions::next_w_id`] across all story parts.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -17,25 +17,44 @@ use f_office_xml::{Document, Limits as XmlLimits, NodeId};
 use super::PatchFault;
 use super::build::{end_tag_start, escaped, start_tag_end};
 use super::fields::{
-    ByteSplice, FldCharKind, apply_byte_splices, collect_direct_text, collect_visible_para_text,
-    fld_char_kind, load_heading_styles, paragraph_heading_level, w_prefix_with_colon,
+    ByteSplice, FldCharKind, apply_byte_splices, collect_direct_text, fld_char_kind,
+    open_main_part, read_styles, w_prefix_with_colon,
 };
+use super::parts::Additions;
+use crate::body::ParagraphIds;
+use crate::body::toc::{EntryField, entry_field, entry_field_text};
 use crate::fields_eval::{
     ParsedTocField, TocEntrySpec, TocKind, parse_seq_field, parse_toc_field, render_toc_xml,
 };
+use crate::lengths;
 use crate::ns::W;
 use crate::on_off;
 use crate::params::{DEFAULT_MARGIN, DEFAULT_PAGE_SIZE};
+use crate::styles::Styles;
+use crate::text_blocks::{TextBlock, TextBlockKind};
 
 /// Base numeric offset for synthesized `_Toc` bookmark names (`1_000_000`).
 const TOC_BOOKMARK_BASE: u64 = (THOUSANDTHS as u64) * (THOUSANDTHS as u64);
+
+/// Layout outputs consumed by [`plan_toc_refresh`] so edit-time TOC/TOF rebuild uses the same
+/// heading levels, styles, and formatted section page numbers as layout.
+#[derive(Clone, Copy, Debug)]
+pub struct TocLayout<'a> {
+    /// Body text blocks from layout, carrying `source` spans, `outline_level`, `toc_level`,
+    /// `page_indices`, style IDs, and visible paragraph text.
+    pub text_blocks: &'a [TextBlock],
+    /// Formatted page number text of each 0-based page index from layout.
+    pub page_numbers: &'a [String],
+    /// Formatted page number text recorded by layout for each bookmark.
+    pub bookmark_pages: &'a BTreeMap<String, String>,
+}
 
 /// Planned ZIP part replacements produced by [`plan_toc_refresh`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TocRefreshPlan {
     replacement: Option<(String, Vec<u8>)>,
-    /// Number of `TOC` / `TOF` fields found in the main document body (whether or not bytes changed).
+    /// Number of unlocked `TOC` / `TOF` fields found in the main document body.
     pub toc_count: usize,
     /// Number of `TOC` / `TOF` fields whose XML changed in this pass.
     pub updated_tocs: usize,
@@ -59,30 +78,34 @@ impl TocRefreshPlan {
     }
 }
 
-/// Rebuilds all unlocked `TOC` and `TOC \c` (`TOF`) fields in the main document part, inserting
-/// stable `_Toc...` bookmarks on target paragraphs where absent and writing resolved 1-based page
-/// numbers from `page_numbers` (defaulting to `"1"` when a bookmark has not been laid out yet).
+/// Returns `true` when the main document part contains at least one unlocked `TOC` / `TOF` field.
 ///
 /// # Errors
 ///
 /// Returns [`PatchFault`] when the main document part cannot be opened or parsed as XML within
 /// `limits`.
+pub fn has_unlocked_toc(package: &Package, limits: &XmlLimits) -> Result<bool, PatchFault> {
+    let (_main_name, _main_bytes, main_doc, root) = open_main_part(package, limits)?;
+    let Some(body) = main_doc.child(root, W, "body") else {
+        return Ok(false);
+    };
+    Ok(!find_toc_regions(&main_doc, body).is_empty())
+}
+
+/// Rebuilds all unlocked `TOC`, `TOC \c`, and `TOC \a` fields in the main document part,
+/// inserting stable `_Toc...` bookmarks on target paragraphs where absent and writing formatted
+/// layout page numbers from `layout`.
+///
+/// # Errors
+///
+/// Returns [`PatchFault`] when the main document part cannot be opened or parsed as XML within
+/// `limits`, or when allocating a globally unique bookmark ID overflows.
 pub fn plan_toc_refresh(
     package: &Package,
-    page_numbers: &BTreeMap<String, usize>,
+    layout: &TocLayout<'_>,
     limits: &XmlLimits,
 ) -> Result<TocRefreshPlan, PatchFault> {
-    let main_name = package
-        .main_document()
-        .map_err(|err| PatchFault::MainPart(err.to_string()))?;
-    let main_bytes = package
-        .part(&main_name)
-        .ok_or_else(|| PatchFault::NoSuchPart(main_name.clone()))?;
-    let main_doc = Document::parse(main_bytes, limits).map_err(PatchFault::PartNotXml)?;
-
-    let Ok(root) = main_doc.root() else {
-        return Ok(TocRefreshPlan::default());
-    };
+    let (main_name, main_bytes, main_doc, root) = open_main_part(package, limits)?;
     let Some(body) = main_doc.child(root, W, "body") else {
         return Ok(TocRefreshPlan::default());
     };
@@ -95,21 +118,25 @@ pub fn plan_toc_refresh(
         return Ok(TocRefreshPlan::default());
     }
 
-    let heading_styles = load_heading_styles(package, &main_name, limits);
+    let styles = read_styles(package, &main_name, limits);
     let tab_pos_twips = body_text_width_twips(&main_doc, body);
-    let mut bookmarks = collect_existing_bookmarks(&main_doc, root);
+    let mut bookmarks = BookmarkAllocator::new(package, &main_name, &main_doc, root, limits);
+    let block_index = index_text_blocks(layout.text_blocks);
     let candidates =
-        collect_target_paragraphs(&main_doc, main_bytes, body, &heading_styles, &regions);
+        collect_target_paragraphs(&main_doc, main_bytes, body, &block_index, layout, &regions);
 
     let (splices, updated_tocs) = build_toc_splices(
-        main_bytes,
-        &w_prefix,
+        &SpliceContext {
+            bytes: main_bytes,
+            w_prefix: &w_prefix,
+            styles: &styles,
+            layout,
+            tab_pos_twips,
+        },
         &regions,
         &candidates,
         &mut bookmarks,
-        page_numbers,
-        tab_pos_twips,
-    );
+    )?;
 
     let replacement = apply_byte_splices(main_bytes, splices).map(|updated| (main_name, updated));
     Ok(TocRefreshPlan {
@@ -117,6 +144,18 @@ pub fn plan_toc_refresh(
         toc_count: regions.len(),
         updated_tocs,
     })
+}
+
+fn index_text_blocks(blocks: &[TextBlock]) -> HashMap<(usize, usize), &TextBlock> {
+    let mut map = HashMap::new();
+    for block in blocks {
+        if matches!(block.kind, TextBlockKind::Paragraph { .. })
+            && let Some(source) = &block.source
+        {
+            map.insert((source.start, source.end), block);
+        }
+    }
+    map
 }
 
 #[derive(Clone, Debug)]
@@ -236,59 +275,73 @@ fn collect_para_runs(doc: &Document, node: NodeId, out: &mut Vec<NodeId>) {
     }
 }
 
-struct BookmarkRegistry {
+struct BookmarkAllocator<'a> {
+    additions: Additions<'a>,
+    main_doc: &'a Document,
     names: HashSet<String>,
-    next_id: u64,
     next_seq: u64,
     assigned_by_para: HashMap<usize, String>,
 }
 
-impl BookmarkRegistry {
-    fn allocate(&mut self) -> (u64, String) {
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
+impl<'a> BookmarkAllocator<'a> {
+    fn new(
+        package: &'a Package,
+        main_name: &'a str,
+        main_doc: &'a Document,
+        root: NodeId,
+        limits: &'a XmlLimits,
+    ) -> Self {
+        let mut names = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if main_doc.is(node, W, "bookmarkStart")
+                && let Some(name) = main_doc.attribute(node, Some(W), "name")
+            {
+                names.insert(name.to_owned());
+            }
+            stack.extend(main_doc.child_elements(node));
+        }
+        Self {
+            additions: Additions::new(package, main_name, limits),
+            main_doc,
+            names,
+            next_seq: 0,
+            assigned_by_para: HashMap::new(),
+        }
+    }
+
+    fn allocate(&mut self) -> Result<(i64, String), PatchFault> {
+        let id = self.additions.next_w_id(self.main_doc, None)?;
         loop {
             self.next_seq = self.next_seq.saturating_add(1);
             let candidate = format!("_Toc{}", TOC_BOOKMARK_BASE + self.next_seq);
             if self.names.insert(candidate.clone()) {
-                return (id, candidate);
+                return Ok((id, candidate));
             }
         }
     }
 }
 
-fn collect_existing_bookmarks(doc: &Document, root: NodeId) -> BookmarkRegistry {
-    let mut names = HashSet::new();
-    let mut max_id = 0u64;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if doc.is(node, W, "bookmarkStart") {
-            if let Some(name) = doc.attribute(node, Some(W), "name") {
-                names.insert(name.to_owned());
-            }
-            if let Some(id_str) = doc.attribute(node, Some(W), "id")
-                && let Ok(id) = id_str.parse::<u64>()
-            {
-                max_id = max_id.max(id);
-            }
-        }
-        stack.extend(doc.child_elements(node));
-    }
-    BookmarkRegistry {
-        names,
-        next_id: max_id.saturating_add(1),
-        next_seq: 0,
-        assigned_by_para: HashMap::new(),
-    }
+struct SeqCaption {
+    identifier: String,
+    text_after_seq: String,
+}
+
+struct TcEntry {
+    field: EntryField,
+    text: Option<String>,
 }
 
 struct TargetParagraph {
     para_start: usize,
     after_ppr_offset: usize,
     end_tag_offset: usize,
+    style: Option<String>,
     outline_level: Option<u8>,
-    seq_identifiers: Vec<String>,
+    seq_captions: Vec<SeqCaption>,
+    tc_entries: Vec<TcEntry>,
     text: String,
+    page_text: Option<String>,
     existing_bookmark: Option<String>,
 }
 
@@ -296,11 +349,12 @@ fn collect_target_paragraphs(
     doc: &Document,
     bytes: &[u8],
     container: NodeId,
-    heading_styles: &HashMap<String, u8>,
+    blocks: &HashMap<(usize, usize), &TextBlock>,
+    layout: &TocLayout<'_>,
     regions: &[TocRegion],
 ) -> Vec<TargetParagraph> {
     let mut out = Vec::new();
-    walk_target_paragraphs(doc, bytes, container, heading_styles, regions, &mut out);
+    walk_target_paragraphs(doc, bytes, container, blocks, layout, regions, &mut out);
     out
 }
 
@@ -308,22 +362,23 @@ fn walk_target_paragraphs(
     doc: &Document,
     bytes: &[u8],
     node: NodeId,
-    heading_styles: &HashMap<String, u8>,
+    blocks: &HashMap<(usize, usize), &TextBlock>,
+    layout: &TocLayout<'_>,
     regions: &[TocRegion],
     out: &mut Vec<TargetParagraph>,
 ) {
     for child in doc.child_elements(node) {
         if doc.is(child, W, "p") {
-            if let Some(target) = read_target_paragraph(doc, bytes, child, heading_styles, regions)
+            if let Some(target) = read_target_paragraph(doc, bytes, child, blocks, layout, regions)
             {
                 out.push(target);
             }
         } else if doc.is(child, W, "sdt") {
             if let Some(content) = doc.child(child, W, "sdtContent") {
-                walk_target_paragraphs(doc, bytes, content, heading_styles, regions, out);
+                walk_target_paragraphs(doc, bytes, content, blocks, layout, regions, out);
             }
         } else if doc.is(child, W, "tbl") || doc.is(child, W, "tr") || doc.is(child, W, "tc") {
-            walk_target_paragraphs(doc, bytes, child, heading_styles, regions, out);
+            walk_target_paragraphs(doc, bytes, child, blocks, layout, regions, out);
         }
     }
 }
@@ -332,7 +387,8 @@ fn read_target_paragraph(
     doc: &Document,
     bytes: &[u8],
     para: NodeId,
-    heading_styles: &HashMap<String, u8>,
+    blocks: &HashMap<(usize, usize), &TextBlock>,
+    layout: &TocLayout<'_>,
     regions: &[TocRegion],
 ) -> Option<TargetParagraph> {
     let span = doc.span(para).ok()?;
@@ -342,15 +398,13 @@ fn read_target_paragraph(
     {
         return None;
     }
-    let outline_level = paragraph_heading_level(doc, para, heading_styles);
-    let seq_identifiers = collect_paragraph_seq_ids(doc, para);
-    if outline_level.is_none() && seq_identifiers.is_empty() {
+    let block = blocks.get(&(span.start, span.end)).copied()?;
+    let TextBlockKind::Paragraph { style, text } = &block.kind else {
         return None;
-    }
-    let mut raw_text = String::new();
-    collect_visible_para_text(doc, para, &mut raw_text);
-    let text = raw_text.replace(['\t', '\n'], " ").trim().to_owned();
-    if text.is_empty() {
+    };
+    let normalized_text = text.replace(['\t', '\n'], " ").trim().to_owned();
+    let (seq_captions, tc_entries) = collect_paragraph_toc_fields(doc, para);
+    if normalized_text.is_empty() && tc_entries.is_empty() {
         return None;
     }
     let after_ppr_offset = doc
@@ -361,15 +415,22 @@ fn read_target_paragraph(
     if after_ppr_offset > end_tag_offset {
         return None;
     }
-    let existing_bookmark = find_para_bookmark(doc, para);
+    let page_text = block
+        .page_indices
+        .as_ref()
+        .and_then(|range| layout.page_numbers.get(*range.start()))
+        .cloned();
     Some(TargetParagraph {
         para_start: span.start,
         after_ppr_offset,
         end_tag_offset,
-        outline_level,
-        seq_identifiers,
-        text,
-        existing_bookmark,
+        style: style.clone(),
+        outline_level: block.outline_level,
+        seq_captions,
+        tc_entries,
+        text: normalized_text,
+        page_text,
+        existing_bookmark: find_para_bookmark(doc, para),
     })
 }
 
@@ -390,49 +451,152 @@ fn find_para_bookmark(doc: &Document, para: NodeId) -> Option<String> {
     fallback
 }
 
-fn collect_paragraph_seq_ids(doc: &Document, para: NodeId) -> Vec<String> {
-    let mut ids = Vec::new();
-    for child in doc.child_elements(para) {
-        if doc.is(child, W, "fldSimple")
-            && let Some(instr) = doc.attribute(child, Some(W), "instr")
-        {
-            push_seq_id(instr, &mut ids);
+/// Scans `para` for `SEQ` fields (recording the identifier and the visible text following the
+/// field for `\a` label-omitted tables of figures) and `TC` entry fields (for `\f`/`\l`).
+fn collect_paragraph_toc_fields(doc: &Document, para: NodeId) -> (Vec<SeqCaption>, Vec<TcEntry>) {
+    let mut seqs = Vec::new();
+    let mut tcs = Vec::new();
+    let placeholder_id = ParagraphIds::default().next();
+    let mut state = FieldScanState::default();
+    walk_para_toc_fields(doc, para, placeholder_id, &mut state, &mut seqs, &mut tcs);
+    for caption in &mut seqs {
+        let cleaned = caption.text_after_seq.replace(['\t', '\n'], " ");
+        cleaned.trim().clone_into(&mut caption.text_after_seq);
+    }
+    (seqs, tcs)
+}
+
+#[derive(Default)]
+struct FieldScanState {
+    in_code: bool,
+    instr: String,
+    active_seq_id: Option<String>,
+}
+
+fn walk_para_toc_fields(
+    doc: &Document,
+    node: NodeId,
+    placeholder_id: crate::body::ParagraphId,
+    state: &mut FieldScanState,
+    seqs: &mut Vec<SeqCaption>,
+    tcs: &mut Vec<TcEntry>,
+) {
+    for child in doc.child_elements(node) {
+        if doc.is(child, W, "pPr") || doc.is(child, W, "del") || doc.is(child, W, "moveFrom") {
+            continue;
+        }
+        if doc.is(child, W, "fldSimple") {
+            if let Some(instr) = doc.attribute(child, Some(W), "instr") {
+                record_toc_field(instr, placeholder_id, seqs, tcs);
+            }
+            continue;
+        }
+        if doc.is(child, W, "r") {
+            step_run_toc_field(doc, child, placeholder_id, state, seqs, tcs);
+        } else if is_inline_wrapper(doc, child) {
+            walk_para_toc_fields(doc, child, placeholder_id, state, seqs, tcs);
         }
     }
-    collect_complex_seq_ids(doc, para, &mut ids);
-    ids
 }
 
-fn push_seq_id(instr: &str, ids: &mut Vec<String>) {
-    if let Some(parsed) = parse_seq_field(instr)
-        && !ids.contains(&parsed.identifier)
-    {
-        ids.push(parsed.identifier);
+fn is_inline_wrapper(doc: &Document, node: NodeId) -> bool {
+    doc.is(node, W, "hyperlink")
+        || doc.is(node, W, "ins")
+        || doc.is(node, W, "moveTo")
+        || doc.is(node, W, "smartTag")
+        || doc.is(node, W, "sdt")
+        || doc.is(node, W, "sdtContent")
+}
+
+fn step_run_toc_field(
+    doc: &Document,
+    run: NodeId,
+    placeholder_id: crate::body::ParagraphId,
+    state: &mut FieldScanState,
+    seqs: &mut Vec<SeqCaption>,
+    tcs: &mut Vec<TcEntry>,
+) {
+    if let Some(fld_char) = doc.child(run, W, "fldChar") {
+        step_run_fld_char(doc, fld_char, placeholder_id, state, seqs, tcs);
+        return;
+    }
+    if state.in_code {
+        append_run_instr_text(doc, run, &mut state.instr);
+    } else if state.active_seq_id.is_none() && !seqs.is_empty() {
+        append_run_text_to_captions(doc, run, seqs);
     }
 }
 
-fn collect_complex_seq_ids(doc: &Document, para: NodeId, ids: &mut Vec<String>) {
-    let mut runs = Vec::new();
-    collect_para_runs(doc, para, &mut runs);
-    let mut in_code = false;
-    let mut instr = String::new();
-    for run in runs {
-        if let Some(fld_char) = doc.child(run, W, "fldChar") {
-            match fld_char_kind(doc, fld_char) {
-                Some(FldCharKind::Begin) => {
-                    in_code = true;
-                    instr.clear();
-                }
-                Some(FldCharKind::Separate | FldCharKind::End) => {
-                    if in_code {
-                        push_seq_id(&instr, ids);
-                    }
-                    in_code = false;
-                }
-                None => {}
+fn step_run_fld_char(
+    doc: &Document,
+    fld_char: NodeId,
+    placeholder_id: crate::body::ParagraphId,
+    state: &mut FieldScanState,
+    seqs: &mut Vec<SeqCaption>,
+    tcs: &mut Vec<TcEntry>,
+) {
+    match fld_char_kind(doc, fld_char) {
+        Some(FldCharKind::Begin) => {
+            state.in_code = true;
+            state.instr.clear();
+            state.active_seq_id = None;
+        }
+        Some(FldCharKind::Separate) => {
+            if state.in_code {
+                state.active_seq_id = parse_seq_field(&state.instr).map(|p| p.identifier);
+                record_tc_only(&state.instr, placeholder_id, tcs);
             }
-        } else if in_code {
-            append_run_instr_text(doc, run, &mut instr);
+            state.in_code = false;
+        }
+        Some(FldCharKind::End) => {
+            if state.in_code {
+                record_toc_field(&state.instr, placeholder_id, seqs, tcs);
+            } else if let Some(id) = state.active_seq_id.take() {
+                push_seq_caption(id, seqs);
+            }
+            state.in_code = false;
+        }
+        None => {}
+    }
+}
+
+fn record_toc_field(
+    instr: &str,
+    placeholder_id: crate::body::ParagraphId,
+    seqs: &mut Vec<SeqCaption>,
+    tcs: &mut Vec<TcEntry>,
+) {
+    if let Some(parsed) = parse_seq_field(instr) {
+        push_seq_caption(parsed.identifier, seqs);
+    }
+    record_tc_only(instr, placeholder_id, tcs);
+}
+
+fn push_seq_caption(identifier: String, seqs: &mut Vec<SeqCaption>) {
+    if !seqs.iter().any(|c| c.identifier == identifier) {
+        seqs.push(SeqCaption {
+            identifier,
+            text_after_seq: String::new(),
+        });
+    }
+}
+
+fn record_tc_only(instr: &str, placeholder_id: crate::body::ParagraphId, tcs: &mut Vec<TcEntry>) {
+    if crate::body::field_code::kind(instr).is_some_and(|k| k.eq_ignore_ascii_case("TC")) {
+        tcs.push(TcEntry {
+            field: entry_field(instr, placeholder_id),
+            text: entry_field_text(instr),
+        });
+    }
+}
+
+fn append_run_text_to_captions(doc: &Document, run: NodeId, seqs: &mut [SeqCaption]) {
+    for sub in doc.child_elements(run) {
+        if doc.is(sub, W, "t") {
+            let piece = collect_direct_text(doc, sub);
+            for caption in seqs.iter_mut() {
+                caption.text_after_seq.push_str(&piece);
+            }
         }
     }
 }
@@ -445,36 +609,38 @@ fn append_run_instr_text(doc: &Document, run: NodeId, instr: &mut String) {
     }
 }
 
+struct SpliceContext<'a> {
+    bytes: &'a [u8],
+    w_prefix: &'a str,
+    styles: &'a Styles,
+    layout: &'a TocLayout<'a>,
+    tab_pos_twips: i64,
+}
+
 fn build_toc_splices(
-    bytes: &[u8],
-    w_prefix: &str,
+    ctx: &SpliceContext<'_>,
     regions: &[TocRegion],
     candidates: &[TargetParagraph],
-    bookmarks: &mut BookmarkRegistry,
-    page_numbers: &BTreeMap<String, usize>,
-    tab_pos_twips: i64,
-) -> (Vec<ByteSplice>, usize) {
+    bookmarks: &mut BookmarkAllocator<'_>,
+) -> Result<(Vec<ByteSplice>, usize), PatchFault> {
     let mut splices = Vec::new();
     let mut updated_tocs = 0usize;
 
     for region in regions {
-        let entries = build_entries_for_region(
-            w_prefix,
-            &region.spec,
-            candidates,
-            bookmarks,
-            page_numbers,
-            &mut splices,
-        );
+        let entries =
+            build_entries_for_region(ctx, &region.spec, candidates, bookmarks, &mut splices)?;
         let rendered = render_toc_xml(
-            w_prefix,
+            ctx.w_prefix,
             &region.instr,
             &region.spec,
             &entries,
-            tab_pos_twips,
+            ctx.tab_pos_twips,
             escaped,
         );
-        let existing = bytes.get(region.replace_span.clone()).unwrap_or_default();
+        let existing = ctx
+            .bytes
+            .get(region.replace_span.clone())
+            .unwrap_or_default();
         if existing != rendered.as_bytes() {
             updated_tocs += 1;
             splices.push(ByteSplice {
@@ -483,63 +649,101 @@ fn build_toc_splices(
             });
         }
     }
-    (splices, updated_tocs)
+    Ok((splices, updated_tocs))
 }
 
 fn build_entries_for_region(
-    w_prefix: &str,
+    ctx: &SpliceContext<'_>,
     spec: &ParsedTocField,
     candidates: &[TargetParagraph],
-    bookmarks: &mut BookmarkRegistry,
-    page_numbers: &BTreeMap<String, usize>,
+    bookmarks: &mut BookmarkAllocator<'_>,
     splices: &mut Vec<ByteSplice>,
-) -> Vec<TocEntrySpec> {
+) -> Result<Vec<TocEntrySpec>, PatchFault> {
     let mut entries = Vec::new();
     for target in candidates {
-        let Some(level) = match_target_level(spec, target) else {
+        let Some((level, entry_text)) = match_target_entry(spec, target, ctx.styles) else {
             continue;
         };
-        let bookmark = ensure_target_bookmark(w_prefix, target, bookmarks, splices);
-        let page_text = page_numbers
-            .get(&bookmark)
-            .map_or_else(|| "1".to_owned(), usize::to_string);
+        if entry_text.is_empty() {
+            continue;
+        }
+        let bookmark = ensure_target_bookmark(ctx.w_prefix, target, bookmarks, splices)?;
+        let page_text = resolve_page_text(&bookmark, target, ctx.layout);
         entries.push(TocEntrySpec {
             level,
-            text: target.text.clone(),
+            text: entry_text,
             bookmark,
             page_text,
         });
     }
-    entries
+    Ok(entries)
 }
 
-fn match_target_level(spec: &ParsedTocField, target: &TargetParagraph) -> Option<u8> {
-    match &spec.kind {
-        TocKind::Headings {
-            min_level,
-            max_level,
-        } => target
-            .outline_level
-            .filter(|lvl| lvl >= min_level && lvl <= max_level),
-        TocKind::Sequence { identifier } => {
-            target.seq_identifiers.contains(identifier).then_some(1)
-        }
+fn resolve_page_text(bookmark: &str, target: &TargetParagraph, layout: &TocLayout<'_>) -> String {
+    layout
+        .bookmark_pages
+        .get(bookmark)
+        .or_else(|| {
+            layout
+                .bookmark_pages
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(bookmark))
+                .map(|(_, page)| page)
+        })
+        .or(target.page_text.as_ref())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn match_target_entry(
+    spec: &ParsedTocField,
+    target: &TargetParagraph,
+    styles: &Styles,
+) -> Option<(u8, String)> {
+    if let TocKind::Sequence {
+        identifier,
+        omit_label,
+    } = &spec.kind
+    {
+        let caption = target
+            .seq_captions
+            .iter()
+            .find(|c| c.identifier == *identifier)?;
+        let text = if *omit_label && !caption.text_after_seq.is_empty() {
+            caption.text_after_seq.clone()
+        } else {
+            target.text.clone()
+        };
+        return Some((1, text));
     }
+    if let Some(level) =
+        spec.switches
+            .style_or_outline_level(target.style.as_deref(), target.outline_level, styles)
+    {
+        return Some((level + 1, target.text.clone()));
+    }
+    let fields = spec.switches.entry_fields.as_ref()?;
+    let matched = target
+        .tc_entries
+        .iter()
+        .find(|tc| fields.lists(&tc.field))?;
+    let text = matched.text.clone().unwrap_or_else(|| target.text.clone());
+    Some((matched.field.level + 1, text))
 }
 
 fn ensure_target_bookmark(
     w_prefix: &str,
     target: &TargetParagraph,
-    bookmarks: &mut BookmarkRegistry,
+    bookmarks: &mut BookmarkAllocator<'_>,
     splices: &mut Vec<ByteSplice>,
-) -> String {
+) -> Result<String, PatchFault> {
     if let Some(existing) = &target.existing_bookmark {
-        return existing.clone();
+        return Ok(existing.clone());
     }
     if let Some(assigned) = bookmarks.assigned_by_para.get(&target.para_start) {
-        return assigned.clone();
+        return Ok(assigned.clone());
     }
-    let (id, name) = bookmarks.allocate();
+    let (id, name) = bookmarks.allocate()?;
     bookmarks
         .assigned_by_para
         .insert(target.para_start, name.clone());
@@ -553,31 +757,28 @@ fn ensure_target_bookmark(
         range: target.end_tag_offset..target.end_tag_offset,
         replacement: format!("<{w_prefix}bookmarkEnd {w_prefix}id=\"{id}\"/>"),
     });
-    name
+    Ok(name)
 }
 
 fn body_text_width_twips(doc: &Document, body: NodeId) -> i64 {
     let to_twips = |len: Length| len.units() / Length::UNITS_PER_TWIP;
-    let default_page_w = to_twips(DEFAULT_PAGE_SIZE.0);
-    let default_margin = to_twips(DEFAULT_MARGIN);
-    let default_width = default_page_w - 2 * default_margin;
+    let default_page_w = DEFAULT_PAGE_SIZE.0;
+    let default_margin = DEFAULT_MARGIN;
+    let default_width = to_twips(default_page_w) - 2 * to_twips(default_margin);
     let Some(sect_pr) = doc.child(body, W, "sectPr") else {
         return default_width;
     };
-    let page_w = doc
-        .child(sect_pr, W, "pgSz")
-        .and_then(|n| doc.attribute(n, Some(W), "w"))
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(default_page_w);
+    let read_len = |node: Option<NodeId>, attr: &str, fallback: Length| {
+        node.and_then(|n| doc.attribute(n, Some(W), attr))
+            .and_then(lengths::twips)
+            .unwrap_or(fallback)
+    };
+    let page_w = read_len(doc.child(sect_pr, W, "pgSz"), "w", default_page_w);
     let pg_mar = doc.child(sect_pr, W, "pgMar");
-    let left = pg_mar
-        .and_then(|n| doc.attribute(n, Some(W), "left"))
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(default_margin);
-    let right = pg_mar
-        .and_then(|n| doc.attribute(n, Some(W), "right"))
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(default_margin);
-    let width = page_w.saturating_sub(left).saturating_sub(right);
+    let left = read_len(pg_mar, "left", default_margin);
+    let right = read_len(pg_mar, "right", default_margin);
+    let width = to_twips(page_w)
+        .saturating_sub(to_twips(left))
+        .saturating_sub(to_twips(right));
     if width > 0 { width } else { default_width }
 }

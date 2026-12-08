@@ -35,6 +35,9 @@ pub(super) struct PassOutput {
     pub(super) pages: Vec<Page>,
     /// The section and number of each finished page.
     pub(super) page_infos: Vec<PageInfo>,
+    /// The formatted page number text of each finished page (respecting section restarts,
+    /// page number formats, and chapter prefixes).
+    pub(super) page_numbers: Vec<String>,
     /// The body's area on each finished page.
     pub(super) body_areas: Vec<BodyArea>,
     /// The page and the height of the footnotes that each floating drawing of the body that
@@ -58,6 +61,9 @@ pub(super) struct PassOutput {
     pub(super) flushed_endnotes: usize,
     /// The wraps of the drawings placed from a page or its margins in this pass.
     pub(super) found: PageWraps,
+    /// Frame wraps produced inside a header or footer story that wrap body text (`wraps_for_page`)
+    /// without wrapping later paragraphs of the header or footer itself.
+    pub(super) story_frame_wraps: Vec<super::UpwardShape>,
     /// The later anchors found in this pass ([`super::LaterAnchors`]), each by its paragraph
     /// and its index among the paragraph's drawings, in the order of finding.
     pub(super) found_later: Vec<(crate::body::ParagraphId, usize)>,

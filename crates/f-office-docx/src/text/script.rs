@@ -343,11 +343,21 @@ fn east_asian_shared(ch: char) -> bool {
 }
 
 /// Whether a character is a symbol, a Greek or a Cyrillic letter that a run with the East Asian
-/// hint draws with its East Asian font where the target moves them: the spacing modifier
-/// letters, Greek and Cyrillic, and every character from the superscripts to the dingbats, but
-/// not the combining marks.
+/// hint draws with its East Asian font where the target moves them: the Latin-1 signs `§`, `°`,
+/// `±`, `×`, `÷`, the spacing modifier letters, Greek and Cyrillic, and every character from the
+/// superscripts to the dingbats, but not the combining marks.
 fn hinted_symbol(ch: char) -> bool {
-    matches!(ch, '\u{02B0}'..='\u{02FF}' | '\u{0370}'..='\u{04FF}' | '\u{2070}'..='\u{27BF}')
+    matches!(
+        ch,
+        '\u{00A7}'
+            | '\u{00B0}'
+            | '\u{00B1}'
+            | '\u{00D7}'
+            | '\u{00F7}'
+            | '\u{02B0}'..='\u{02FF}'
+            | '\u{0370}'..='\u{04FF}'
+            | '\u{2070}'..='\u{27BF}'
+    )
 }
 
 /// Whether a character belongs to a complex script, which takes the complex script font:

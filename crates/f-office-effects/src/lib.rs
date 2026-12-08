@@ -535,8 +535,29 @@ pub struct PicturePoint {
     pub down: Share,
 }
 
+/// A linear gradient mapped across a 3-D pie [`Slice`] in its 2-D planar coordinates relative to
+/// the slice apex (`x` right, `y` down), with axis endpoints in 100,000ths of the slice radius.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SliceGradient {
+    /// Start of the linear gradient axis `(x, y)` in 100,000ths of the slice radius.
+    pub start: [i32; 2],
+    /// End of the linear gradient axis `(x, y)` in 100,000ths of the slice radius.
+    pub end: [i32; 2],
+    /// Sorted gradient stops along the axis (`place` in `0..=1_000_000`).
+    pub stops: Vec<GradientStop>,
+}
+
+impl SliceGradient {
+    /// A linear gradient across a 3-D pie slice from `start` to `end` through `stops`.
+    #[must_use]
+    pub const fn new(start: [i32; 2], end: [i32; 2], stops: Vec<GradientStop>) -> Self {
+        Self { start, end, stops }
+    }
+}
+
 /// One slice of a pie: where it starts, how wide it is and its color.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slice {
     /// Where the slice starts, clockwise from the pie's right, seen from above.
     pub start: Angle,
@@ -549,6 +570,9 @@ pub struct Slice {
     pub explosion: u32,
     /// Optional flat-colored edge outline `(width, color)` in picture pixels, or `None` for none.
     pub outline: Option<(PixelLength, [u8; 3])>,
+    /// Optional linear gradient over the slice's 2-D planar coordinates, replacing `color` when
+    /// present.
+    pub gradient: Option<SliceGradient>,
 }
 
 /// The shadow of a shape or a picture: the places that any of its outlines or its picture mask
@@ -863,10 +887,7 @@ where
     let picture = bytes::read(data).ok_or(DrawError::Unreadable)?;
     let (width, height, remaining) = checked_size(&picture, max_bytes)?;
     let pixels = match &picture.scene {
-        Scene::Pie(pie) => {
-            let triangles = pie::triangles((width, height), pie).ok_or(DrawError::Unfit)?;
-            samples::draw((width, height), &triangles)
-        }
+        Scene::Pie(pie) => pie::draw((width, height), pie).ok_or(DrawError::Unfit)?,
         Scene::Shadow(shadow) => shadow::draw((width, height), shadow, remaining, decode_alpha)?,
         Scene::InnerShadow(inner) => shadow::draw_inner((width, height), inner, max_bytes)?,
         Scene::SoftEdge(_) => return Err(DrawError::Unfit),
@@ -904,10 +925,7 @@ where
     let picture = bytes::read(data).ok_or(DrawError::Unreadable)?;
     let (width, height, remaining) = checked_size(&picture, max_bytes)?;
     let pixels = match &picture.scene {
-        Scene::Pie(pie) => {
-            let triangles = pie::triangles((width, height), pie).ok_or(DrawError::Unfit)?;
-            samples::draw((width, height), &triangles)
-        }
+        Scene::Pie(pie) => pie::draw((width, height), pie).ok_or(DrawError::Unfit)?,
         Scene::Shadow(shadow) => {
             shadow::draw((width, height), shadow, remaining, |fmt, b, lim| {
                 let rgba = decode_rgba(fmt, b, lim)?;

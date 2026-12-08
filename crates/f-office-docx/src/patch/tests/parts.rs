@@ -570,3 +570,30 @@ fn adds_an_inline_svg_in_word_dual_form_and_lays_out_vectors_with_png_fallback()
     count_leaves(list2.pages()[0].items(), &mut paths2, &mut images2);
     assert_eq!((paths2, images2), (0, 1));
 }
+
+#[test]
+fn an_svg_text_that_cannot_be_placed_warns_in_the_part_that_holds_the_picture() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
+        <rect x="0" y="0" width="100" height="100" fill="#1A73E8"/>
+        <text x="10" y="50" font-size="20" transform="scale(1e400)">Far</text>
+    </svg>"##;
+    let fallback_png = b"\x89PNG\r\n\x1a\nfallback".to_vec();
+    let image = ImageFile::new_svg(svg.to_vec(), fallback_png, (inches(2), inches(2))).unwrap();
+    let mut op = at(Verb::Add, address("p1"));
+    op.pos = Some(Position::After);
+    op.payload = Some(Payload::Inline(Inline::new(image, "Diagram".to_owned())));
+    let (bytes, _) = File::new(&p("one")).edited_file(&[op]);
+    let pkg = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let fonts = f_office_fonts::FontDb::new();
+    let art = crate::ArtPictures::default();
+    let warnings = crate::layout_lines(&pkg, (&fonts, &art), &crate::Options::default())
+        .unwrap()
+        .warnings;
+    let warning = crate::Warning::Svg {
+        part: f_office_warnings::Name::new("word/document.xml"),
+        warning: crate::SvgWarning::TextNotPlaced,
+    };
+    assert_eq!(warnings.count(&warning), 1);
+    assert_eq!(warning.kind(), "svg-text-not-placed");
+    assert_eq!(warning.omission_class(), Some("drawing-detail-skipped"));
+}

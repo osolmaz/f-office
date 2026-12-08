@@ -26,6 +26,9 @@ pub(super) enum BreakMode {
     /// Split on embedded `'\n'` paragraphs first (stripping trailing `'\r'`, and trailing `' '`
     /// when keeping empty tokens), then break at ASCII spaces.
     NewlinesAndSpaces,
+    /// Split on embedded `'\n'` paragraphs first (stripping trailing `'\r'`), then break at ASCII
+    /// spaces and after internal ASCII hyphens (`'-'` with bytes on both sides).
+    NewlinesSpacesAndHyphens,
 }
 
 /// Whether [`wrap_text`] keeps empty tokens from consecutive, leading, or trailing spaces.
@@ -95,6 +98,16 @@ impl WrapRules {
     /// characters.
     pub(super) const VERTICAL_CATEGORY: Self = Self {
         breaks: BreakMode::SpacesAndHyphens,
+        empty_tokens: EmptyTokens::Keep,
+        whole_fit: WholeFit::EmptyNoneOrKeepIfFits,
+        overwide: Overwide::SplitChars,
+    };
+
+    /// Data-table category headers: fast-fit single-paragraph text, break at `'\n'`, spaces, and
+    /// internal hyphens (`'-'`), return no lines for empty text, and split over-wide tokens
+    /// between characters.
+    pub(super) const DATA_TABLE_HEADER: Self = Self {
+        breaks: BreakMode::NewlinesSpacesAndHyphens,
         empty_tokens: EmptyTokens::Keep,
         whole_fit: WholeFit::EmptyNoneOrKeepIfFits,
         overwide: Overwide::SplitChars,
@@ -312,6 +325,42 @@ fn try_append_spaced(
     Some(false)
 }
 
+/// Result of the fast-path whole-label fit check before tokenizing.
+enum EarlyFit {
+    /// Text did not short-circuit and should be tokenized.
+    Miss,
+    /// Text short-circuited directly to an outcome.
+    Hit(WrapOutcome),
+}
+
+/// Fast-path whole-label fit before tokenizing, honoring [`WholeFit`] and embedded newlines.
+fn try_whole_fit(
+    text: &str,
+    limit: Length,
+    rules: WrapRules,
+    measure: &mut impl FnMut(&str) -> Option<Length>,
+) -> Option<EarlyFit> {
+    if rules.whole_fit == WholeFit::EmptyNoneOrKeepIfFits && text.is_empty() {
+        return Some(EarlyFit::Hit(WrapOutcome::Lines(WrappedLines::default())));
+    }
+    let has_newline_break = matches!(
+        rules.breaks,
+        BreakMode::NewlinesAndSpaces | BreakMode::NewlinesSpacesAndHyphens
+    ) && text.contains('\n');
+    if rules.whole_fit == WholeFit::Tokenize || has_newline_break {
+        return Some(EarlyFit::Miss);
+    }
+    let whole = measure(text)?;
+    Some(if whole <= limit {
+        EarlyFit::Hit(WrapOutcome::Lines(WrappedLines {
+            lines: vec![text.to_owned()],
+            widest: whole,
+        }))
+    } else {
+        EarlyFit::Miss
+    })
+}
+
 /// Wraps plain-text `text` into lines whose `measure` is at most `limit` under `rules`, returning
 /// the lines together with their widest measured width so callers never re-measure them. Returns
 /// `None` only when `measure` fails.
@@ -321,20 +370,11 @@ pub(super) fn wrap_text(
     rules: WrapRules,
     mut measure: impl FnMut(&str) -> Option<Length>,
 ) -> Option<WrapOutcome> {
-    if rules.whole_fit == WholeFit::EmptyNoneOrKeepIfFits && text.is_empty() {
-        return Some(WrapOutcome::Lines(WrappedLines::default()));
+    if let EarlyFit::Hit(early) = try_whole_fit(text, limit, rules, &mut measure)? {
+        return Some(early);
     }
-    if matches!(
-        rules.whole_fit,
-        WholeFit::KeepIfFits | WholeFit::EmptyNoneOrKeepIfFits
-    ) {
-        let whole = measure(text)?;
-        if whole <= limit {
-            return Some(WrapOutcome::Lines(WrappedLines {
-                lines: vec![text.to_owned()],
-                widest: whole,
-            }));
-        }
+    if rules.breaks == BreakMode::NewlinesSpacesAndHyphens {
+        return wrap_newline_hyphen_paragraphs(text, limit, rules, &mut measure);
     }
     if rules.breaks == BreakMode::NewlinesAndSpaces {
         let SpacedWrap::Lines(mut spaced) =
@@ -360,6 +400,30 @@ pub(super) fn wrap_text(
     pack_paragraph(text, limit, rules, &mut measure)
 }
 
+/// Splits `text` on `'\n'` (stripping trailing `'\r'`) and packs each paragraph using `rules`.
+fn wrap_newline_hyphen_paragraphs(
+    text: &str,
+    limit: Length,
+    rules: WrapRules,
+    measure: &mut impl FnMut(&str) -> Option<Length>,
+) -> Option<WrapOutcome> {
+    let mut lines = Vec::new();
+    let mut widest = Length::ZERO;
+    for raw in text.split('\n') {
+        let para = raw.trim_end_matches('\r');
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let WrapOutcome::Lines(packed) = pack_paragraph(para, limit, rules, measure)? else {
+            return Some(WrapOutcome::Wider);
+        };
+        widest = widest.max(packed.widest);
+        lines.extend(packed.lines);
+    }
+    Some(WrapOutcome::Lines(WrappedLines { lines, widest }))
+}
+
 /// Splits one paragraph into `(piece, space_before)` tokens according to `rules`.
 fn paragraph_tokens(para: &str, rules: WrapRules) -> Vec<(&str, bool)> {
     let mut tokens = Vec::new();
@@ -367,7 +431,10 @@ fn paragraph_tokens(para: &str, rules: WrapRules) -> Vec<(&str, bool)> {
         if rules.empty_tokens == EmptyTokens::Skip && word.is_empty() {
             continue;
         }
-        if rules.breaks != BreakMode::SpacesAndHyphens {
+        if !matches!(
+            rules.breaks,
+            BreakMode::SpacesAndHyphens | BreakMode::NewlinesSpacesAndHyphens
+        ) {
             tokens.push((word, true));
             continue;
         }
@@ -780,6 +847,28 @@ mod tests {
             ),
             Some(WrapOutcome::Lines(WrappedLines {
                 lines: vec!["Superlongu".into(), "nbreakable".into(), "word".into()],
+                widest: pt(10),
+            }))
+        );
+    }
+
+    #[test]
+    fn wraps_data_table_header_at_newlines_spaces_hyphens_and_chars() {
+        assert_eq!(
+            wrap_text(
+                "Line One\nNorth-South-East\nSuperlongword",
+                pt(10),
+                WrapRules::DATA_TABLE_HEADER,
+                chars_pt
+            ),
+            Some(WrapOutcome::Lines(WrappedLines {
+                lines: vec![
+                    "Line One".into(),
+                    "North-".into(),
+                    "South-East".into(),
+                    "Superlongw".into(),
+                    "ord".into(),
+                ],
                 widest: pt(10),
             }))
         );

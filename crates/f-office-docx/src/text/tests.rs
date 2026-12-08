@@ -62,6 +62,7 @@ fn plain_face(metrics: crate::FaceMetrics, size: Length, line_height: LineHeight
         border_room: Length::ZERO,
         border_spec: None,
         balance_width: crate::text::BalanceWidth::AverageWidth,
+        balance_bold_upm: None,
         math_symbol: None,
         color_emoji: super::ColorEmojiMode::Color,
         standing: super::Standing::default(),
@@ -827,6 +828,95 @@ fn draws_east_asian_glyphs_that_the_font_lacks_with_the_fallback_fonts() {
         [0, 2]
     );
     assert_eq!(drawn(&LatinFirst(&["Latin", "Microsoft JhengHei"])), [0, 1]);
+}
+
+#[test]
+fn east_asian_glyph_fallback_is_sticky_until_reset() {
+    use crate::props::FontRef;
+    use crate::{ChosenFace, Fonts};
+    struct SplitCjk(&'static [&'static str]);
+    impl Fonts for SplitCjk {
+        fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<ChosenFace> {
+            Only(self.0).face(family, bold, italic)
+        }
+        fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+            let name = self.0.get(font.index() as usize).copied().unwrap_or("");
+            let covered = match name {
+                "Calibri" | "Times New Roman" => !CharacterClass::EastAsianFont.contains(ch),
+                "MS Mincho" => ch == '度',
+                "Yu Gothic" => matches!(ch, '度' | '强'),
+                "Microsoft JhengHei" | "SimSun" => matches!(ch, '度' | '强' | '动'),
+                _ => false,
+            };
+            covered.then_some(1)
+        }
+        fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+            Only(self.0).advance(font, glyph)
+        }
+        fn layout_family(&self, font: f_office_fonts::FontId) -> Option<String> {
+            self.0.get(font.index() as usize).map(|s| (*s).to_owned())
+        }
+    }
+    let fonts = SplitCjk(&[
+        "Calibri",
+        "Times New Roman",
+        "MS Mincho",
+        "Yu Gothic",
+        "Microsoft JhengHei",
+        "SimSun",
+    ]);
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let run = |name: &str, text: &str| {
+        let f = Some(FontRef::Name(name.into()));
+        let props = RunProps {
+            font_ascii: f.clone(),
+            font_east_asia: f.map(Box::new),
+            ..RunProps::default()
+        };
+        let mut shaper = super::Shaper::new(&fonts, &theme, &table, &super::ShaperSettings::base());
+        let mut glyphs = Vec::new();
+        shaper.measure(&props, text, &mut glyphs);
+        let names: Vec<&str> = glyphs
+            .iter()
+            .map(|g| fonts.0[shaper.faces[g.face.0].font.index() as usize])
+            .collect();
+        let unsticky: Vec<bool> = glyphs
+            .iter()
+            .map(|g| g.unsticky_ea_face.is_some())
+            .collect();
+        (names, unsticky)
+    };
+    // Calibri: 动 -> JhengHei, 强 stays JhengHei (with unsticky Yu Gothic), a resets to Yu Gothic.
+    let (cal_names, cal_unsticky) = run("Calibri", "度强动强a强");
+    assert_eq!(
+        cal_names,
+        [
+            "MS Mincho",
+            "Yu Gothic",
+            "Microsoft JhengHei",
+            "Microsoft JhengHei",
+            "Calibri",
+            "Yu Gothic"
+        ]
+    );
+    assert_eq!(cal_unsticky, [false, false, false, true, false, false]);
+    // Times New Roman: 动 -> SimSun, 强 stays SimSun (with unsticky Yu Gothic), a resets.
+    let (tnr_names, tnr_unsticky) = run("Times New Roman", "度强动强a强");
+    assert_eq!(
+        tnr_names,
+        [
+            "MS Mincho",
+            "Yu Gothic",
+            "SimSun",
+            "SimSun",
+            "Times New Roman",
+            "Yu Gothic"
+        ]
+    );
+    assert_eq!(tnr_unsticky, [false, false, false, true, false, false]);
 }
 
 #[test]
@@ -2259,6 +2349,87 @@ fn full_width_spacing_doubles_east_asian_side_em_glyphs_and_balanced_spaces() {
 }
 
 #[test]
+fn punctuation_kerning_closes_shortened_mark_half_across_sizes_and_spacing() {
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let mut settings = super::ShaperSettings::base();
+    settings.punctuation_kerning = crate::styles::PunctuationKerning::On;
+    settings.full_width_spacing = crate::styles::FullWidthSpacing::Twice;
+    let mut shaper = super::Shaper::new(&Joining, &theme, &table, &settings);
+
+    let run = |sz: i64, sp: Option<i64>| RunProps {
+        font_ascii: Some(crate::props::FontRef::Name("Any".into())),
+        font_east_asia: Some(Box::new(crate::props::FontRef::Name("Any".into()))),
+        east_asian_language: Some(crate::props::EastAsianLanguage::of("zh-CN")),
+        size: Some(sz),
+        kern: Some(2),
+        spacing: sp.and_then(Length::from_points),
+        ..RunProps::default()
+    };
+
+    // Mixed size KernedMark::Left (12 pt ） + 14 pt ：): closes left's half (6 pt).
+    let (mut l1, mut r1) = (Vec::new(), Vec::new());
+    shaper.measure(&run(24, None), "）", &mut l1);
+    shaper.measure(&run(28, None), "：", &mut r1);
+    let before = l1[0].advance;
+    shaper.kern_across(&mut l1[0], &mut r1[0]);
+    assert_eq!(before - l1[0].advance, Length::from_points(6).unwrap());
+
+    // Mixed size KernedMark::Right (12 pt （ + 16 pt 「): closes right's half (8 pt).
+    let (mut l2, mut r2) = (Vec::new(), Vec::new());
+    shaper.measure(&run(24, None), "（", &mut l2);
+    shaper.measure(&run(32, None), "「", &mut r2);
+    let before = l2[0].advance;
+    shaper.kern_across(&mut l2[0], &mut r2[0]);
+    assert_eq!(before - l2[0].advance, Length::from_points(8).unwrap());
+
+    // Shortened punctuation with w:spacing (+1 pt) under FullWidthSpacing::Twice closes
+    // (12 + 2) / 2 = 7 pt on the shortened mark.
+    let (mut l3, mut r3) = (Vec::new(), Vec::new());
+    shaper.measure(&run(24, Some(1)), "）", &mut l3);
+    shaper.measure(&run(24, None), "。", &mut r3);
+    let before = l3[0].advance;
+    shaper.kern_across(&mut l3[0], &mut r3[0]);
+    assert_eq!(before - l3[0].advance, Length::from_points(7).unwrap());
+}
+
+#[test]
+fn punctuation_kerning_activates_from_east_asian_default_without_use_fe_layout() {
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let run = RunProps {
+        font_ascii: Some(crate::props::FontRef::Name("Any".into())),
+        font_east_asia: Some(Box::new(crate::props::FontRef::Name("Any".into()))),
+        east_asian_language: Some(crate::props::EastAsianLanguage::of("zh-CN")),
+        size: Some(24),
+        kern: Some(2),
+        ..RunProps::default()
+    };
+    let measure_pair = |ea_default: bool, no_punct_kern: bool| {
+        let mut settings = super::ShaperSettings::base_with(|p| {
+            p.with_variant(crate::quirks::EastAsianAutoSpace::AverageWidthHalf)
+        });
+        settings.punctuation_kerning = crate::styles::PunctuationKerning::Off;
+        settings.no_punctuation_kerning = no_punct_kern;
+        let mut shaper = super::Shaper::new(&Joining, &theme, &table, &settings);
+        shaper.set_east_asian_default(ea_default);
+        let mut glyphs = Vec::new();
+        shaper.measure(&run, "）。", &mut glyphs);
+        glyphs[0].advance
+    };
+    let unkerned = measure_pair(false, false);
+    assert_eq!(
+        unkerned - measure_pair(true, false),
+        Length::from_points(6).unwrap()
+    );
+    assert_eq!(measure_pair(true, true), unkerned);
+}
+
+#[test]
 fn widens_synthetic_bold_glyphs_but_not_spaces_by_a_fiftieth_of_the_size() {
     let (theme, table) = (
         crate::styles::Theme::default(),
@@ -3236,13 +3407,18 @@ fn symbol_characters_read_as_the_table_gives_them_where_the_target_says_so() {
         ('a', None, 1, 'a'),
         // A character that draws the missing glyph keeps the character of the area too.
         ('\u{F07F}', symbol, 0, '\u{F07F}'),
-        // A character of one byte in the Symbol or Wingdings font stands for its symbol,
-        // and one that the table lacks reads as on the other targets.
+        // A non-space character of one byte in any symbol font resolves through U+F000 + byte:
+        // a table entry when present, and U+F000 + byte otherwise. Space keeps U+0020.
         ('\u{B7}', symbol, 1, '\u{2022}'),
         ('\u{E8}', wingdings, 1, '\u{2794}'),
         ('\u{A7}', wingdings, 1, '\u{25AA}'),
-        ('a', symbol, 1, 'a'),
-        ('\u{A8}', wingdings, 1, '\u{A8}'),
+        ('a', symbol, 1, '\u{F061}'),
+        ('\u{A8}', wingdings, 1, '\u{F0A8}'),
+        ('\u{A3}', Some(SymbolFont::Wingdings2), 1, '\u{F0A3}'),
+        ('R', Some(SymbolFont::Wingdings2), 1, '\u{F052}'),
+        ('p', Some(SymbolFont::Wingdings3), 1, '\u{F070}'),
+        ('a', Some(SymbolFont::Webdings), 1, '\u{F061}'),
+        (' ', Some(SymbolFont::Wingdings2), 1, ' '),
         ('\u{E8}', None, 1, '\u{E8}'),
     ];
     for (ch, font, id, text) in cases {
@@ -4631,6 +4807,14 @@ fn gives_each_character_the_face_slot_of_its_script_and_size() {
         ('\u{2002}', false, symbols, FaceSlot::Other),
         ('\u{0301}', false, symbols, FaceSlot::Other),
         ('\u{00E9}', false, symbols, FaceSlot::Other),
+        ('\u{00A7}', false, plain, FaceSlot::Other),
+        ('\u{00A7}', false, punctuation, FaceSlot::Other),
+        ('\u{00A7}', false, symbols, FaceSlot::EastAsian),
+        ('\u{00B0}', false, symbols, FaceSlot::EastAsian),
+        ('\u{00B1}', false, symbols, FaceSlot::EastAsian),
+        ('\u{00D7}', false, symbols, FaceSlot::EastAsian),
+        ('\u{00F7}', false, symbols, FaceSlot::EastAsian),
+        ('\u{00A5}', false, symbols, FaceSlot::Other),
     ];
     for (ch, small, context, slot) in cases {
         assert_eq!(face_slot(ch, small, context), slot, "{ch:?} small {small}");
@@ -4970,6 +5154,7 @@ fn kern_test_glyph(ch: char, id: u32, side: super::FontSide) -> super::Glyph {
         label: false,
         space: SpaceKind::Free,
         starts_run: false,
+        no_break_space_width: super::face::NoBreakSpaceWidth::PlainSpace,
         left_out_before: super::LeftOutBefore::Nothing,
         direction: super::RunDirection::LeftToRight,
         side,
@@ -4983,6 +5168,8 @@ fn kern_test_glyph(ch: char, id: u32, side: super::FontSide) -> super::Glyph {
         fit_text: None,
         shaped_break: super::ShapedBreak::None,
         gap_island: super::face::GapIsland::None,
+        symbol_source: None,
+        unsticky_ea_face: None,
     }
 }
 
@@ -5770,15 +5957,19 @@ fn keeps_own_no_break_space_width_when_starting_a_run_under_east_asian_defaults(
     let (space_id, space_advance) = (glyphs[1].id, glyphs[1].advance);
     let nbsp_id = glyphs[0].id;
 
-    // Only a run-starting U+00A0 under East Asian run defaults keeps its own glyph id.
-    for (ea_default, starts_run, expected_own) in [
+    // Only a standalone U+00A0 under East Asian run defaults keeps its own glyph id.
+    for (ea_default, own_nbsp, expected_own) in [
         (false, false, false),
         (false, true, false),
         (true, false, false),
         (true, true, true),
     ] {
         shaper.set_east_asian_default(ea_default);
-        glyphs[0].starts_run = starts_run;
+        glyphs[0].no_break_space_width = if own_nbsp {
+            super::face::NoBreakSpaceWidth::OwnGlyph
+        } else {
+            super::face::NoBreakSpaceWidth::PlainSpace
+        };
         let expected_id = if expected_own { nbsp_id } else { space_id };
         assert_eq!(
             (
@@ -6116,6 +6307,7 @@ fn east_asian_stand_in_rounds_line_room_whole_line_and_bold_unit_on_target_em_gr
         border_room: Length::ZERO,
         border_spec: None,
         balance_width: crate::text::BalanceWidth::AverageWidth,
+        balance_bold_upm: None,
         math_symbol: None,
         color_emoji: super::ColorEmojiMode::Color,
     };
@@ -6443,4 +6635,65 @@ fn pre_mode15_space_shrink_scales_quarter_face_size_floor_by_w_scale() {
     // 80% horizontal scale (w:w="80"): scaled size = 9.6 pt, floor = 2.4 pt, 4.8 pt space shrinks by 2.4 pt.
     face.scale = Some(80);
     assert_eq!(face.pre_mode15_space_shrink(tw(96)), tw(48));
+}
+
+#[test]
+fn horizontal_scale_scales_balanced_space_and_punctuation_kerning() {
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let mut settings = super::ShaperSettings::base_with(|p| {
+        p.with_variant(crate::quirks::DeviceAdvance::ExtrasOnTheirOwn)
+            .with_variant(crate::quirks::ScaledSteps::NominalSum)
+    });
+    settings.punctuation_kerning = crate::styles::PunctuationKerning::On;
+    settings.full_width_spacing = crate::styles::FullWidthSpacing::Twice;
+    let mut shaper = super::Shaper::new(&Joining, &theme, &table, &settings);
+
+    let props = RunProps {
+        font_ascii: Some(crate::props::FontRef::Name("Any".into())),
+        font_east_asia: Some(Box::new(crate::props::FontRef::Name("Any".into()))),
+        east_asian_language: Some(crate::props::EastAsianLanguage::of("zh-CN")),
+        size: Some(24), // 12 pt
+        kern: Some(2),
+        scale: Some(80),
+        ..RunProps::default()
+    };
+
+    // Balanced space scales half-em target (6 pt * 80% = 4.8 pt) while keeping w:spacing unscaled.
+    let mut sp = Vec::new();
+    shaper.measure(&props, " ", &mut sp);
+    shaper.balance_space_width(&mut sp[0], true, true);
+    let pt4_8 = (Length::from_points(6).unwrap() * 80).div_toward_zero(100);
+    assert_eq!(sp[0].advance, pt4_8);
+    assert_eq!(
+        shaper.scaled_device_width(
+            &sp[0],
+            (Length::from_points(12).unwrap().units(), 1000),
+            false
+        ),
+        None
+    );
+
+    let spaced_props = RunProps {
+        spacing: Some(Length::from_points(1).unwrap()),
+        ..props.clone()
+    };
+    let mut sp_spaced = Vec::new();
+    shaper.measure(&spaced_props, " ", &mut sp_spaced);
+    shaper.balance_space_width(&mut sp_spaced[0], true, true);
+    assert_eq!(
+        sp_spaced[0].advance,
+        pt4_8 + Length::from_points(2).unwrap()
+    );
+
+    // Adjacent full-width punctuation keeps auto_space scaled alongside advance so alone = advance - auto_space.
+    let mut punct = Vec::new();
+    shaper.measure(&props, "）。", &mut punct);
+    // Joining has advance=100/1000 (1.2 pt at 12 pt), so at 80% base is 0.96 pt and auto_space is -4.8 pt.
+    let scaled_base =
+        (Length::from_units(12 * Length::UNITS_PER_POINT / 10) * 80).div_toward_zero(100);
+    assert_eq!(punct[0].auto_space, -pt4_8);
+    assert_eq!(punct[0].advance, scaled_base - pt4_8);
 }

@@ -39,7 +39,7 @@ pub use fields::{FieldRefreshPlan, FieldRefreshReport, plan_field_refresh};
 pub use image::ImageFile;
 pub use names::ElementPaths;
 pub use path::{Path, PathError};
-pub use toc::{TocRefreshPlan, plan_toc_refresh};
+pub use toc::{TocLayout, TocRefreshPlan, has_unlocked_toc, plan_toc_refresh};
 
 use std::collections::BTreeMap;
 use std::fmt;

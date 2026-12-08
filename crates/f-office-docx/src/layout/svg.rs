@@ -71,10 +71,16 @@ impl Layout<'_> {
         let Some(bytes) = svg_image.load_bytes() else {
             return (!has_raster_fallback).then(Vec::new);
         };
-        let Ok(drawings) = f_office_svg::play(&bytes, frame, &opts) else {
+        let Ok(played) = f_office_svg::play(&bytes, frame, &opts) else {
             return (!has_raster_fallback).then(Vec::new);
         };
-        let items = self.svg_drawings(drawings);
+        self.output
+            .warnings
+            .extend(played.warnings, |warning| crate::Warning::Svg {
+                part: picture.part.clone(),
+                warning,
+            });
+        let items = self.svg_drawings(played.value);
         let clip = svg_shown_clip(picture, (x, top), shown);
         Some(vec![Item::Group(Group {
             items,

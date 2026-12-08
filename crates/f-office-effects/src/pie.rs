@@ -3,14 +3,16 @@
 mod camera;
 mod mesh;
 
-use crate::samples::Triangle;
+use crate::samples;
 use crate::{Angle, PicturePoint, Pie, Share, WHOLE, trig};
 
-/// The triangles of `pie` in a picture of `size`, or `None` when the pie fits it from no
-/// distance.
-pub(crate) fn triangles(size: (u32, u32), pie: &Pie) -> Option<Vec<Triangle>> {
+pub(crate) use mesh::tone;
+
+/// Draws `pie` into RGBA pixels of `size`, or `None` when the pie fits it from no distance.
+pub(crate) fn draw(size: (u32, u32), pie: &Pie) -> Option<Vec<u8>> {
     let camera = camera::Camera::fitted(size, pie)?;
-    Some(mesh::triangles(pie, &camera))
+    let (triangles, gradients) = mesh::triangles(pie, &camera);
+    Some(samples::draw_with_gradients(size, &triangles, &gradients))
 }
 
 /// Where the point of a slice's top face at `reach` of its radius from its own apex (which is

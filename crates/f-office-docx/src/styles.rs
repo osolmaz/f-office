@@ -1405,6 +1405,8 @@ pub struct Settings {
     pub(crate) open_type_figures: OpenTypeFigures,
     /// Whether kerned runs close up pairs of punctuation marks.
     pub punctuation_kerning: PunctuationKerning,
+    /// Whether `w:noPunctuationKerning` explicitly disables punctuation kerning.
+    pub(crate) no_punctuation_kerning: CompatFlag,
     /// What justified lines do with the blank halves of punctuation marks.
     pub punctuation: Punctuation,
     /// Raw `w:characterSpacingControl` compression state (`compressPunctuation` or
@@ -1834,6 +1836,7 @@ impl Default for Settings {
             latin_theme_script: None,
             open_type_figures: OpenTypeFigures::Off,
             punctuation_kerning: PunctuationKerning::Off,
+            no_punctuation_kerning: CompatFlag::Off,
             punctuation: Punctuation::Kept,
             character_spacing: Punctuation::Kept,
             gap_spread: GapSpread::Kept,
@@ -1988,6 +1991,11 @@ impl Settings {
             } else {
                 PunctuationKerning::Off
             },
+            no_punctuation_kerning: CompatFlag::of(on_off::child_off_only_for_0_or_false(
+                doc,
+                root,
+                "noPunctuationKerning",
+            )),
             punctuation: Punctuation::of(use_fe_layout && compressed),
             character_spacing: Punctuation::of(compressed),
             gap_spread: GapSpread::of(use_fe_layout),

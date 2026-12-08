@@ -1,0 +1,66 @@
+---
+slug: ""
+title: "Quickstart"
+description: "Install F-Office and convert, inspect, or edit your first Microsoft Word (.docx) document in under a minute."
+section: "Getting Started"
+order: 1
+---
+
+F-Office opens, edits, and renders Microsoft Word (`.docx`) documents into PDFs, page images, and browser canvases with Microsoft Word's own pagination and line breaks. It is free and open source under the MIT license, with no Microsoft license or Windows installation required.
+
+## Install the CLI
+
+Choose your platform or package manager:
+
+### macOS & Linux
+
+```sh
+curl -LsSf https://f-office.org/install.sh | sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+iex (irm https://f-office.org/install.ps1)
+```
+
+### Rust (`cargo-binstall` or `cargo`)
+
+```sh
+cargo binstall f-office-cli
+# or build from source:
+cargo install f-office-cli
+```
+
+## Your first 60 seconds
+
+Create a blank document, read its block addresses, convert it to PDF and PNG, and compare changes:
+
+```sh
+# 1. Create a blank .docx file
+foffice new report.docx --page letter
+
+# 2. List paragraphs and tables with their addresses (p1, t1/r1/c1/p1, ...)
+foffice read report.docx
+
+# 3. Render to PDF or page PNGs
+foffice convert report.docx --to pdf --outdir out
+foffice convert report.docx --to png --pages 1 --dpi 144 --outdir out
+
+# 4. Validate OOXML structure and references
+foffice check report.docx
+```
+
+## Pick your integration
+
+| Surface                 | Package / Command                        | Best for                                                                    |
+| ----------------------- | ---------------------------------------- | --------------------------------------------------------------------------- |
+| **CLI**                 | `foffice`                                | Converting `.docx` to PDF/PNG, scripted edits, visual diffs, CI validation  |
+| **Coding agents (MCP)** | `foffice mcp --allow .`                  | Giving Claude Code, Cursor, or Codex structured Word read/edit/render tools |
+| **Rust library**        | `cargo add f-office`                     | Embedding layout, PDF export, and DOCX editing directly in Rust services    |
+| **Browser & React**     | `@f-office/docs-react`, `@f-office/core` | Rendering `.docx` files locally in the browser with WebAssembly             |
+| **Feature matrix**      | [Feature Coverage](https://f-office.org/dev/features) | Checking exact support across Word features, charts, equations, and scripts |
+
+## Verify against Microsoft Word
+
+Want to check how F-Office renders a specific `.docx` file compared to Microsoft Word for Windows? Drop it into [Fidelity Check](https://f-office.org/check) for a side-by-side, pixel-by-pixel page comparison, or try rendering locally in your browser with [F-Office Docs](https://f-office.org/docs).

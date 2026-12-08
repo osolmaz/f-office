@@ -929,7 +929,8 @@ pub(crate) struct RedlineArgs {
     pub(crate) overwrite: bool,
 }
 
-/// Markup display mode for `foffice convert`.
+/// Markup display mode for `foffice convert`. The default is all markup, as Word's Save as PDF
+/// and print give a document that holds tracked changes or comments.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 #[cfg_attr(
     feature = "mcp",
@@ -938,13 +939,13 @@ pub(crate) struct RedlineArgs {
 )]
 pub(crate) enum MarkupArg {
     /// Accepted final text without revision ink, change bars, or comment balloons.
-    #[default]
     #[value(alias = "none")]
     NoMarkup,
     /// Accepted final text with vertical margin change bars on edited lines.
     #[value(alias = "simple")]
     SimpleMarkup,
     /// Inline tracked insertions and deletions with author colors, change bars, and balloons.
+    #[default]
     #[value(alias = "all")]
     AllMarkup,
     /// Original document text before tracked changes.
@@ -991,8 +992,9 @@ pub(crate) struct ConvertArgs {
     #[arg(long, value_name = "DPI")]
     pub(crate) dpi: Option<NonZeroU32>,
     /// Markup display mode: no-markup (none), simple-markup (simple), all-markup (all), or
-    /// original.
-    #[arg(long = "markup-mode", visible_alias = "markup", value_enum, default_value_t = MarkupArg::NoMarkup)]
+    /// original. The default, all-markup, is what Word's Save as PDF gives: the document showing
+    /// its markup.
+    #[arg(long = "markup-mode", visible_alias = "markup", value_enum, default_value_t = MarkupArg::default())]
     pub(crate) markup_mode: MarkupArg,
     /// Overwrite output files that exist.
     #[arg(long)]

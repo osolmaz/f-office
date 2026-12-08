@@ -262,6 +262,9 @@ enum NextPlace {
     Stepped,
     /// At the dot nearest to its exact place as the edge check counts it.
     NearestExact,
+    /// At the dot nearest to its exact place when that dot lies ahead of its step, else at its
+    /// step (never moving backward): used for word starts on kashida-aligned last lines.
+    ForwardExact,
     /// First glyph of an auto-numbered footnote or endnote reference: placed at the dot nearest
     /// to its exact place as the edge check counts it, and counted by its device width without
     /// adding edge drift.
@@ -481,6 +484,24 @@ impl EdgeSteps {
     /// moves it from its step.
     pub const fn at_nearest_exact(&mut self) {
         self.next_place = NextPlace::NearestExact;
+    }
+
+    /// Says that the next glyph, when the steps place it from the glyph before without another
+    /// special placement, moves forward to the dot nearest to its exact place as the edge check
+    /// counts it ([`Self::end`]) when that dot lies ahead of its step, and never moves backward.
+    pub const fn at_word_start_forward(&mut self) {
+        if matches!(self.next_place, NextPlace::Stepped) {
+            self.next_place = NextPlace::ForwardExact;
+        }
+    }
+
+    /// Says that the next glyph, when the steps place it from the glyph before without another
+    /// special placement, moves to the dot nearest to its exact place as the edge check counts it
+    /// ([`Self::end`]).
+    pub const fn at_word_start_nearest(&mut self) {
+        if matches!(self.next_place, NextPlace::Stepped) {
+            self.next_place = NextPlace::NearestExact;
+        }
     }
 
     /// Starts again, so that the next glyph goes to the nearest dot of its exact place. The edge
@@ -920,16 +941,16 @@ impl EdgeSteps {
                     }
                     NextPlace::Stepped
                     | NextPlace::NearestExact
+                    | NextPlace::ForwardExact
                     | NextPlace::DropDownStart
                     | NextPlace::DropDownGlyph => {
                         let right = at + own + widens + right_overhang;
-                        let near = next_place == NextPlace::NearestExact;
                         self.checked_place(
                             device,
                             (first, x, advance),
                             (at, right),
                             (limit, ease),
-                            (counted, rounding, near),
+                            (counted, rounding, next_place),
                         )
                     }
                 }
@@ -1081,20 +1102,25 @@ impl EdgeSteps {
     }
 
     /// The place of a glyph that the steps placed at `at` from the glyph before, with its right
-    /// edge at `right`: moved by the edge check, or to the nearest dot of its exact place when
-    /// `near` says so.
+    /// edge at `right`: moved by the edge check, to the nearest dot of its exact place
+    /// (`NextPlace::NearestExact`), or forward only to that dot (`NextPlace::ForwardExact`).
     fn checked_place(
         &mut self,
         device: &Device,
         (first, x, advance): (Length, Length, Length),
         (at, right): (Length, Length),
         (limit, short_ease): (Length, Length),
-        (counted, rounding, near): (Exact, Exact, bool),
+        (counted, rounding, next_place): (Exact, Exact, NextPlace),
     ) -> Length {
         // The nearest dot of the exact place, before the glyph's own rounding joins what the
         // edge check counts.
         // quirk: NoteMarkPlace::NearestExact (src/quirks.rs)
-        let nearest = near.then(|| self.end(device, x)).flatten();
+        let nearest = matches!(
+            next_place,
+            NextPlace::NearestExact | NextPlace::ForwardExact
+        )
+        .then(|| self.end(device, x))
+        .flatten();
         // quirk: GlyphEdgeCheck (src/quirks.rs), whose variant the device carries.
         let (moves, edge) = match device.glyph_edge_check() {
             GlyphEdgeCheck::RoundedWithTie => {
@@ -1105,7 +1131,12 @@ impl EdgeSteps {
             }
         };
         let moves = nearest.map_or(moves, |nearest| {
-            device.count(nearest - at, Rounding::HalfUp)
+            let delta = device.count(nearest - at, Rounding::HalfUp);
+            if next_place == NextPlace::ForwardExact {
+                delta.max(0)
+            } else {
+                delta
+            }
         });
         self.start_place = None;
         self.checked = edge.map(|(edge, edge_thousandths)| EdgeCheck {
@@ -2526,5 +2557,55 @@ pub(in crate::grid) mod tests {
         // Negative shares: -245/4,096 pt -> 0 dots (25 total); -246/4,096 pt -> -1 dot (24 total).
         assert_eq!(step_with_parts(-1_524, -245), (0, 25));
         assert_eq!(step_with_parts(-1_524, -246), (-1, 24));
+    }
+
+    #[test]
+    fn word_start_forward_snaps_ahead_only_while_nearest_snaps_both_ways() {
+        let base = Device::per_inch_with(600, |p| p.with_variant(GlyphEdgeCheck::Exact));
+        let dot = base.dots(1);
+        let unchecked = Length::from_units(Length::FILE_LIMIT);
+        let numbers = (Length::ZERO, unchecked, unchecked);
+        let device = base.with_advances(crate::grid::Advances::RightEdge {
+            bias: Length::ZERO,
+            limit: Length::from_units(4_572),
+            segment: dot * 1_024,
+            point_steps: None,
+            start: f_office_paint::WriterOffset::NONE,
+        });
+        let run = |adv: Length, snap_nearest: bool| -> (Length, Length) {
+            let mut edge = EdgeSteps::default();
+            let mut x = Length::ZERO;
+            // Five glyphs inside word 1 step with no edge-check move despite > 1.5 dot drift.
+            let mut inside = Length::ZERO;
+            for _ in 0..5 {
+                inside = edge.place(&device, numbers, x, adv);
+                x += adv;
+            }
+            // Word 2 start: either forward-only or bidirectional snap to nearest exact dot.
+            if snap_nearest {
+                edge.at_word_start_nearest();
+            } else {
+                edge.at_word_start_forward();
+            }
+            let word_start = edge.place(&device, numbers, x, adv);
+            (inside, word_start)
+        };
+        // Short advance (9.6 dots): each step rounds to 10 (+0.4 dot/glyph), so after 5 glyphs
+        // stepped position is 50 dots vs exact 48 dots (+2 dots ahead).
+        let short_adv = Length::from_units(9 * dot.units() + dot.units() * 6 / 10);
+        let (inside_ahead, forward_ahead) = run(short_adv, false);
+        let (_, nearest_ahead) = run(short_adv, true);
+        assert_eq!(inside_ahead, dot * 40);
+        assert_eq!(forward_ahead, dot * 50); // forward-only never pulls back
+        assert_eq!(nearest_ahead, dot * 48); // nearest pulls back to exact 48 dots
+
+        // Long advance (10.4 dots): each step rounds to 10 (-0.4 dot/glyph), so after 5 glyphs
+        // stepped position is 50 dots vs exact 52 dots (-2 dots behind).
+        let long_adv = Length::from_units(10 * dot.units() + dot.units() * 4 / 10);
+        let (inside_behind, forward_behind) = run(long_adv, false);
+        let (_, nearest_behind) = run(long_adv, true);
+        assert_eq!(inside_behind, dot * 40);
+        assert_eq!(forward_behind, dot * 52); // forward-only jumps +2 dots to exact 52 dots
+        assert_eq!(nearest_behind, dot * 52);
     }
 }

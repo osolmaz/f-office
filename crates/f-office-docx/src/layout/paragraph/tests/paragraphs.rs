@@ -2511,8 +2511,8 @@ fn stacks_neighbor_paragraphs_with_equal_frames_in_one_frame() {
 #[test]
 fn flows_text_beside_a_frame_that_it_wraps_around() {
     // A frame 2000 twips wide at the left margin and 1440 twips from the top of the page,
-    // as its `w:y` says without `w:vAnchor`, with text wrapping around it.
-    let frame = r#"<w:p><w:pPr><w:framePr w:w="2000" w:wrap="around" w:hAnchor="page" w:x="1440" w:y="1440"/></w:pPr><w:r><w:t>f</w:t></w:r></w:p>"#;
+    // with text wrapping around it.
+    let frame = r#"<w:p><w:pPr><w:framePr w:w="2000" w:wrap="around" w:hAnchor="page" w:vAnchor="page" w:x="1440" w:y="1440"/></w:pPr><w:r><w:t>f</w:t></w:r></w:p>"#;
     let list = lay_out(&format!("{frame}{}", p("q")), NORMAL, None);
     assert_eq!(find(&list, 'f').2, base(1440));
     // The line beside the frame starts at its right edge.
@@ -2599,7 +2599,7 @@ fn flows_a_line_on_both_sides_of_a_centered_frame_or_floating_table() {
     // a paragraph that flows around it: its first line holds words on both sides and none on
     // it.
     let words = p(&vec!["qq"; 60].join(" "));
-    let frame = r#"<w:p><w:pPr><w:framePr w:w="2000" w:wrap="around" w:hAnchor="page" w:x="5120" w:y="1440"/></w:pPr><w:r><w:t>f</w:t></w:r></w:p>"#;
+    let frame = r#"<w:p><w:pPr><w:framePr w:w="2000" w:wrap="around" w:hAnchor="page" w:vAnchor="page" w:x="5120" w:y="1440"/></w:pPr><w:r><w:t>f</w:t></w:r></w:p>"#;
     let floating = table(
         r#"<w:tblpPr w:horzAnchor="page" w:tblpX="5120" w:vertAnchor="page" w:tblpY="1440"/><w:tblW w:w="2000" w:type="dxa"/>"#,
         &[2000],
@@ -5279,22 +5279,31 @@ fn a_line_beside_a_drawing_on_its_left_keeps_only_a_first_line_indent_past_the_w
 }
 
 #[test]
-fn a_line_beside_a_frame_on_its_left_keeps_its_whole_start_past_the_wrap_edge() {
+fn a_line_beside_a_frame_on_its_left_keeps_its_whole_start_before_mode_15_and_first_line_indent_from_mode_15()
+ {
     // A frame of 2,880 twips from the page's left edge, with text around it, and a paragraph
     // beside it with a left indent of 720 twips, a first-line indent of 360 twips and a line
-    // break: the frame's wrap edge lies at 2,880 twips, dot 1,200, and each line keeps its whole
-    // start past it, the first line dot 1,650 and the second dot 1,500, unlike a line beside a
-    // drawing.
+    // break: the frame's wrap edge lies at 2,880 twips, dot 1,200. Below mode 15, each line keeps
+    // its whole start past it (dots 1,650 and 1,500); from mode 15 on, frames follow the same
+    // `FirstLineIndent` rule as floating tables and drawings (dots 1,350 and 1,200).
     let body = r#"<w:p><w:pPr><w:framePr w:w="2880" w:h="1440" w:hRule="exact" w:wrap="around" w:vAnchor="text" w:hAnchor="page" w:x="0" w:y="0"/></w:pPr><w:r><w:t>F</w:t></w:r></w:p><w:p><w:pPr><w:ind w:left="720" w:firstLine="360"/></w:pPr><w:r><w:t>W</w:t><w:br/><w:t>K</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
-    assert_eq!(dots_at_600(body, &['W', 'K']), [(0, 1_650), (0, 1_500)]);
+    assert_eq!(
+        dots_at_600_mode(body, Some(14), &['W', 'K']),
+        [(0, 1_650), (0, 1_500)]
+    );
+    assert_eq!(dots_at_600(body, &['W', 'K']), [(0, 1_350), (0, 1_200)]);
 }
 
 /// The page and the dot from the page's left edge of the first glyph of each of `chars` in
 /// `body`, laid out for the target's profile at 600 dots an inch.
 fn dots_at_600(body: &str, chars: &[char]) -> Vec<(usize, i64)> {
+    dots_at_600_mode(body, Some(15), chars)
+}
+
+fn dots_at_600_mode(body: &str, mode: Option<u32>, chars: &[char]) -> Vec<(usize, i64)> {
     let target = testing::target_at(600, crate::profile::Profile::clone);
     let dot = target.0.dots(1).units();
-    let pass = testing::pass_with(body, ("", Some(15)), None, Numbering::default(), target);
+    let pass = testing::pass_with(body, ("", mode), None, Numbering::default(), target);
     chars
         .iter()
         .map(|&ch| {
@@ -5302,6 +5311,102 @@ fn dots_at_600(body: &str, chars: &[char]) -> Vec<(usize, i64)> {
             (page, x / dot)
         })
         .collect()
+}
+
+#[test]
+fn omitted_frame_v_anchor_defaults_to_margin_and_uses_text_at_zero_before_mode_15() {
+    let sect = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1000" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+    let spacer = r#"<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:t>S</w:t></w:r></w:p>"#;
+    // Omitted vAnchor with explicit y=200 anchors to margin (1000 + 200 = 1200 twips) in both modes.
+    let body_y = format!(
+        r#"{spacer}<w:p><w:pPr><w:framePr w:w="400" w:h="400" w:hRule="exact" w:wrap="around" w:hAnchor="margin" w:y="200"/></w:pPr><w:r><w:t>F</w:t></w:r></w:p>{sect}"#
+    );
+    for mode in [Some(12), Some(15)] {
+        let list = lay_out(&body_y, NORMAL, mode);
+        let (_, _, fy) = find(&list, 'F');
+        assert!((fy - base(1200)).abs() < 2 * DOT, "mode={mode:?} fy={fy}");
+    }
+    // Omitted vAnchor with omitted y resolves to Text in mode 12 (below spacer) and Margin in mode 15.
+    let body_zero = format!(
+        r#"{spacer}<w:p><w:pPr><w:framePr w:w="400" w:h="400" w:hRule="exact" w:wrap="around" w:hAnchor="margin"/></w:pPr><w:r><w:t>F</w:t></w:r></w:p>{sect}"#
+    );
+    let m12 = lay_out(&body_zero, NORMAL, Some(12));
+    let m15 = lay_out(&body_zero, NORMAL, Some(15));
+    assert!(find(&m12, 'F').2 > find(&m12, 'S').2);
+    assert!((find(&m15, 'F').2 - base(1000)).abs() < 2 * DOT);
+}
+
+#[test]
+fn empty_auto_width_frame_wraps_text_by_pilcrow_advance() {
+    let sect = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1000" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+    let body = format!(
+        r#"<w:p><w:pPr><w:framePr w:wrap="around" w:hAnchor="margin" w:vAnchor="margin" w:y="1"/></w:pPr></w:p><w:p><w:r><w:t>A</w:t></w:r></w:p>{sect}"#
+    );
+    let list = lay_out(&body, NORMAL, None);
+    let (_, x, _) = find(&list, 'A');
+    let margin_left = 1440 * Length::UNITS_PER_TWIP;
+    // Empty auto-width frame uses the paragraph mark (`¶`) advance plus room (> 4 pt, < 10 pt).
+    let shift = x - margin_left;
+    assert!(
+        shift > Length::from_points(4).unwrap().units()
+            && shift < Length::from_points(10).unwrap().units(),
+        "unexpected empty frame wrap shift: {shift}"
+    );
+}
+
+#[test]
+fn frame_wraps_ignore_paragraph_spacing_and_shift_narrow_hanging_first_line_before_mode_15() {
+    let sect = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1000" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+    // Narrow 20pt left frame (400 twips) beside a hanging-indent paragraph (L=1200, hanging=600,
+    // so L1 start=600 > 400 and L2 start=1200 > 400). Before mode 15, L1 shifts to edge + start
+    // (1000 twips from margin) while L2 stays at 1200 twips; from mode 15 on, neither shifts.
+    let narrow_body = format!(
+        r#"<w:p><w:pPr><w:framePr w:w="400" w:h="800" w:hRule="exact" w:wrap="around" w:hAnchor="margin" w:vAnchor="margin" w:y="1"/></w:pPr><w:r><w:t>F</w:t></w:r></w:p><w:p><w:pPr><w:ind w:left="1200" w:hanging="600"/></w:pPr><w:r><w:t>A</w:t><w:br/><w:t>B</w:t></w:r></w:p>{sect}"#
+    );
+    let m12 = dots_at_600_mode(&narrow_body, Some(12), &['A', 'B']);
+    let m15 = dots_at_600_mode(&narrow_body, Some(15), &['A', 'B']);
+    // Margin = 1440 twips = 600 dots; +1000 twips = 1017 dots; +600 twips = 850 dots; +1200 = 1100 dots.
+    assert!((m12[0].1 - 1017).abs() <= 2, "m12={m12:?}");
+    assert!((m12[1].1 - 1100).abs() <= 2, "m12={m12:?}");
+    assert!((m15[0].1 - 850).abs() <= 2, "m15={m15:?}");
+    assert!((m15[1].1 - 1100).abs() <= 2, "m15={m15:?}");
+
+    // Paragraph spaceAfter reaching down into a frame below the line must NOT wrap the line.
+    let spacing_body = format!(
+        r#"<w:p><w:pPr><w:framePr w:w="1440" w:h="400" w:hRule="exact" w:wrap="around" w:hAnchor="margin" w:vAnchor="margin" w:y="600"/></w:pPr><w:r><w:t>F</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="1200"/></w:pPr><w:r><w:t>Q</w:t></w:r></w:p>{sect}"#
+    );
+    let q = dots_at_600_mode(&spacing_body, Some(12), &['Q']);
+    assert!((q[0].1 - 600).abs() <= 1, "spaceAfter wrapped frame: {q:?}");
+}
+
+#[test]
+fn margin_anchored_header_frame_wraps_body_text_for_around_and_not_beside_but_not_none() {
+    let header_with = |wrap: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:framePr w:w="1440" w:h="400" w:hRule="exact" w:wrap="{wrap}" w:hAnchor="margin" w:vAnchor="margin" w:y="1"/></w:pPr><w:r><w:t>H</w:t></w:r></w:p><w:p><w:r><w:t>P</w:t></w:r></w:p>"#
+        )
+    };
+    let body = p("B");
+    let around =
+        testing::lay_out_with_header(&body, NORMAL, Some(15), Some(&header_with("around")));
+    let not_beside =
+        testing::lay_out_with_header(&body, NORMAL, Some(15), Some(&header_with("notBeside")));
+    let none = testing::lay_out_with_header(&body, NORMAL, Some(15), Some(&header_with("none")));
+
+    let margin_left = 1440 * Length::UNITS_PER_TWIP;
+    let (_, none_x, none_y) = find(&none, 'B');
+    let (_, around_x, around_y) = find(&around, 'B');
+    let (_, nb_x, nb_y) = find(&not_beside, 'B');
+    assert!((none_x - margin_left).abs() < DOT);
+    // `around` shifts the body line right by the 72 pt frame width on the same baseline.
+    assert!((around_x - (margin_left + 1440 * Length::UNITS_PER_TWIP)).abs() < 2 * DOT);
+    assert!((around_y - none_y).abs() < DOT);
+    // `notBeside` pushes the body line below the 20 pt (400 twip) frame at the left margin.
+    assert!((nb_x - margin_left).abs() < DOT);
+    assert!(
+        (nb_y - base(1440 + 400)).abs() <= 2,
+        "nb_y={nb_y} none_y={none_y}"
+    );
 }
 
 /// The top and the height of a box in the middle of a Letter page, beside lines 15 to 32, in
@@ -6474,4 +6579,107 @@ fn continuous_section_end_drops_trailing_page_break_before_mode_15() {
     );
     assert!(m14_two_breaks.1 > m15_lone.1);
     assert!(m14_two_col.1 < m14_lone.1);
+}
+
+fn script_justified_letter_xs(
+    jc: Option<&str>,
+    bidi: bool,
+    sz: u32,
+    text: &str,
+) -> (i64, Vec<(i64, i64)>) {
+    let profile = crate::profile::Profile::of(crate::Target::default()).unwrap();
+    let dot = profile.device().dots(1).units();
+    let target = (profile.device(), profile.quirks());
+    let jc_xml = jc.map_or(String::new(), |v| format!(r#"<w:jc w:val="{v}"/>"#));
+    let bidi_xml = if bidi { "<w:bidi/>" } else { "" };
+    let rtl_xml = if bidi { "<w:rtl/>" } else { "" };
+    let body = format!(
+        r#"<w:p><w:pPr>{bidi_xml}{jc_xml}</w:pPr><w:r><w:rPr><w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/>{rtl_xml}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#
+    );
+    let pass = testing::pass_with(&body, ("", Some(15)), None, Numbering::default(), target);
+    let mut out = Vec::new();
+    for item in pass.list.pages()[0].painted() {
+        let Painted::Glyphs(run) = item else { continue };
+        for glyph in &run.glyphs {
+            if !run.glyph_text(glyph).unwrap_or("").trim().is_empty() {
+                out.push((glyph.y.units() / DOT, glyph.x.units()));
+            }
+        }
+    }
+    (dot, out)
+}
+
+fn script_justified_span(jc: Option<&str>, bidi: bool, sz: u32, text: &str) -> (i64, i64, i64) {
+    let (dot, pts) = script_justified_letter_xs(jc, bidi, sz, text);
+    let mut xs: Vec<i64> = pts.into_iter().map(|(_, x)| x).collect();
+    xs.sort_unstable();
+    (dot, *xs.first().unwrap(), *xs.last().unwrap())
+}
+
+#[test]
+fn script_justified_last_lines_step_words_forward() {
+    // 11 pt (sz=22 -> drawn at 11.04 pt, > nominal): EdgeCheck pulls start/both lines back, while
+    // lowKashida, mediumKashida, highKashida, and thaiDistribute never pull back inside words or
+    // at word starts, producing a strictly wider span.
+    let latin = "aaaaaa aaaaaa aaaaaa aaaaaa aaaaaa aaaaaa";
+    let (dot, omit_l, omit_r) = script_justified_span(None, false, 22, latin);
+    let (_, both_l, both_r) = script_justified_span(Some("both"), false, 22, latin);
+    let (_, low_l, low_r) = script_justified_span(Some("lowKashida"), false, 22, latin);
+    assert_eq!((omit_l, omit_r), (both_l, both_r));
+    for jc in ["mediumKashida", "highKashida", "thaiDistribute"] {
+        let (_, l, r) = script_justified_span(Some(jc), false, 22, latin);
+        assert_eq!((low_l, low_r), (l, r));
+    }
+    assert!(low_r - low_l > omit_r - omit_l);
+
+    // 12.5 pt (sz=25 -> 104 ppem, drawn 52 dots < nominal 52.0833 dots per 500-unit glyph):
+    // both ordinary spaces and NBSP (U+00A0) trigger word-start forward snaps so they land on the
+    // same device dot, ahead of an uninterrupted no-space word of the same length.
+    let latin_long = "aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa";
+    let latin_nbsp = latin_long.replace(' ', "\u{00A0}");
+    let latin_joined = latin_long.replace(' ', "a");
+    let (_, _, sp_r) = script_justified_span(Some("lowKashida"), false, 25, latin_long);
+    let (_, _, nbsp_r) = script_justified_span(Some("lowKashida"), false, 25, &latin_nbsp);
+    let (_, _, joined_r) = script_justified_span(Some("lowKashida"), false, 25, &latin_joined);
+    assert!((sp_r - nbsp_r).abs() < dot, "sp={sp_r} nbsp={nbsp_r}");
+    assert!(
+        nbsp_r - joined_r >= dot * 2,
+        "nbsp={nbsp_r} joined={joined_r}"
+    );
+}
+
+#[test]
+fn script_justified_last_lines_anchor_rtl_edges() {
+    // RTL last line with trailing space keeps its rightmost letter anchored at the same edge, and
+    // an LTR paragraph with an RTL stretch keeps its visual left edge anchored at the left margin.
+    let rtl_plain = "\u{0627}\u{0628}\u{062A} \u{0627}\u{0628}\u{062A} \u{0627}\u{0628}\u{062A} \u{0627}\u{0628}\u{062A}";
+    let rtl_trail = format!("{rtl_plain} ");
+    let (dot, _, plain_r) = script_justified_span(Some("lowKashida"), true, 22, rtl_plain);
+    let (_, _, trail_r) = script_justified_span(Some("lowKashida"), true, 22, &rtl_trail);
+    assert_eq!(plain_r, trail_r);
+    let (_, ar_omit_l, ar_omit_r) = script_justified_span(None, false, 22, rtl_plain);
+    let (_, ar_low_l, ar_low_r) = script_justified_span(Some("lowKashida"), false, 22, rtl_plain);
+    assert!((ar_low_l - ar_omit_l).abs() <= dot);
+    assert!(ar_low_r >= ar_omit_r);
+}
+
+#[test]
+fn script_justified_nonlast_lines_step_words_without_edge_check() {
+    let two_line = "aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa aaaaaaaaaa";
+    let first_line_word_span = |jc: &str| {
+        let (_, pts) = script_justified_letter_xs(Some(jc), false, 22, two_line);
+        let first_y = pts.iter().map(|&(y, _)| y).min().unwrap();
+        let last_y = pts.iter().map(|&(y, _)| y).max().unwrap();
+        assert!(last_y > first_y, "expected two lines for {jc}");
+        let line1: Vec<i64> = pts
+            .into_iter()
+            .filter_map(|(y, x)| (y == first_y).then_some(x))
+            .collect();
+        line1[9] - line1[0]
+    };
+    assert!(first_line_word_span("lowKashida") > first_line_word_span("both"));
+    assert_eq!(
+        first_line_word_span("lowKashida"),
+        first_line_word_span("thaiDistribute")
+    );
 }

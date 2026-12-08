@@ -55,6 +55,56 @@ pub(crate) struct Switches {
     pub(crate) entry_fields: Option<EntryFields>,
 }
 
+impl Switches {
+    /// Returns the 0-based TOC level selected by `\t` style mapping or `\o`/`\u` outline level,
+    /// matching the library's priority (`\t` before `\o`/`\u`).
+    pub(crate) fn style_or_outline_level(
+        &self,
+        style: Option<&str>,
+        outline_level: Option<u8>,
+        styles: &crate::styles::Styles,
+    ) -> Option<u8> {
+        let by_style = style.and_then(|style_id| {
+            self.styles
+                .iter()
+                .find(|(name, _)| styles.id_of(name).eq_ignore_ascii_case(style_id))
+                .map(|(_, level)| *level)
+        });
+        let by_outline = self
+            .outline_levels
+            .as_ref()
+            .and_then(|range| outline_level.filter(|level| range.contains(level)));
+        by_style.or(by_outline)
+    }
+}
+
+/// A table-of-figures sequence selector (`\c` with caption label, or `\a` without it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SequenceTable {
+    /// Sequence identifier (normalized uppercase).
+    pub(crate) identifier: String,
+    /// Whether `\a` omits the caption label and sequence number.
+    pub(crate) omit_label: bool,
+}
+
+/// Complete parsed configuration of a Word `TOC` field instruction, shared between layout
+/// outline reading and edit-time TOC/TOF rebuild.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParsedInstruction {
+    /// Switches selecting entries for a table of contents (`\o`, `\u`, `\t`, `\f`, `\l`).
+    pub(crate) switches: Switches,
+    /// Sequence selector when `\c` or `\a` names a caption sequence.
+    pub(crate) sequence: Option<SequenceTable>,
+    /// Whether `\c` or `\a` marks this field as a table of figures (even without an identifier).
+    pub(crate) is_figures: bool,
+    /// Whether `\h` wraps each entry in an internal hyperlink.
+    pub(crate) hyperlinks: bool,
+    /// Optional 0-based inclusive range of levels whose page numbers are omitted (`\n`).
+    pub(crate) omit_page_numbers: Option<RangeInclusive<u8>>,
+    /// Optional custom separator between entry title and page number (`\p`).
+    pub(crate) separator: Option<String>,
+}
+
 /// The `TC` fields that a table of contents lists (`\f` and `\l`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EntryFields {
@@ -147,9 +197,13 @@ impl Reading {
         let at = self.open.len().checked_sub(1)?;
         let code = self.open.get(at).map(|field| field.code.clone())?;
         let kind = field_code::kind(&code)?;
-        if kind.eq_ignore_ascii_case("TOC") && self.found.is_none() && !lists_figures(&code) {
+        if kind.eq_ignore_ascii_case("TOC")
+            && self.found.is_none()
+            && let Some(parsed) = parse_instruction(&code)
+            && !parsed.is_figures
+        {
             self.found = Some(TableOfContents {
-                switches: switches(&code),
+                switches: parsed.switches,
                 ..TableOfContents::default()
             });
             self.toc_at = separated.then_some(at);
@@ -167,14 +221,24 @@ impl Reading {
 
 /// Whether the `TOC` field of the code `code` is a table of figures: it has `\c`, which lists
 /// the captions of a sequence, or `\a`, which lists them without their labels.
+#[cfg(test)]
 fn lists_figures(code: &str) -> bool {
-    field_code::words_after_kind(code).any(|word| word == "\\c" || word == "\\a")
+    parse_instruction(code).is_some_and(|parsed| parsed.is_figures)
 }
 
-/// The switches of the `TOC` field of the code `code` that select its entries, each with its
-/// argument: a quoted argument, or the next word, unless that word is a switch.
+/// The switches of the `TOC` field of the code `code` that select its entries.
+#[cfg(test)]
 fn switches(code: &str) -> Switches {
-    let mut out = Switches::default();
+    parse_instruction(code).map_or_else(Switches::default, |parsed| parsed.switches)
+}
+
+/// Parses a `TOC ...` field instruction into its switches, table-of-figures selector (`\c`/`\a`),
+/// and formatting flags (`\h`, `\n`, `\p`). Returns `None` when `code` does not begin with `TOC`.
+pub(crate) fn parse_instruction(code: &str) -> Option<ParsedInstruction> {
+    if !field_code::kind(code)?.eq_ignore_ascii_case("TOC") {
+        return None;
+    }
+    let mut out = ParsedInstruction::default();
     let mut own_levels = false;
     let mut fields: Option<EntryFields> = None;
     let mut rest = field_code::after_kind(code);
@@ -184,37 +248,88 @@ fn switches(code: &str) -> Switches {
             break;
         }
         rest = word.rest;
-        let next = field_code::quoted_argument(rest);
-        let argument = (!next.text.is_empty() && !next.text.starts_with('\\')).then_some(next);
-        let mut take = || {
-            argument.map(|argument| {
-                rest = argument.rest;
-                argument.text
-            })
+        let Some(flag) = switch_flag(word.text) else {
+            continue;
         };
-        match word.text {
-            "\\o" => out.outline_levels = Some(take().and_then(levels).unwrap_or(ALL_LEVELS)),
-            "\\u" => own_levels = true,
-            "\\t" => out.styles = take().map_or_default(style_levels),
-            "\\f" => {
-                let identifier = take().map(str::to_owned);
-                fields.get_or_insert(ANY_ENTRY_FIELDS).identifier = identifier;
-            }
-            "\\l" => {
-                let range = take().and_then(levels).unwrap_or(ALL_LEVELS);
-                fields.get_or_insert(ANY_ENTRY_FIELDS).levels = range;
-            }
-            _ => {}
+        apply_switch(flag, &mut rest, &mut out, &mut own_levels, &mut fields);
+    }
+    if !out.is_figures {
+        if own_levels {
+            out.switches.outline_levels.get_or_insert(ALL_LEVELS);
+        }
+        out.switches.entry_fields = fields;
+        if out.switches.outline_levels.is_none()
+            && out.switches.styles.is_empty()
+            && out.switches.entry_fields.is_none()
+        {
+            out.switches.outline_levels = Some(ALL_LEVELS);
         }
     }
-    if own_levels {
-        out.outline_levels.get_or_insert(ALL_LEVELS);
+    Some(out)
+}
+
+fn switch_flag(word: &str) -> Option<char> {
+    let mut chars = word.strip_prefix('\\')?.chars();
+    let flag = chars.next()?;
+    chars.next().is_none().then(|| flag.to_ascii_lowercase())
+}
+
+fn take_switch_arg<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let next = field_code::quoted_argument(rest);
+    if !next.text.is_empty() && !next.text.starts_with('\\') {
+        *rest = next.rest;
+        Some(next.text)
+    } else {
+        None
     }
-    out.entry_fields = fields;
-    if out.outline_levels.is_none() && out.styles.is_empty() && out.entry_fields.is_none() {
-        out.outline_levels = Some(ALL_LEVELS);
+}
+
+fn apply_switch(
+    flag: char,
+    rest: &mut &str,
+    out: &mut ParsedInstruction,
+    own_levels: &mut bool,
+    fields: &mut Option<EntryFields>,
+) {
+    match flag {
+        'o' => {
+            out.switches.outline_levels =
+                Some(take_switch_arg(rest).and_then(levels).unwrap_or(ALL_LEVELS));
+        }
+        'u' => *own_levels = true,
+        't' => out.switches.styles = take_switch_arg(rest).map_or_default(style_levels),
+        'f' => {
+            let identifier = take_switch_arg(rest).map(str::to_owned);
+            fields.get_or_insert(ANY_ENTRY_FIELDS).identifier = identifier;
+        }
+        'l' => {
+            let range = take_switch_arg(rest).and_then(levels).unwrap_or(ALL_LEVELS);
+            fields.get_or_insert(ANY_ENTRY_FIELDS).levels = range;
+        }
+        'c' | 'a' => {
+            out.is_figures = true;
+            if let Some(arg) = take_switch_arg(rest).filter(|arg| !arg.is_empty()) {
+                out.sequence = Some(SequenceTable {
+                    identifier: arg.to_ascii_uppercase(),
+                    omit_label: flag == 'a',
+                });
+            }
+        }
+        'h' => out.hyperlinks = true,
+        'n' => {
+            let range = take_switch_arg(rest).and_then(levels).unwrap_or(ALL_LEVELS);
+            out.omit_page_numbers = Some(range);
+        }
+        'p' => {
+            if let Some(arg) = take_switch_arg(rest) {
+                out.separator = Some(arg.to_owned());
+            }
+        }
+        'b' | 'd' | 's' => {
+            let _ = take_switch_arg(rest);
+        }
+        _ => {}
     }
-    out
 }
 
 /// The levels from 0 of a range of levels from 1 such as `1-3`, or of one level such as `2`;
@@ -252,7 +367,7 @@ fn style_levels(argument: &str) -> Vec<(String, u8)> {
 
 /// The `TC` field of the code `code` in the paragraph `paragraph`, with its `\l` level and its
 /// `\f` identifier.
-fn entry_field(code: &str, paragraph: ParagraphId) -> EntryField {
+pub(crate) fn entry_field(code: &str, paragraph: ParagraphId) -> EntryField {
     let mut field = EntryField {
         paragraph,
         level: 0,
@@ -276,6 +391,16 @@ fn entry_field(code: &str, paragraph: ParagraphId) -> EntryField {
         }
     }
     field
+}
+
+/// The entry text argument of a `TC "text" ...` field, if non-empty.
+pub(crate) fn entry_field_text(code: &str) -> Option<String> {
+    if !field_code::kind(code)?.eq_ignore_ascii_case("TC") {
+        return None;
+    }
+    let arg = field_code::quoted_argument(field_code::after_kind(code));
+    let trimmed = arg.text.trim();
+    (!trimmed.is_empty() && !trimmed.starts_with('\\')).then(|| trimmed.to_owned())
 }
 
 /// The bookmark that a field of the code `code` links to: the bookmark of a `PAGEREF` field,

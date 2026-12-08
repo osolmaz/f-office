@@ -204,6 +204,7 @@ impl OutputMark {
             // Changed only when a page starts, as `Layout::mark` says, or when the body's
             // layout ends.
             page_infos: _,
+            page_numbers: _,
             body_areas: _,
             // A record that the end of the pass compares with the footnotes of each page; an
             // entry of a trial counts as one of the layout that it gives.
@@ -218,6 +219,7 @@ impl OutputMark {
             // A count that only numbers story parts, so a number that a trial took stays taken,
             // and the current part, set around the endnotes as `endnote` is.
             story_parts: _,
+            story_frame_wraps: _,
         } = output;
         Self {
             pages: pages.len(),

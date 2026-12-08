@@ -11,6 +11,7 @@ use f_office_units::{Edges, Length};
 
 use super::LabelLines;
 use super::legend::{KeyFill, Keys};
+use super::wrap::{WrapOutcome, WrapRules, wrap_text};
 use crate::chart::{
     BarStacking, ChartGroup, Columns, DataTable, LabelFormat, LegendPlace, PlotPlace, Series,
 };
@@ -18,7 +19,7 @@ use crate::layout::Layout;
 use crate::params::{
     CHART_DATA_TABLE_KEY_OFFSET, CHART_DATA_TABLE_LEFT, CHART_DATA_TABLE_MID_SHIFT,
     CHART_DATA_TABLE_NO_KEY_LEFT, CHART_DATA_TABLE_ROW_PAD, CHART_DATA_TABLE_STUB_RIGHT,
-    CHART_LEGEND_KEY,
+    CHART_LEGEND_KEY, TEXT_BOX_INSETS,
 };
 use crate::props::RunProps;
 
@@ -57,14 +58,24 @@ struct RowPaintContext<'a> {
 
 impl Layout<'_> {
     /// Measures the row heights, key area, and series-name stub width of `table`.
+    ///
+    /// When `span` (`(plot.left, plot.right)`) is given, category headers are wrapped to each
+    /// category band less its horizontal inset and [`DataTableMetrics::header_height`] grows by
+    /// one line height for each wrapped line beyond the first.
     pub(super) fn data_table_metrics(
         &mut self,
         chart: &Columns,
         table: &DataTable,
+        span: Option<(Length, Length)>,
     ) -> Option<DataTableMetrics> {
         let props = data_table_props(table);
         let lines = self.lines_of(&props)?;
-        let header_height = lines.band();
+        let max_lines = match span {
+            Some(span) => self.data_table_header_lines(chart, &props, span)?,
+            None => 1,
+        };
+        let extra = i64::try_from(max_lines.saturating_sub(1)).ok()?;
+        let header_height = lines.band() + lines.line.checked_mul(extra)?;
         let row_height = lines.line + CHART_DATA_TABLE_ROW_PAD;
         let series_count = i64::try_from(chart.series.len()).ok()?;
         let total_height = header_height + row_height.checked_mul(series_count)?;
@@ -107,7 +118,7 @@ impl Layout<'_> {
         plot: Edges<Length>,
         frame: Edges<Length>,
     ) -> Option<Vec<Item>> {
-        let metrics = self.data_table_metrics(chart, table)?;
+        let metrics = self.data_table_metrics(chart, table, Some((plot.left, plot.right)))?;
         let is_3d = matches!(chart.group, ChartGroup::Columns3D { .. });
         let stub_left = if !is_3d && chart.plot_place == PlotPlace::Automatic {
             let left_legend = if !chart.legend_overlay && chart.legend == Some(LegendPlace::Left) {
@@ -199,7 +210,45 @@ impl Layout<'_> {
         items.extend(self.chart_upright(border, (plot.bottom, table_bottom), plot.right));
     }
 
-    /// Appends centered category names along the header row of `table`.
+    /// Maximum wrapped line count (at least 1) across all category headers of `chart` in `span`.
+    fn data_table_header_lines(
+        &mut self,
+        chart: &Columns,
+        props: &RunProps,
+        span: (Length, Length),
+    ) -> Option<usize> {
+        let limit = data_table_header_limit(chart, span)?;
+        let mut max_lines = 1;
+        for cat in 0..chart.categories {
+            let wrapped = self.wrap_data_table_header(chart, props, limit, cat)?;
+            max_lines = max_lines.max(wrapped.len());
+        }
+        Some(max_lines)
+    }
+
+    /// Wraps category `cat`'s header text into lines fitting within `limit`.
+    fn wrap_data_table_header(
+        &mut self,
+        chart: &Columns,
+        props: &RunProps,
+        limit: Length,
+        cat: usize,
+    ) -> Option<Vec<String>> {
+        let text = category_header_text(chart, cat);
+        if text.is_empty() {
+            return Some(Vec::new());
+        }
+        let WrapOutcome::Lines(wrapped) =
+            wrap_text(&text, limit, WrapRules::DATA_TABLE_HEADER, |s| {
+                self.chart_text(props, s).map(|shaped| shaped.width())
+            })?
+        else {
+            return None;
+        };
+        Some(wrapped.lines)
+    }
+
+    /// Appends centered (and wrapped when needed) category names along the header row of `table`.
     fn push_data_table_header(
         &mut self,
         chart: &Columns,
@@ -214,22 +263,46 @@ impl Layout<'_> {
         }
         let props = data_table_props(table);
         let color = self.label_color(table.text_fill.as_ref());
-        let baseline = if matches!(chart.group, ChartGroup::Columns3D { .. }) {
-            plot.bottom + metrics.lines.top + metrics.lines.top_part()
-        } else {
-            plot.bottom
-                + metrics.header_height.div_toward_zero(2)
-                + metrics.lines.value_baseline()?
-        };
+        let span = (plot.left, plot.right);
+        let limit = data_table_header_limit(chart, span)?;
+        let is_3d = matches!(chart.group, ChartGroup::Columns3D { .. });
+        let value_baseline = metrics.lines.value_baseline()?;
         for cat in 0..chart.categories {
-            let text = category_header_text(chart, cat);
-            if text.is_empty() {
+            let wrapped = self.wrap_data_table_header(chart, &props, limit, cat)?;
+            if wrapped.is_empty() {
                 continue;
             }
-            let shaped = self.chart_text(&props, &text)?;
+            let first_baseline =
+                header_first_baseline(is_3d, plot.bottom, metrics, value_baseline, wrapped.len())?;
+            let center = band_center(span, count, cat)?;
+            self.push_header_lines(
+                &props,
+                color,
+                &wrapped,
+                (center, first_baseline, metrics.lines.line),
+                items,
+            )?;
+        }
+        Some(())
+    }
+
+    /// Appends each non-empty wrapped line of one data-table category header centered on `center`.
+    fn push_header_lines(
+        &mut self,
+        props: &RunProps,
+        color: Rgb,
+        lines: &[String],
+        (center, first_baseline, line_step): (Length, Length, Length),
+        items: &mut Vec<Item>,
+    ) -> Option<()> {
+        for (idx, line) in lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let shaped = self.chart_text(props, line)?;
             let half_width = shaped.width().div_toward_zero(2);
-            let center = band_center((plot.left, plot.right), count, cat)?;
-            shaped.push_items(center - half_width, baseline, color, items)?;
+            let step = line_step.checked_mul(i64::try_from(idx).ok()?)?;
+            shaped.push_items(center - half_width, first_baseline + step, color, items)?;
         }
         Some(())
     }
@@ -329,6 +402,45 @@ impl Layout<'_> {
         }
         Some(())
     }
+}
+
+/// Maximum line width available for wrapping one category header in `span`.
+///
+/// Automatic 2-D data tables inset each band by [`CHART_DATA_TABLE_STUB_RIGHT`]; manual-layout
+/// 2-D and 3-D data tables use the DrawingML text-box horizontal inset [`TEXT_BOX_INSETS`].
+fn data_table_header_limit(chart: &Columns, (left, right): (Length, Length)) -> Option<Length> {
+    let count = i64::try_from(chart.categories).ok()?;
+    if count <= 0 {
+        return Some(Length::ZERO);
+    }
+    let band = (right - left).div_toward_zero(count);
+    let is_3d = matches!(chart.group, ChartGroup::Columns3D { .. });
+    let inset = if !is_3d && chart.plot_place == PlotPlace::Automatic {
+        CHART_DATA_TABLE_STUB_RIGHT
+    } else {
+        TEXT_BOX_INSETS.0
+    };
+    Some((band - inset).max(Length::ZERO))
+}
+
+/// First-line baseline of a `line_count`-line category header inside the header row: top-aligned
+/// on 3-D column charts and vertically centered within [`DataTableMetrics::header_height`] on 2-D
+/// charts.
+fn header_first_baseline(
+    is_3d: bool,
+    top: Length,
+    metrics: &DataTableMetrics,
+    value_baseline: Length,
+    line_count: usize,
+) -> Option<Length> {
+    if is_3d {
+        return Some(top + metrics.lines.top + metrics.lines.top_part());
+    }
+    let extra = metrics
+        .lines
+        .line
+        .checked_mul(i64::try_from(line_count.saturating_sub(1)).ok()?)?;
+    Some(top + (metrics.header_height - extra).div_toward_zero(2) + value_baseline)
 }
 
 /// Center x coordinate of category `cat` (`0..count`) across `(left, right)`.

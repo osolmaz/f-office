@@ -1,0 +1,76 @@
+{
+  "name": "@f-office/convert",
+  "version": "0.5.2",
+  "description": "Headless in-browser batch Word (DOCX, DOTX, DOCM) to PDF converter backed by @f-office/core WebAssembly in Web Workers, with streaming ZIP download, Cache Storage font caching, and typed error classification.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.20.0",
+  "sideEffects": [
+    "./dist/worker.js"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/osolmaz/f-office.git",
+    "directory": "packages/convert"
+  },
+  "homepage": "https://f-office.org",
+  "bugs": "https://github.com/osolmaz/f-office/issues",
+  "keywords": [
+    "docx",
+    "word",
+    "pdf",
+    "convert",
+    "batch",
+    "zip",
+    "wasm",
+    "webassembly",
+    "office"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dependencies": {
+    "@f-office/core": "^0.5.2",
+    "client-zip": "2.6.0",
+    "zod": "^4.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --check .",
+    "test": "vitest run",
+    "coverage": "vitest run --coverage",
+    "e2e": "node scripts/e2e.mjs",
+    "check": "pnpm format && pnpm lint && pnpm typecheck && pnpm build && pnpm test && pnpm coverage"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "22.20.5",
+    "@vitest/coverage-v8": "5.0.5",
+    "eslint": "10.13.0",
+    "globals": "17.13.0",
+    "happy-dom": "21.0.4",
+    "prettier": "3.9.10",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.72.0",
+    "vite": "8.3.5",
+    "vitest": "5.0.5"
+  }
+}

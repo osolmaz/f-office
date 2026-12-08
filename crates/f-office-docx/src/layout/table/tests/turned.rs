@@ -645,3 +645,142 @@ fn turns_rl_cells_as_tbrl_without_expanding_row_height() {
         find(&lay_out(&plain, NORMAL, None), 'z').2
     );
 }
+
+struct VertFont {
+    voy: Option<i16>,
+    synthetic_bold: bool,
+}
+
+impl crate::Fonts for VertFont {
+    fn face(
+        &self,
+        _family: &f_office_fonts::FamilyName,
+        bold: bool,
+        _italic: bool,
+    ) -> Option<crate::ChosenFace> {
+        Some(crate::ChosenFace {
+            font: f_office_fonts::FontId::from_index(1),
+            metrics: crate::FaceMetrics {
+                units_per_em: 256,
+                hhea_ascender: 270,
+                hhea_descender: -64,
+                hhea_line_gap: 0,
+                descent: 64,
+                underline_position: -25,
+                underline_thickness: 12,
+                strikeout_position: 64,
+                strikeout_thickness: 12,
+                superscript_offset: 0,
+                subscript_offset: 0,
+                superscript_size: 0,
+                subscript_size: 0,
+                line_top: 270,
+                script_top: 270,
+                east_asian: true,
+                average_width: 128,
+                target_units_per_em: None,
+            },
+            stands_in: false,
+            synthetic_bold: bold && self.synthetic_bold,
+            synthetic_italic: false,
+        })
+    }
+    fn glyph(&self, _font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+        Some(u32::from(ch))
+    }
+    fn advance(&self, _font: f_office_fonts::FontId, _glyph: u32) -> Option<u16> {
+        Some(256)
+    }
+    fn vertical_origin_y(&self, _font: f_office_fonts::FontId, _glyph: u32) -> Option<i16> {
+        self.voy
+    }
+}
+
+#[test]
+fn upright_east_asian_uses_vertical_origin_y_and_turned_synthetic_bold_rules() {
+    use crate::testing::WordParts;
+
+    let doc = |bold: bool| {
+        let b = if bold { "<w:b/>" } else { "" };
+        let body = format!(
+            concat!(
+                r#"<w:tbl><w:tblPr><w:tblW w:w="1000" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#,
+                r#"<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#,
+                r#"</w:tblPr><w:tblGrid><w:gridCol w:w="1000"/></w:tblGrid>"#,
+                r#"<w:tr><w:trPr><w:trHeight w:val="3600" w:hRule="exact"/></w:trPr>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="1000" w:type="dxa"/><w:textDirection w:val="tbRlV"/></w:tcPr>"#,
+                r#"<w:p><w:r><w:rPr>{b}<w:sz w:val="24"/></w:rPr><w:t>项目</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            ),
+            b = b,
+        );
+        let bytes = crate::testing::docx(&body).plain_styles().zip().unwrap();
+        f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap()
+    };
+    let opts = crate::Options::default();
+    let arts = crate::ArtPictures::new();
+
+    let with_win = crate::layout(
+        &doc(false),
+        (
+            &VertFont {
+                voy: None,
+                synthetic_bold: false,
+            },
+            &arts,
+        ),
+        &opts,
+    )
+    .unwrap()
+    .value;
+    let with_voy = crate::layout(
+        &doc(false),
+        (
+            &VertFont {
+                voy: Some(220),
+                synthetic_bold: false,
+            },
+            &arts,
+        ),
+        &opts,
+    )
+    .unwrap()
+    .value;
+    let with_bold = crate::layout(
+        &doc(true),
+        (
+            &VertFont {
+                voy: Some(220),
+                synthetic_bold: true,
+            },
+            &arts,
+        ),
+        &opts,
+    )
+    .unwrap()
+    .value;
+
+    let ys = |list: &f_office_paint::DisplayList| -> (i64, i64) {
+        let mut out = Vec::new();
+        for item in list.pages()[0].items() {
+            if let f_office_paint::Item::Glyphs(run) = item {
+                for g in &run.glyphs {
+                    out.push(g.y.units());
+                }
+            }
+        }
+        (out[0], out[1])
+    };
+    let (w0, w1) = ys(&with_win);
+    let (v0, v1) = ys(&with_voy);
+    let (b0, b1) = ys(&with_bold);
+
+    // 1. vertical_origin_y (220/256) moves the upright glyph up from win_ascent (270/256) by
+    //    (270 - 220)/256 * 12 pt = 2.34375 pt while keeping the 12 pt step intact.
+    assert!(w0 - v0 > 2 * 25_400 && w0 - v0 < 3 * 25_400);
+    assert_eq!(w1 - w0, v1 - v0);
+
+    // 2. Turned synthetic bold shifts upright vertical origin down by size/51 (~0.235 pt) and
+    //    shrinks the per-glyph step from 12.00 pt to 12 * (257/256) * (50/51) (~11.81 pt).
+    assert!(b0 > v0 && b0 - v0 < 25_400 / 2);
+    assert!(b1 - b0 < v1 - v0);
+}

@@ -187,6 +187,7 @@ fn reads_a_line_chart_with_its_lines_width_and_the_colors_of_its_lines() {
             looks: vec![plain.clone(), plain],
             stacking: super::BarStacking::Clustered,
             extras: None,
+            secondary: None,
         }
     );
     assert_eq!(columns.series.len(), 2);
@@ -1652,6 +1653,7 @@ fn reads_the_names_layout_and_scale_of_a_drawn_chart() {
         min: Decimal::parse("-2"),
         max: None,
         major_unit: Decimal::parse("0.5"),
+        minor_unit: None,
     };
     assert_eq!(
         (columns.plot_place, columns.scale),
@@ -2146,6 +2148,7 @@ fn reads_a_scatter_chart_with_its_x_values_where_the_target_draws_it() {
             min: Some(Decimal::parse("2").unwrap()),
             max: Some(Decimal::parse("12").unwrap()),
             major_unit: Some(Decimal::parse("2.5").unwrap()),
+            minor_unit: None,
         }
     );
 }
@@ -2193,7 +2196,7 @@ fn leaves_out_a_scatter_chart_of_a_form_that_its_rules_do_not_draw() {
         ),
         (
             x_axis,
-            format!("{x_axis}<c:majorGridlines/>"),
+            format!("{x_axis}<c:minorGridlines/>"),
             ChartReason::XGridlines,
         ),
         (
@@ -3073,7 +3076,15 @@ fn reads_a_pie_with_the_fill_of_each_point() {
     assert_eq!(fills.len(), 3);
     assert_ne!(fills[0], fills[1]);
     assert_eq!(fills[1], fills[2]);
-    assert_eq!(Some(&fills[0]), found.columns.series[0].fill.color());
+    assert_eq!(
+        Some(&fills[0]),
+        found.columns.series[0]
+            .fill
+            .color()
+            .cloned()
+            .map(super::SliceFill::Color)
+            .as_ref()
+    );
 }
 
 #[test]
@@ -3370,7 +3381,12 @@ fn gives_the_slices_without_fills_the_style_colors_where_the_target_draws_the_st
         &bare_pie(3, r#"<c:varyColors val="1"/>"#, ""),
         ChartStyleLook::StyleTwo,
     );
-    assert_eq!(varied, Ok(accents.map(DrawColor::scheme).to_vec()));
+    assert_eq!(
+        varied,
+        Ok(accents
+            .map(|slot| super::SliceFill::Color(DrawColor::scheme(slot)))
+            .to_vec())
+    );
     // Varied colors when the group does not write them, the series' color when it writes off.
     assert_eq!(read(&bare_pie(3, "", ""), ChartStyleLook::StyleTwo), varied);
     assert_eq!(
@@ -3378,13 +3394,18 @@ fn gives_the_slices_without_fills_the_style_colors_where_the_target_draws_the_st
             &bare_pie(3, r#"<c:varyColors val="0"/>"#, ""),
             ChartStyleLook::StyleTwo
         ),
-        Ok(vec![DrawColor::scheme(SchemeSlot::Accent1); 3])
+        Ok(vec![
+            super::SliceFill::Color(DrawColor::scheme(
+                SchemeSlot::Accent1
+            ));
+            3
+        ])
     );
     // Six points use the first tier of the 2-cycle ramp (shade 76%).
     let six = read(&bare_pie(6, "", ""), ChartStyleLook::StyleTwo).unwrap();
     assert_eq!(
         six[5],
-        DrawColor::scheme(SchemeSlot::Accent6).shaded(76_000)
+        super::SliceFill::Color(DrawColor::scheme(SchemeSlot::Accent6).shaded(76_000))
     );
     // Not without the style look, nor for a point that names another fill.
     assert_eq!(
@@ -6437,4 +6458,603 @@ fn reads_rotated_data_label_turns_and_point_inheritance() {
     for (series_body, point_body, expected) in cases {
         assert_eq!(read_turn(series_body, point_body), expected);
     }
+}
+
+#[test]
+fn reads_num_lit_values_and_format_codes_for_columns_and_scatter() {
+    use crate::quirks::{ChartLabelFormats, ChartScatter};
+
+    let separators = crate::NumberSeparators::new('.', ',').unwrap();
+    let col_xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:autoTitleDeleted val="1"/><c:plotArea><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Rev</c:v></c:tx><c:spPr><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></c:spPr><c:dLbls><c:dLblPos val="outEnd"/><c:showVal val="1"/></c:dLbls><c:cat><c:strLit><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:formatCode>0.0</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>12.5</c:v></c:pt><c:pt idx="1" formatCode="0.00"><c:v>24</c:v></c:pt></c:numLit></c:val></c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart><c:catAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling/><c:delete val="0"/><c:axPos val="l"/><c:numFmt formatCode="0.0" sourceLinked="1"/><c:crossAx val="1"/></c:valAx></c:plotArea></c:chart></c:chartSpace>"#;
+    let col_doc = parse(col_xml);
+    let col_part = super::read(
+        &mut PartReader::new(&col_doc),
+        col_doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_label_formats(ChartLabelFormats::Codes, Some(separators)),
+    )
+    .expect("column chart with c:numLit should read");
+    assert_eq!(col_part.columns.series[0].values.len(), 2);
+    assert!(col_part.columns.value_format.is_some());
+    let SeriesLabels::Values(lbl) = &col_part.columns.series[0].labels else {
+        panic!("expected series value labels");
+    };
+    assert_eq!(lbl.point_formats.len(), 1);
+    assert_eq!(lbl.point_formats[0].0, 1);
+
+    let scatter_xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:autoTitleDeleted val="1"/><c:plotArea><c:scatterChart><c:scatterStyle val="lineMarker"/><c:varyColors val="0"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Pt</c:v></c:tx><c:spPr><a:ln w="28575" cap="rnd"><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill><a:round/></a:ln></c:spPr><c:marker><c:symbol val="none"/></c:marker><c:xVal><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>1.5</c:v></c:pt><c:pt idx="1"><c:v>3.5</c:v></c:pt></c:numLit></c:xVal><c:yVal><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>-0.2</c:v></c:pt><c:pt idx="1"><c:v>0.4</c:v></c:pt></c:numLit></c:yVal></c:ser><c:axId val="1"/><c:axId val="2"/></c:scatterChart><c:valAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:valAx><c:valAx><c:axId val="2"/><c:scaling/><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx></c:plotArea></c:chart></c:chartSpace>"#;
+    let sc_doc = parse(scatter_xml);
+    let sc_part = super::read(
+        &mut PartReader::new(&sc_doc),
+        sc_doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_scatter(ChartScatter::Drawn),
+    )
+    .expect("scatter chart with c:numLit should read");
+    assert_eq!(sc_part.columns.series[0].values.len(), 2);
+}
+
+#[test]
+fn reads_scatter_x_major_gridlines_explicit_and_bare() {
+    use crate::quirks::{ChartScatter, ChartStyleLook};
+
+    let x_axis = r#"<c:axPos val="b"/>"#;
+    let explicit = scatter_chart().replacen(
+        x_axis,
+        &format!(
+            r#"{x_axis}<c:majorGridlines><c:spPr><a:ln w="19050"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>"#
+        ),
+        1,
+    );
+    let doc = parse(&explicit);
+    let part = super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_scatter(ChartScatter::Drawn)
+            .with_style_look(ChartStyleLook::StyleTwo),
+    )
+    .expect("explicit scatter x-axis major gridlines should read");
+    assert!(part.columns.x_gridlines.is_some());
+
+    let bare = scatter_chart()
+        .replacen("<c:chart>", r#"<c:style val="2"/><c:chart>"#, 1)
+        .replacen(x_axis, &format!("{x_axis}<c:majorGridlines/>"), 1);
+    let bare_doc = parse(&bare);
+    let bare_part = super::read(
+        &mut PartReader::new(&bare_doc),
+        bare_doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_scatter(ChartScatter::Drawn)
+            .with_style_look(ChartStyleLook::StyleTwo),
+    )
+    .expect("bare scatter x-axis major gridlines under style 2 should read");
+    let expected_bare = f_office_drawingml::shape::ShapeLook::in_line_style(
+        f_office_drawingml::shape::Geometry::Line,
+        None,
+        (
+            f_office_drawingml::color::DrawColor::scheme(
+                f_office_drawingml::color::SchemeSlot::Dark1,
+            )
+            .tinted(crate::params::CHART_STYLE_LINE_TINT),
+            1,
+        ),
+    );
+    assert_eq!(bare_part.columns.x_gridlines, Some(expected_bare));
+}
+
+fn read_axis_text_columns(
+    space_rpr: &str,
+    cat_rpr: &str,
+    val_rpr: &str,
+    val_del: &str,
+) -> super::Columns {
+    let xml = format!(
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:autoTitleDeleted val="1"/><c:plotArea><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>S1</c:v></c:tx><c:spPr><a:solidFill><a:srgbClr val="4472C4"/></a:solidFill></c:spPr><c:cat><c:strLit><c:ptCount val="2"/><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:ptCount val="2"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numLit></c:val></c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart><c:catAx><c:axId val="1"/><c:scaling/><c:delete val="0"/><c:axPos val="b"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr>{cat_rpr}</a:pPr><a:endParaRPr/></a:p></c:txPr><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling/><c:delete val="{val_del}"/><c:axPos val="l"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr>{val_rpr}</a:pPr><a:endParaRPr/></a:p></c:txPr><c:crossAx val="1"/></c:valAx></c:plotArea></c:chart><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr{space_rpr}/></a:pPr><a:endParaRPr/></a:p></c:txPr></c:chartSpace>"#
+    );
+    let doc = parse(&xml);
+    super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_deleted_axis(crate::quirks::ChartDeletedAxis::PlotRoom),
+    )
+    .expect("chart with axis text properties should read")
+    .columns
+}
+
+#[test]
+fn reads_independent_category_and_value_axis_fonts() {
+    use crate::props::FontRef;
+
+    let read_fonts = |cat_font: &str, val_font: &str, val_del: &str| {
+        let cols = read_axis_text_columns(
+            "",
+            &format!(r#"<a:defRPr sz="900"><a:latin typeface="{cat_font}"/></a:defRPr>"#),
+            &format!(r#"<a:defRPr sz="900"><a:latin typeface="{val_font}"/></a:defRPr>"#),
+            val_del,
+        );
+        (cols.font, cols.category_font)
+    };
+    assert_eq!(
+        read_fonts("Arial", "Calibri", "0"),
+        (
+            FontRef::Name("Calibri".into()),
+            Some(FontRef::Name("Arial".into())),
+        )
+    );
+    assert_eq!(
+        read_fonts("Calibri", "Calibri", "0"),
+        (FontRef::Name("Calibri".into()), None)
+    );
+    assert_eq!(
+        read_fonts("Arial", "Calibri", "1"),
+        (FontRef::Name("Arial".into()), None)
+    );
+}
+
+#[test]
+fn reads_axis_bold_italic_and_chart_space_inheritance() {
+    use super::{AxisStyles, AxisTextStyle};
+
+    let read_styles = |space_rpr: &str, cat_attr: &str, val_attr: &str| {
+        read_axis_text_columns(
+            space_rpr,
+            &format!(r#"<a:defRPr sz="900"{cat_attr}/>"#),
+            &format!(r#"<a:defRPr sz="900"{val_attr}/>"#),
+            "0",
+        )
+        .axis_styles
+    };
+    assert_eq!(
+        read_styles("", r#" b="1""#, r#" i="1""#),
+        AxisStyles {
+            category: AxisTextStyle {
+                bold: true,
+                italic: false,
+            },
+            value: AxisTextStyle {
+                bold: false,
+                italic: true,
+            },
+        }
+    );
+    assert_eq!(
+        read_styles(r#" b="1""#, "", r#" b="0""#),
+        AxisStyles {
+            category: AxisTextStyle {
+                bold: true,
+                italic: false,
+            },
+            value: AxisTextStyle {
+                bold: false,
+                italic: false,
+            },
+        }
+    );
+}
+
+#[test]
+fn reads_markers_only_scatter_and_line_with_bare_or_omitted_marker() {
+    use crate::quirks::{ChartMarkerLooks, ChartScatter, ChartStyleLook};
+    use f_office_drawingml::color::{DrawColor, SchemeSlot};
+
+    let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_scatter(ChartScatter::Drawn)
+        .with_style_look(ChartStyleLook::StyleTwo)
+        .with_marker_looks(ChartMarkerLooks::StyleParts);
+    let expected = SeriesFill::Color(DrawColor::scheme(SchemeSlot::Accent1));
+    let old = r#"<c:spPr><a:ln w="28575" cap="rnd"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill><a:round/></a:ln></c:spPr><c:marker><c:symbol val="none"/></c:marker>"#;
+    let base = scatter_chart()
+        .replacen("<c:chart>", r#"<c:style val="2"/><c:chart>"#, 1)
+        .replacen(
+            old,
+            r#"<c:spPr><a:ln w="19050" cap="rnd"><a:noFill/></a:ln></c:spPr>{MARKER}"#,
+            1,
+        );
+
+    for marker in [
+        r#"<c:marker><c:symbol val="circle"/><c:size val="5"/></c:marker>"#,
+        "",
+    ] {
+        let xml = base.replace("{MARKER}", marker);
+        let doc = parse(&xml);
+        let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+            .expect("markers-only scatter with bare/omitted marker should read");
+        assert_eq!(part.columns.series[0].fill, expected);
+    }
+}
+
+#[test]
+fn reads_cat_ax_major_gridlines_for_2d_charts() {
+    use crate::quirks::ChartStyleLook;
+
+    let xml = default_chart("b", TITLE)
+        .replacen("<c:chart>", r#"<c:style val="2"/><c:chart>"#, 1)
+        .replacen("<c:catAx>", "<c:catAx><c:majorGridlines/>", 1);
+    let doc = parse(&xml);
+    let styled = super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_style_look(ChartStyleLook::StyleTwo),
+    )
+    .expect("column chart with catAx majorGridlines should read under StyleTwo");
+    assert!(styled.columns.x_gridlines.is_some());
+
+    let default_rules = super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::DefaultChart),
+    )
+    .expect("column chart with catAx majorGridlines should still read on DefaultChart");
+    assert!(default_rules.columns.x_gridlines.is_none());
+}
+
+#[test]
+fn reads_cat_ax_max_min_reversed_under_style_two() {
+    use crate::quirks::ChartStyleLook;
+
+    let xml = default_chart("b", TITLE).replacen(
+        "<c:catAx>",
+        r#"<c:catAx><c:scaling><c:orientation val="maxMin"/></c:scaling>"#,
+        1,
+    );
+    let doc = parse(&xml);
+    let styled = super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_style_look(ChartStyleLook::StyleTwo),
+    )
+    .expect("column chart with catAx maxMin should read under StyleTwo");
+    assert!(styled.columns.axis_forms.is_reversed());
+
+    let default_rules = super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::DefaultChart),
+    )
+    .expect("column chart with catAx maxMin should still read on DefaultChart");
+    assert!(!default_rules.columns.axis_forms.is_reversed());
+}
+
+#[test]
+fn reads_val_and_scatter_minor_gridlines_with_minor_unit() {
+    use crate::quirks::{ChartScatter, ChartStyleLook};
+
+    let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_scatter(ChartScatter::Drawn)
+        .with_style_look(ChartStyleLook::StyleTwo);
+    let col_xml = default_chart("b", TITLE)
+        .replacen("<c:chart>", r#"<c:style val="2"/><c:chart>"#, 1)
+        .replacen(
+            "<c:valAx>",
+            r#"<c:valAx><c:minorGridlines/><c:minorUnit val="0.25"/>"#,
+            1,
+        );
+    let col_doc = parse(&col_xml);
+    let col = super::read(
+        &mut PartReader::new(&col_doc),
+        col_doc.root().unwrap(),
+        rules,
+    )
+    .expect("column chart with valAx minorGridlines and minorUnit should read");
+    assert!(col.columns.minor_gridlines.is_some());
+    assert_eq!(col.columns.scale.minor_unit, Decimal::parse("0.25"));
+
+    let scat_xml = scatter_chart()
+        .replacen("<c:chart>", r#"<c:style val="2"/><c:chart>"#, 1)
+        .replacen(
+            r#"<c:axPos val="b"/>"#,
+            r#"<c:axPos val="b"/><c:minorGridlines/><c:minorUnit val="0.5"/>"#,
+            1,
+        );
+    let scat_doc = parse(&scat_xml);
+    let scat = super::read(
+        &mut PartReader::new(&scat_doc),
+        scat_doc.root().unwrap(),
+        rules,
+    )
+    .expect("scatter chart with x-axis minorGridlines should read under StyleTwo");
+    assert!(scat.columns.x_minor_gridlines.is_some());
+    assert!(matches!(
+        scat.columns.group,
+        ChartGroup::Scatter { x_scale, .. } if x_scale.minor_unit == Decimal::parse("0.5")
+    ));
+}
+
+#[test]
+fn reads_series_error_bars_under_style_two() {
+    use crate::chart::{ErrorBarType, ErrorBarValue};
+    use crate::quirks::ChartStyleLook;
+
+    let err_xml = concat!(
+        r#"<c:errBars><c:errBarType val="plus"/><c:errValType val="fixedVal"/>"#,
+        r#"<c:noEndCap val="1"/><c:val val="5"/></c:errBars>"#,
+    );
+    let xml = default_chart("b", TITLE)
+        .replacen("<c:chart>", r#"<c:style val="2"/><c:chart>"#, 1)
+        .replacen("<c:val>", &format!("{err_xml}<c:val>"), 1);
+    let doc = parse(&xml);
+    let styled = super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_style_look(ChartStyleLook::StyleTwo),
+    )
+    .expect("column chart with error bars should read under StyleTwo");
+    let eb = styled.columns.series_error_bars[0]
+        .as_ref()
+        .expect("series 0 should carry resolved error bars");
+    assert_eq!(eb.bar_type, ErrorBarType::Plus);
+    assert_eq!(eb.value, ErrorBarValue::Fixed(Decimal::parse("5").unwrap()));
+    assert!(!eb.end_cap);
+
+    let unstyled = super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::DefaultChart),
+    )
+    .expect("column chart with error bars should still read on DefaultChart");
+    assert_eq!(unstyled.columns.series_error_bars, Vec::new());
+}
+
+#[test]
+fn reads_dual_axis_line_charts_primary_before_secondary() {
+    use crate::quirks::ChartStyleLook;
+
+    let ser = |idx: usize, name: &str, v0: &str, v1: &str| {
+        format!(
+            r#"<c:ser><c:idx val="{idx}"/><c:order val="{idx}"/><c:tx><c:v>{name}</c:v></c:tx><c:marker><c:symbol val="none"/></c:marker><c:val><c:numRef><c:f>S!B2:B3</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="2"/><c:pt idx="0"><c:v>{v0}</c:v></c:pt><c:pt idx="1"><c:v>{v1}</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser>"#
+        )
+    };
+    let ax = |tag: &str, id: u8, del: u8, pos: &str, cross: u8, mode: &str| {
+        format!(
+            r#"<c:{tag}><c:axId val="{id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="{del}"/><c:axPos val="{pos}"/><c:tickLblPos val="nextTo"/><c:crossAx val="{cross}"/><c:crosses val="{mode}"/></c:{tag}>"#
+        )
+    };
+    let pri_ser = ser(0, "Pri", "10", "20");
+    let sec_ser = ser(1, "Sec", "100", "200");
+    let axes = [
+        ax("catAx", 1, 0, "b", 2, "autoZero"),
+        ax("valAx", 2, 0, "l", 1, "autoZero"),
+        ax("catAx", 3, 1, "b", 4, "autoZero"),
+        ax("valAx", 4, 0, "r", 3, "max"),
+    ]
+    .concat();
+    let xml = format!(
+        r#"<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:style val="2"/><c:chart><c:autoTitleDeleted val="1"/><c:plotArea><c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>{sec_ser}<c:axId val="3"/><c:axId val="4"/></c:lineChart><c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>{pri_ser}<c:axId val="1"/><c:axId val="2"/></c:lineChart>{axes}</c:plotArea><c:legend><c:legendPos val="b"/></c:legend></c:chart></c:chartSpace>"#
+    );
+    let doc = parse(&xml);
+    let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+        .with_style_look(ChartStyleLook::StyleTwo);
+    let part = super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+        .expect("dual-axis line chart should read under StyleTwo");
+    assert!(matches!(
+        part.columns.group,
+        ChartGroup::Lines {
+            secondary: Some((1, super::BarStacking::Clustered)),
+            ..
+        }
+    ));
+    assert!(part.columns.secondary_axis.is_some());
+    assert_eq!(part.columns.series[0].name.as_deref(), Some("Pri"));
+    assert_eq!(part.columns.series[1].name.as_deref(), Some("Sec"));
+}
+
+#[test]
+fn reads_pie_slice_and_line_marker_linear_gradients_under_word_rules() {
+    use crate::quirks::{ChartMarkerLooks, ChartPies, ChartStyleLook};
+    use crate::reader::settings::PlotRules;
+
+    let read = |xml: &str, style, markers| {
+        let doc = parse(xml);
+        let rules = PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_pies(ChartPies::Inscribed)
+            .with_style_look(style)
+            .with_marker_looks(markers);
+        super::read(&mut PartReader::new(&doc), doc.root().unwrap(), rules)
+    };
+    let lin_grad = r#"<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="1F4E79"/></a:gs><a:gs pos="100000"><a:srgbClr val="D9E1F2"/></a:gs></a:gsLst><a:lin ang="5400000" scaled="1"/></a:gradFill>"#;
+    let pie_xml = bare_pie(
+        3,
+        "",
+        &format!(r#"<c:dPt><c:idx val="0"/><c:spPr>{lin_grad}</c:spPr></c:dPt>"#),
+    );
+    let pie_part = read(
+        &pie_xml,
+        ChartStyleLook::StyleTwo,
+        ChartMarkerLooks::Unknown,
+    )
+    .unwrap();
+    let ChartGroup::Pie { fills, .. } = &pie_part.columns.group else {
+        panic!("expected Pie");
+    };
+    assert!(matches!(fills[0], super::SliceFill::Gradient(_)));
+    assert!(matches!(fills[1], super::SliceFill::Color(_)));
+    assert_eq!(
+        read(&pie_xml, ChartStyleLook::Unknown, ChartMarkerLooks::Unknown).err(),
+        Some(ChartReason::SeriesFill)
+    );
+
+    let grad_marker = format!(
+        r#"<c:marker><c:symbol val="circle"/><c:size val="10"/><c:spPr>{lin_grad}<a:ln w="9525"><a:noFill/></a:ln></c:spPr></c:marker>"#
+    );
+    let line_xml = line_chart().replacen(
+        r#"<c:marker><c:symbol val="none"/></c:marker>"#,
+        &grad_marker,
+        1,
+    );
+    let line_part = read(
+        &line_xml,
+        ChartStyleLook::StyleTwo,
+        ChartMarkerLooks::StyleParts,
+    )
+    .unwrap();
+    let ChartGroup::Lines { looks, .. } = &line_part.columns.group else {
+        panic!("expected Lines");
+    };
+    let marker = looks[0].marker.as_ref().unwrap();
+    assert!(marker.gradient.is_some() && marker.outline.is_none());
+    assert_eq!(
+        read(
+            &line_xml,
+            ChartStyleLook::StyleTwo,
+            ChartMarkerLooks::Unknown
+        )
+        .err(),
+        Some(ChartReason::LineMarkers)
+    );
+}
+
+#[test]
+fn parses_and_formats_excel_date_axis_codes() {
+    use super::date_axis::DateFormat;
+
+    // 45292 = 2024-01-01 (Monday), 45351 = 2024-02-29 (Thursday), 45627 = 2024-12-01.
+    let cases = [
+        ("mmm-yy", 45292, "Jan-24"),
+        (r"mmm\-yy", 45292, "Jan-24"),
+        ("[$-409]mmm-yy;@", 45351, "Feb-24"),
+        ("mmm yyyy", 45627, "Dec 2024"),
+        ("yyyy-mm", 45351, "2024-02"),
+        ("m/d/yyyy", 45292, "1/1/2024"),
+        ("d-mmm-yy", 45351, "29-Feb-24"),
+        ("mm/dd/yyyy", 45292, "01/01/2024"),
+        ("dddd, mmmm d, yyyy", 45292, "Monday, January 1, 2024"),
+        ("mmmmm", 45351, "F"),
+    ];
+    for (code, serial, expected) in cases {
+        let fmt = DateFormat::parse(code).unwrap_or_else(|| panic!("expected {code} to parse"));
+        assert_eq!(
+            fmt.format_serial(serial, false).as_deref(),
+            Some(expected),
+            "code={code}"
+        );
+    }
+    for unsupported in ["", "General", "0.00", "hh:mm", "[$-407]mmm-yy", "mmm-yy;0"] {
+        assert!(
+            DateFormat::parse(unsupported).is_none(),
+            "expected {unsupported} to be rejected"
+        );
+    }
+}
+
+fn date_axis_test_xml(date_1904: &str, axis_body: &str, pts: &str) -> String {
+    format!(
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+            {date_1904}
+            <c:chart><c:autoTitleDeleted val="1"/><c:plotArea>
+                <c:lineChart>
+                    <c:grouping val="standard"/>
+                    <c:ser>
+                        <c:idx val="0"/><c:order val="0"/>
+                        <c:marker><c:symbol val="none"/></c:marker>
+                        <c:cat><c:numRef><c:numCache><c:ptCount val="2"/>{pts}</c:numCache></c:numRef></c:cat>
+                        <c:val><c:numRef><c:numCache>
+                            <c:ptCount val="2"/>
+                            <c:pt idx="0"><c:v>10</c:v></c:pt>
+                            <c:pt idx="1"><c:v>20</c:v></c:pt>
+                        </c:numCache></c:numRef></c:val>
+                    </c:ser>
+                    <c:axId val="1"/><c:axId val="2"/>
+                </c:lineChart>
+                <c:dateAx><c:axId val="1"/>{axis_body}<c:axPos val="b"/><c:crossAx val="2"/></c:dateAx>
+                <c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:axPos val="l"/><c:crossAx val="1"/></c:valAx>
+            </c:plotArea></c:chart>
+        </c:chartSpace>"#
+    )
+}
+
+fn read_date_axis_test(
+    xml: &str,
+    style_look: crate::quirks::ChartStyleLook,
+) -> Result<super::Part, ChartReason> {
+    let doc = parse(xml);
+    super::read(
+        &mut PartReader::new(&doc),
+        doc.root().unwrap(),
+        crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_style_look(style_look),
+    )
+}
+
+#[test]
+fn reads_numeric_date_axis_monthly_gaps_and_gating() {
+    use crate::quirks::ChartStyleLook;
+
+    let xml = date_axis_test_xml(
+        "",
+        r#"<c:scaling><c:orientation val="minMax"/></c:scaling><c:baseTimeUnit val="months"/>"#,
+        r#"<c:formatCode>mmm-yy</c:formatCode><c:pt idx="0"><c:v>45292</c:v></c:pt><c:pt idx="1"><c:v>45383</c:v></c:pt>"#,
+    );
+    let part = read_date_axis_test(&xml, ChartStyleLook::StyleTwo).expect("monthly dateAx");
+    assert_eq!(part.columns.categories, 4);
+    assert_eq!(
+        part.columns.category_names.as_deref(),
+        Some(
+            &[
+                "Jan-24".into(),
+                "Feb-24".into(),
+                "Mar-24".into(),
+                "Apr-24".into()
+            ][..]
+        )
+    );
+    assert_eq!(
+        part.columns.empty_date_slots,
+        vec![vec![false, true, true, false]]
+    );
+    assert_eq!(
+        read_date_axis_test(&xml, ChartStyleLook::Unknown).err(),
+        Some(ChartReason::Axes)
+    );
+}
+
+#[test]
+fn reads_numeric_date_axis_scaling_and_1904_epoch() {
+    use crate::quirks::ChartStyleLook;
+
+    let scaled_xml = date_axis_test_xml(
+        "",
+        r#"<c:scaling><c:orientation val="minMax"/><c:min val="45292"/><c:max val="45627"/></c:scaling>
+           <c:numFmt formatCode="d-mmm-yy" sourceLinked="0"/>
+           <c:baseTimeUnit val="months"/><c:majorUnit val="3"/><c:majorTimeUnit val="months"/>"#,
+        r#"<c:pt idx="0"><c:v>45323</c:v></c:pt><c:pt idx="1"><c:v>45413</c:v></c:pt>"#,
+    );
+    let scaled = read_date_axis_test(&scaled_xml, ChartStyleLook::StyleTwo).expect("scaled dateAx");
+    assert_eq!(scaled.columns.categories, 12);
+    assert_eq!(scaled.columns.axis_forms.category_label_skip, Some(3));
+    assert_eq!(
+        scaled.columns.category_names.as_ref().unwrap()[0],
+        "1-Jan-24"
+    );
+    assert_eq!(
+        scaled.columns.category_names.as_ref().unwrap()[3],
+        "1-Apr-24"
+    );
+
+    let d1904_xml = date_axis_test_xml(
+        r#"<c:date1904 val="1"/>"#,
+        r#"<c:scaling><c:orientation val="minMax"/></c:scaling>
+           <c:numFmt formatCode="yyyy-mm-dd" sourceLinked="0"/>
+           <c:baseTimeUnit val="days"/>"#,
+        r#"<c:pt idx="0"><c:v>43830</c:v></c:pt><c:pt idx="1"><c:v>43832</c:v></c:pt>"#,
+    );
+    let d1904 = read_date_axis_test(&d1904_xml, ChartStyleLook::StyleTwo).expect("1904 dateAx");
+    assert_eq!(
+        d1904.columns.category_names.as_deref(),
+        Some(
+            &[
+                "2024-01-01".into(),
+                "2024-01-02".into(),
+                "2024-01-03".into()
+            ][..]
+        )
+    );
+    assert_eq!(
+        d1904.columns.empty_date_slots,
+        vec![vec![false, true, false]]
+    );
 }

@@ -27,20 +27,20 @@ use super::{Layout, PlacedLine, TurnedGlyphs, decisions, text_path};
 
 impl Layout<'_> {
     /// In compatibility modes below 15, the horizontal shift of `positionH relativeFrom="column"`
-    /// when the anchor line lies beside an earlier body paragraph's left-side wrapped object on
-    /// the page: the object's wrap edge from the column's left edge, or zero when no earlier
-    /// left-side wrap meets the anchor band, in mode 15+, or inside a table cell or story.
+    /// when the anchor line lies beside a left-side wrapped object in the body or a table cell
+    /// (including a table cell inside a header/footer story): the object's wrap edge from the
+    /// column's left edge, or zero when no matching left-side wrap meets the anchor band, in
+    /// mode 15+, or in a non-cell header/footer/textbox story.
     pub(super) fn legacy_column_wrap_edge(
         &self,
         line: Option<&Line>,
         last: bool,
         props: &crate::props::ParaProps,
         mark: Option<crate::text::FaceIndex>,
-        para_order: usize,
+        before_order: usize,
     ) -> Length {
         if self.uses_modern_floating_layout()
-            || self.column.cell.is_some()
-            || self.story.is_some()
+            || (self.story.is_some() && self.column.cell.is_none())
             || self.squares.is_empty()
         {
             return Length::ZERO;
@@ -60,7 +60,7 @@ impl Layout<'_> {
             span,
             (Length::ZERO, self.column.width),
             Length::ZERO,
-            Some(para_order),
+            Some(before_order),
         ) {
             Some(Beside::Line(piece, ..)) => piece.edge.unwrap_or(Length::ZERO),
             _ => Length::ZERO,
@@ -164,6 +164,58 @@ impl Layout<'_> {
             .map(|(_, shape)| shape)
     }
 
+    /// Legacy horizontal shift for unwrapped (`wrapNone`) column-relative drawings anchored in
+    /// `paragraph`: in compatibility modes below 15, unwrapped drawings also see same-paragraph
+    /// left-side wrapped squares regardless of XML order, while wrapped drawings only see wraps
+    /// from earlier paragraphs.
+    fn unwrapped_column_shift(
+        &mut self,
+        paragraph: &Paragraph,
+        (top, lines, props, mark): (
+            Length,
+            &[Line],
+            &crate::props::ParaProps,
+            Option<crate::text::FaceIndex>,
+        ),
+        (drawings, para_order, column_shift): (&[usize], usize, Length),
+    ) -> Length {
+        if self.uses_modern_floating_layout()
+            || (self.story.is_some() && self.column.cell.is_none())
+        {
+            return Length::ZERO;
+        }
+        let has_unwrapped_col = floatings(paragraph).enumerate().any(|(index, d)| {
+            !drawings.contains(&index) && d.wrap.is_none() && d.h.from == Relative::Column
+        });
+        if !has_unwrapped_col {
+            return column_shift;
+        }
+        let saved_squares = self.squares.len();
+        let saved_notes = self.output.margin_notes.len();
+        let mut upward_offset = 0usize;
+        for (index, drawing) in floatings(paragraph).enumerate() {
+            if drawings.contains(&index) || drawing.wrap.is_none() {
+                continue;
+            }
+            if let Some(super::UpwardShape::Square(mut square)) =
+                self.forecast_one_wrap(drawing, (top, column_shift), &mut upward_offset)
+            {
+                square.anchor_order = Some(para_order);
+                self.squares.push(square);
+            }
+        }
+        self.output.margin_notes.truncate(saved_notes);
+        let shift = self.legacy_column_wrap_edge(
+            lines.first(),
+            lines.len() == 1,
+            props,
+            mark,
+            para_order + 1,
+        );
+        self.squares.truncate(saved_squares);
+        shift
+    }
+
     /// Lays out the floating drawings that a paragraph anchors, with the paragraph's top at
     /// `top`, but those that wait for the line of their anchor mark on one of its `lines` after
     /// the first: each drawing placed down from its line on a target that counts from the line's
@@ -185,10 +237,20 @@ impl Layout<'_> {
         let column_shift =
             self.legacy_column_wrap_edge(lines.first(), lines.len() == 1, props, mark, para_order);
         let drawings = self.waiting_drawings(paragraph, (top, lines), later);
+        let unwrapped_shift = self.unwrapped_column_shift(
+            paragraph,
+            (top, lines, props, mark),
+            (&drawings, para_order, column_shift),
+        );
         let mut placed_any = false;
         for (index, drawing) in floatings(paragraph).enumerate() {
             if !drawings.contains(&index) {
-                self.place_floating(drawing, top, para_order, column_shift);
+                let shift = if drawing.wrap.is_none() {
+                    unwrapped_shift
+                } else {
+                    column_shift
+                };
+                self.place_floating(drawing, top, para_order, shift);
                 placed_any = true;
             }
         }
@@ -235,6 +297,13 @@ impl Layout<'_> {
             mark,
             waiting.para_order,
         );
+        let unwrapped_shift = self.legacy_column_wrap_edge(
+            Some(line),
+            index + 1 == lines.len(),
+            props,
+            mark,
+            waiting.para_order + 1,
+        );
         let top = if index == 0 { waiting.top } else { self.y };
         for mark in anchor_marks(line) {
             let Some(at) = waiting.drawings.iter().position(|&wait| wait == mark) else {
@@ -247,7 +316,12 @@ impl Layout<'_> {
                 } else {
                     top
                 };
-                self.place_floating(drawing, from, waiting.para_order, column_shift);
+                let shift = if drawing.wrap.is_none() {
+                    unwrapped_shift
+                } else {
+                    column_shift
+                };
+                self.place_floating(drawing, from, waiting.para_order, shift);
             }
         }
         broke
@@ -630,7 +704,7 @@ impl Layout<'_> {
                     below: below.max(bottom),
                     sides,
                     line_steps,
-                    polygon: has_polygon,
+                    band_only: has_polygon,
                     outline,
                     narrowest: NARROWEST_WRAP,
                     start_past: StartPastWrap::FirstLineIndent,
@@ -668,8 +742,11 @@ impl Layout<'_> {
             .story_earlier_wraps
             .as_deref()
             .unwrap_or(&self.context.earlier.wraps);
-        let shape =
-            self.floating_wrap_shape(drawing, (x, y, size, height), body.then_some(para_order));
+        let shape = self.floating_wrap_shape(
+            drawing,
+            (x, y, size, height),
+            (body || self.column.cell.is_some()).then_some(para_order),
+        );
         let new_early = match &shape {
             Some((_, super::UpwardShape::Band(band))) => keep_wrap(
                 page,
@@ -757,9 +834,14 @@ impl Layout<'_> {
         if !drawing.fits_width || drawing.blocks.is_empty() || body_turned {
             return size;
         }
-        // The lines are measured in the text box's own story, as the box lays them out.
+        // The lines are measured in the text box's own story, as the box lays them out. In a
+        // header or footer, Word fits the box width once on the first page of the section slot
+        // and reuses that width on later pages of the section.
         let section = decisions::text_box_section(&self.context.quirks, self.section);
-        let story = self.text_box_story(drawing, None, None, false);
+        let mut story = self.text_box_story(drawing, None, None, false);
+        if let Some(fit_page) = story.numbers.fit_page {
+            story.numbers.page = fit_page;
+        }
         let widest = self.layout_without_warnings(|layout| {
             let mut inner = layout.story_layout(&section, &[], Length::ZERO, story);
             drawing
@@ -802,6 +884,7 @@ impl Layout<'_> {
                 box_text: drawing.box_text,
                 inside,
                 in_group,
+                fits_width: drawing.fits_width,
             },
             numbers: self.inner_numbers(),
         }
@@ -2200,10 +2283,10 @@ pub(super) struct Square {
     /// Where a line that has no room beside the drawing goes: to [`Self::below`], or with
     /// `line_steps` down in steps of its height past [`Self::bottom`].
     pub(super) line_steps: bool,
-    /// Whether this wrap came from a tight or through wrap polygon (`wp:wrapTight` /
-    /// `wp:wrapThrough`), which tests only the line's own band without surrounding paragraph
-    /// `spaceBefore` or `spaceAfter`.
-    pub(super) polygon: bool,
+    /// Whether this wrap tests only the line's own band without surrounding paragraph
+    /// `spaceBefore` or `spaceAfter` (true for tight/through wrap polygons and `w:framePr`
+    /// frames).
+    pub(super) band_only: bool,
     /// The outline of a tight or through wrap's polygon that is not a rectangle, which a line
     /// meets on its band; `None` where the line meets the bounds above.
     pub(super) outline: Option<Outline>,
@@ -2437,7 +2520,7 @@ impl Layout<'_> {
                 before_order.is_none_or(|limit| s.anchor_order.is_some_and(|order| order < limit))
             })
             .filter_map(|s| {
-                let (span_top, span_bottom) = if s.polygon {
+                let (span_top, span_bottom) = if s.band_only {
                     (span.top, span.top + span.band)
                 } else {
                     (span.top - span.before, span.top + span.band + span.after)
@@ -2478,17 +2561,26 @@ impl Layout<'_> {
         }
         let chosen = chosen_pieces(&meeting, &across, pieces);
         // Beside a wrap on its left, the line starts at the wrap edge and keeps part of its
-        // start past it.
-        let past = |edge: Length| {
-            let whole = meeting.iter().zip(&across).any(|(square, &(_, right))| {
+        // start past it. Under `StartPastWrap::Whole` (frames and floating tables below mode 15),
+        // a line whose kept indent past the wrap edge exceeds its normal start (such as a hanging-
+        // indent first line) shifts even when the wrap itself is narrower than the line's indent.
+        let is_whole = |edge: Length| {
+            meeting.iter().zip(&across).any(|(square, &(_, right))| {
                 right == edge && square.start_past == StartPastWrap::Whole
-            });
-            if whole { start } else { kept }
+            })
         };
         let modern = self.uses_modern_floating_layout();
         let place = |(a, b): (Length, Length)| -> Option<NarrowedPiece> {
-            let edge = (a > left.max(column_left)).then(|| a - column_left);
-            let from = edge.map_or(start, |edge| edge + past(a));
+            let whole = is_whole(a);
+            let wrap_edge = (a > column_left).then(|| a - column_left);
+            let edge = if a > left.max(column_left)
+                || (whole && wrap_edge.is_some_and(|edge| edge + kept > start))
+            {
+                wrap_edge
+            } else {
+                None
+            };
+            let from = edge.map_or(start, |edge| edge + if whole { start } else { kept });
             let piece_right = if b == column_right {
                 right
             } else {

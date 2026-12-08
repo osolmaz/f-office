@@ -247,7 +247,7 @@ impl Layout<'_> {
         place: LinePlace,
     ) -> (Alignment, Shift) {
         if line.hung {
-            let width = line.end_of(line.written().saturating_sub(1));
+            let width = line.fit_end_of(line.written().saturating_sub(1));
             return (
                 Alignment::Both,
                 Shift {
@@ -259,7 +259,7 @@ impl Layout<'_> {
         if let Some(group) = center_group_shift(line, props, place) {
             return group;
         }
-        let free = place.width - line.width();
+        let free = place.width - line.fit_width();
         if let Some(display) = line.display_align {
             let alignment = display.alignment(props.flags().bidi);
             return (alignment, shift(alignment, free, true));
@@ -651,6 +651,7 @@ pub(in crate::layout) fn centered_end_mode15(
     sides: MarkSides,
     end: CenteredEnd,
     hung: bool,
+    dot: Length,
 ) -> Option<(MarkShrink, AutoSpaceSpread, EndMarkShare)> {
     let at = line.last_visible()?;
     let centered = open_glyph(line, at).is_some_and(|ch| sides.splits(ch));
@@ -685,11 +686,7 @@ pub(in crate::layout) fn centered_end_mode15(
             taken: -(target - marks_cap).min(auto_total),
             total: auto_total,
         };
-        let share = EndMarkShare {
-            at,
-            gap: -quarter,
-            ..EndMarkShare::default()
-        };
+        let share = hung_centered_share(line, at, -quarter, hung, dot);
         return Some((mark_shrink, auto, share));
     }
     let shrink = MarkShrink::Proportional {
@@ -701,12 +698,45 @@ pub(in crate::layout) fn centered_end_mode15(
     } else {
         MarkShrink::None
     };
-    let share = EndMarkShare {
+    let share = hung_centered_share(line, at, shrink.for_half(quarter), hung, dot);
+    Some((mark_shrink, AutoSpaceSpread::default(), share))
+}
+
+/// Builds the [`EndMarkShare`] for a mode-15 centered end mark with left-quarter shrink `gap`:
+/// when the mark hung past the margin (`hung`), distributes `-gap` in whole `dot`s across the
+/// line's trailing character gaps (the same dot-narrowing step as [`staying_in`]).
+fn hung_centered_share(
+    line: &Line,
+    at: usize,
+    gap: Length,
+    hung: bool,
+    dot: Length,
+) -> EndMarkShare {
+    let mut share = EndMarkShare {
         at,
-        gap: shrink.for_half(quarter),
+        gap,
         ..EndMarkShare::default()
     };
-    Some((mark_shrink, AutoSpaceSpread::default(), share))
+    if !hung || gap >= Length::ZERO || dot <= Length::ZERO {
+        return share;
+    }
+    let first = line.first_stretched();
+    let Some(characters) = at
+        .checked_sub(first)
+        .and_then(|diff| i64::try_from(diff).ok())
+        .map(|diff| diff + 1)
+    else {
+        return share;
+    };
+    let dots = ((-gap).units() + dot.units() / 2) / dot.units().max(1);
+    if dots <= 0 {
+        return share;
+    }
+    share.widened = usize::try_from(dots % characters - 1).unwrap_or(0);
+    share.each = -dot;
+    share.first = first;
+    share.every = -(dot * (dots / characters));
+    share
 }
 
 /// [`blank_halves_before`] the piece at `index` when it lies after the first stretched piece of
@@ -874,11 +904,25 @@ fn is_stretched(line: &Line, index: usize) -> bool {
     line.placed.get(index).is_some_and(|p| stretches(&p.piece))
 }
 
+/// Whether `index` is an inline equation island glyph (`GapIsland::Equation`) followed by one of
+/// its own equation-adjacent `SpaceKind::BalancedShrink` spaces at `next`.
+fn is_equation_followed_by_flank_space(line: &Line, index: usize, next: usize) -> bool {
+    matches!(
+        line.placed.get(index).map(|p| p.piece),
+        Some(Piece::Glyph(g)) if g.gap_island == crate::text::GapIsland::Equation
+    ) && matches!(
+        line.placed.get(next).map(|p| p.piece),
+        Some(Piece::Glyph(g)) if g.space == crate::text::SpaceKind::BalancedShrink
+    )
+}
+
 /// Whether the gap at `index` lies at the outer boundary of an East Asian gap-spread island:
 /// entering an island from a non-island piece (gap placed at the island's first glyph), or
 /// leaving an island to a non-island visible piece (gap placed immediately after the island's
 /// last glyph so it attaches to that glyph's stretch even when a zero-width `Piece::Note` /
-/// `Piece::Endnote` follows).
+/// `Piece::Endnote` follows). When an inline equation (`GapIsland::Equation`) is followed by its
+/// own `SpaceKind::BalancedShrink` flanking space, that space already carries the trailing Phase-3
+/// gap after itself, so leaving the equation does not add a second one.
 fn island_gap_before(line: &Line, index: usize, include_spaces: bool) -> bool {
     if ea_gap_island(line, index)
         && let Some(prev) = prev_non_transparent_index(line, index)
@@ -898,6 +942,7 @@ fn island_gap_before(line: &Line, index: usize, include_spaces: bool) -> bool {
         && line.last_visible().is_some_and(|v| next <= v)
         && !labeled_glyph(line, next)
         && !ea_gap_island(line, next)
+        && !is_equation_followed_by_flank_space(line, index - 1, next)
         && (include_spaces || !is_stretched(line, next))
     {
         return true;
@@ -919,7 +964,7 @@ pub(in crate::layout) fn spread_gap(line: &Line, index: usize, include_spaces: b
     let full_width = |i: usize| {
         matches!(
             line.placed.get(i).map(|p| p.piece),
-            Some(Piece::Glyph(g)) if CharacterClass::FullWidthCell.contains(g.ch)
+            Some(Piece::Glyph(g)) if g.is_east_asian_cell()
         )
     };
     let balanced_space = |i: usize| {
@@ -967,7 +1012,7 @@ fn has_east_asian_spread_piece(line: &Line) -> bool {
                 p.piece,
                 Piece::Glyph(g)
                     if g.gap_island != crate::text::GapIsland::None
-                        || CharacterClass::FullWidthCell.contains(g.ch)
+                        || g.is_east_asian_cell()
                         || matches!(
                             g.space,
                             crate::text::SpaceKind::Balanced
@@ -1646,6 +1691,57 @@ mod tests {
         for index in 0..=7 {
             assert_eq!(zero.at(index), Length::ZERO);
             assert_eq!(zero.before(index), Length::ZERO);
+        }
+    }
+
+    #[test]
+    fn east_asian_slot_symbols_spread_justified_gaps_unlike_latin_or_halfwidth() {
+        use crate::lines::{Line, Piece, Placed};
+        use crate::text::{FaceIndex, FontSide, Glyph};
+
+        let make_line = |ch: char, side: FontSide| {
+            let mut mid = Glyph::plain(FaceIndex::nth(0), ch);
+            mid.side = side;
+            let placed = [
+                Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '1')),
+                Piece::Glyph(mid),
+                Piece::Glyph(Glyph::plain(FaceIndex::nth(0), '2')),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, piece)| Placed {
+                x: Length::from_units(i64::try_from(i).unwrap_or(0) * 10),
+                advance: Length::from_units(10),
+                piece,
+                leader: None,
+                tab: None,
+            })
+            .collect();
+            Line {
+                placed,
+                ..Line::default()
+            }
+        };
+        let cases = [
+            ('\u{2014}', FontSide::EastAsian, true),
+            ('\u{00D7}', FontSide::EastAsian, true),
+            ('\u{25CB}', FontSide::EastAsian, true),
+            ('\u{2014}', FontSide::HighAnsi, false),
+            ('\u{00D7}', FontSide::Other, false),
+            ('\u{FF71}', FontSide::EastAsian, false),
+            ('\u{F0A3}', FontSide::EastAsian, false),
+        ];
+        for (ch, side, expected) in cases {
+            let line = make_line(ch, side);
+            assert_eq!(
+                (
+                    super::spread_gap(&line, 1, false),
+                    super::spread_gap(&line, 2, false),
+                    super::has_east_asian_spread_piece(&line),
+                ),
+                (expected, expected, expected),
+                "ch={ch:?} side={side:?}"
+            );
         }
     }
 }

@@ -1,9 +1,21 @@
 //! Sections: page size, margins, headers, footers and page numbers that change within a
 //! body.
 
-use crate::body::{Block, LineNumberRestart, Section, SectionStart};
+use crate::body::{Block, LineNumberRestart, ParagraphId, Section, SectionStart};
 
 use super::{Layout, PageInfo, SectionLayout};
+
+/// Outcome of stepping one section through [`Layout::flow_section`].
+pub(super) enum SectionFlow {
+    /// The section had no entry in `self.sections`.
+    Missing,
+    /// The section's columns balanced and finished in one shot.
+    Balanced { end: usize, block_count: usize },
+    /// An unbalanced section paused mid-body when `step_blocks` returned `false`.
+    Paused,
+    /// An unbalanced section finished its body and tail.
+    Finished { end: usize, trailing_empty: bool },
+}
 
 /// The place of one section among the sections of a layout, from 0. Only [`Layout::adopt`]
 /// makes one, after it found its section there, besides [`SectionIndex::FIRST`], and the
@@ -43,28 +55,54 @@ impl Layout<'_> {
     pub(super) fn sections_flow(&mut self, blocks: &[Block]) {
         let mut begin = 0;
         for index in 0..self.sections.count() {
-            let Some((end, start)) = self.sections.get(index).map(|s| (s.end, s.start)) else {
-                continue;
-            };
-            if index > 0 {
-                self.start_section(index, start);
-            }
-            let end = end.clamp(begin, blocks.len());
-            let part = blocks.get(begin..end).unwrap_or_default();
-            // Columns before a continuous section break on the same page share their text evenly;
-            // in compatibility mode 15+, a multi-column section flushing endnotes also balances
-            // before its endnotes.
-            let continuous = self.continues_on_same_page(index + 1);
-            let final_section = index + 1 == self.sections.count();
-            let flushes_endnotes = self.flushes_section_endnotes(index, final_section);
-            let (body_part, trailing_empty_end, suppress_break) =
-                Self::section_end_split(part, flushes_endnotes, final_section, continuous);
-            self.section_end_paragraph = match part.last() {
-                Some(Block::Paragraph(paragraph)) if !final_section => {
-                    Some((paragraph.id, continuous))
+            match self.flow_section(blocks, index, begin, false, |layout, body_part, _| {
+                layout.blocks(body_part);
+                true
+            }) {
+                SectionFlow::Missing | SectionFlow::Paused => {}
+                SectionFlow::Balanced { end, .. } | SectionFlow::Finished { end, .. } => {
+                    begin = end;
                 }
-                _ => None,
-            };
+            }
+        }
+    }
+
+    /// Runs the steps of section `index` starting at block `begin`, shared by [`Self::sections_flow`]
+    /// and incremental body stepping.
+    ///
+    /// When `entered` is `false`, starts the section via [`Self::start_section`] before computing
+    /// whether the next section continues on the same page, whether endnotes flush at this
+    /// section's end, how a trailing empty section-end paragraph splits off, and whether columns
+    /// balance. For an unbalanced section, delegates laying out `body_part` to
+    /// `step_blocks(layout, body_part, entering)`, which returns `true` once all blocks of
+    /// `body_part` are placed or `false` to pause mid-section.
+    pub(super) fn flow_section(
+        &mut self,
+        blocks: &[Block],
+        index: usize,
+        begin: usize,
+        entered: bool,
+        step_blocks: impl FnOnce(&mut Self, &[Block], bool) -> bool,
+    ) -> SectionFlow {
+        let Some((raw_end, start)) = self.sections.get(index).map(|s| (s.end, s.start)) else {
+            return SectionFlow::Missing;
+        };
+        if !entered && index > 0 {
+            self.start_section(index, start);
+        }
+        let end = raw_end.clamp(begin, blocks.len());
+        let part = blocks.get(begin..end).unwrap_or_default();
+        // Columns before a continuous section break on the same page share their text evenly;
+        // in compatibility mode 15+, a multi-column section flushing endnotes also balances
+        // before its endnotes.
+        let continuous = self.continues_on_same_page(index + 1);
+        let final_section = index + 1 == self.sections.count();
+        let flushes_endnotes = self.flushes_section_endnotes(index, final_section);
+        let (body_part, trailing_empty_end, suppress_break) =
+            Self::section_end_split(part, flushes_endnotes, final_section, continuous);
+        if !entered {
+            self.section_end_paragraph =
+                Self::section_end_paragraph_id(part, final_section, continuous);
             self.suppress_trailing_page_break = suppress_break;
             if let Some(kind) = self.section_balance_kind(flushes_endnotes, continuous) {
                 self.balanced_blocks(body_part, kind);
@@ -74,18 +112,37 @@ impl Layout<'_> {
                     trailing_empty_end,
                     (flushes_endnotes, final_section, continuous, false),
                 );
-            } else {
-                self.blocks(body_part);
-                self.section_top = super::columns::SectionTop::Placed;
-                let next_is_para = matches!(blocks.get(end), Some(Block::Paragraph(_)));
-                self.finish_section_tail(
-                    part,
-                    body_part.len(),
-                    trailing_empty_end,
-                    (flushes_endnotes, final_section, continuous, next_is_para),
-                );
+                return SectionFlow::Balanced {
+                    end,
+                    block_count: part.len(),
+                };
             }
-            begin = end;
+        }
+        if !step_blocks(self, body_part, !entered) {
+            return SectionFlow::Paused;
+        }
+        self.section_top = super::columns::SectionTop::Placed;
+        let next_is_para = matches!(blocks.get(end), Some(Block::Paragraph(_)));
+        self.finish_section_tail(
+            part,
+            body_part.len(),
+            trailing_empty_end,
+            (flushes_endnotes, final_section, continuous, next_is_para),
+        );
+        SectionFlow::Finished {
+            end,
+            trailing_empty: trailing_empty_end.is_some(),
+        }
+    }
+
+    fn section_end_paragraph_id(
+        part: &[Block],
+        final_section: bool,
+        continuous: bool,
+    ) -> Option<(ParagraphId, bool)> {
+        match part.last() {
+            Some(Block::Paragraph(paragraph)) if !final_section => Some((paragraph.id, continuous)),
+            _ => None,
         }
     }
 

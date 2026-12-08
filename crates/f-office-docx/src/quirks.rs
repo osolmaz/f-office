@@ -857,9 +857,9 @@ pub enum HintedSlot {
     /// - class: undocumented
     /// - status: derived
     Punctuation,
-    /// Those, the spacing modifier letters, Greek and Cyrillic, and every character from the
-    /// superscripts to the dingbats (U+2070 to U+27BF), unless the run's East Asian face is
-    /// Times New Roman: then the hint moves no character.
+    /// Those, the Latin-1 signs `§`, `°`, `±`, `×`, `÷`, the spacing modifier letters, Greek and
+    /// Cyrillic, and every character from the superscripts to the dingbats (U+2070 to U+27BF),
+    /// unless the run's East Asian face is Times New Roman: then the hint moves no character.
     ///
     /// - class: undocumented
     /// - status: measured

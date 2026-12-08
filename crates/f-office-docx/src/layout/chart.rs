@@ -30,10 +30,10 @@ use crate::params::{
     CHART_LINES_LABEL_GAP_LINE, CHART_LINES_LABEL_START, CHART_LINES_LEGEND_PAD,
     CHART_LINES_LEGEND_ROOM, CHART_LINES_OUTER_GAP, CHART_LINES_TITLE_LABEL_TOP,
     CHART_LINES_UNTITLED_LABEL_TOP, CHART_LINES_UNTITLED_TOP, CHART_LINES_VALUE_BASELINE_DESCENTS,
-    CHART_LINES_VALUE_BASELINE_PARTS, CHART_PATTERN_CELL, CHART_PLOT_RIGHT,
-    CHART_STYLE_LINE_STYLES, CHART_STYLE_MARKER_BASE, CHART_STYLE_MARKER_LINES,
+    CHART_LINES_VALUE_BASELINE_PARTS, CHART_MINOR_GRID_SUBDIVISIONS, CHART_PATTERN_CELL,
+    CHART_PLOT_RIGHT, CHART_STYLE_LINE_STYLES, CHART_STYLE_MARKER_BASE, CHART_STYLE_MARKER_LINES,
     CHART_TITLE_LABEL_TOP, CHART_TITLE_TOP, CHART_TURNED_LABEL_LEFT, CHART_VALUE_LABEL_GAP,
-    CHART_VALUE_LABEL_LEFT, MAX_CHART_LINE_DASHES,
+    CHART_VALUE_LABEL_LEFT, MAX_CHART_LINE_DASHES, MAX_CHART_MINOR_GRIDLINES,
 };
 use crate::props::RunProps;
 
@@ -215,6 +215,27 @@ impl ValueAxis {
         };
         let stacked_bars = is_stacked(chart.group.stacking());
         if chart.secondary_axis.is_some() {
+            if let ChartGroup::Lines {
+                stacking,
+                secondary: Some((start, _)),
+                ..
+            } = chart.group
+            {
+                let stacked = is_stacked(Some(stacking));
+                let clamp_unit = stacking == BarStacking::PercentStacked;
+                let vals = line_slice_axis_values(
+                    chart.series.get(..start).unwrap_or_default(),
+                    chart.series_error_bars.get(..start).unwrap_or(&[]),
+                    stacking,
+                    chart.categories,
+                )?;
+                return Self::over_with(
+                    vals.into_iter(),
+                    chart.scale,
+                    most,
+                    (clamp_unit, !stacked),
+                );
+            }
             let clamp_unit = matches!(chart.group.stacking(), Some(BarStacking::PercentStacked));
             let bar_vals = axis_bar_values(chart, stacked_bars)?;
             return Self::over_with(
@@ -226,7 +247,12 @@ impl ValueAxis {
         }
         let stacked_lines = is_stacked(chart.group.line_stacking());
         if !stacked_bars && !stacked_lines {
-            return Self::over(values(chart), chart.scale, most);
+            let mut all: Vec<Decimal> = values(chart).collect();
+            all.extend(error_bars::error_bar_axis_values(
+                &chart.series,
+                &chart.series_error_bars,
+            ));
+            return Self::over(all.into_iter(), chart.scale, most);
         }
         let clamp_unit = [chart.group.stacking(), chart.group.line_stacking()]
             .contains(&Some(BarStacking::PercentStacked));
@@ -235,14 +261,29 @@ impl ValueAxis {
         Self::over_with(combined.into_iter(), chart.scale, most, (clamp_unit, false))
     }
 
-    /// Computes the secondary right value axis over `chart`'s line series.
+    /// Computes the secondary right value axis over `chart`'s secondary line series.
     fn for_secondary(chart: &Columns, sec: &SecondaryValueAxis, most: i64) -> Option<Self> {
+        if let ChartGroup::Lines {
+            secondary: Some((start, stacking)),
+            ..
+        } = chart.group
+        {
+            let stacked = matches!(stacking, BarStacking::Stacked | BarStacking::PercentStacked);
+            let clamp_unit = stacking == BarStacking::PercentStacked;
+            let vals = line_slice_axis_values(
+                chart.series.get(start..).unwrap_or_default(),
+                chart.series_error_bars.get(start..).unwrap_or(&[]),
+                stacking,
+                chart.categories,
+            )?;
+            return Self::over_with(vals.into_iter(), sec.scale, most, (clamp_unit, !stacked));
+        }
         let stacked = matches!(
-            chart.group.line_stacking(),
+            chart.group.secondary_line_stacking(),
             Some(BarStacking::Stacked | BarStacking::PercentStacked)
         );
         let clamp_unit = matches!(
-            chart.group.line_stacking(),
+            chart.group.secondary_line_stacking(),
             Some(BarStacking::PercentStacked)
         );
         let vals = axis_line_values(chart, stacked)?;
@@ -315,6 +356,46 @@ impl ValueAxis {
         (0..=self.steps).map_while(|step| self.label(step))
     }
 
+    /// Minor gridline values strictly between `self.low` and `self.high` at step `explicit_minor`
+    /// (or `self.unit / CHART_MINOR_GRID_SUBDIVISIONS` when omitted), omitting values that
+    /// coincide with any major gridline or `self.crossing`.
+    pub(super) fn minor_labels(&self, explicit_minor: Option<Decimal>) -> Vec<Decimal> {
+        let minor_unit = match explicit_minor {
+            Some(unit) if unit.is_positive() => unit,
+            _ => {
+                let five = Decimal {
+                    digits: CHART_MINOR_GRID_SUBDIVISIONS,
+                    exponent: 0,
+                };
+                let Some(unit) = self.unit.divided_by(five) else {
+                    return Vec::new();
+                };
+                unit
+            }
+        };
+        let majors: Vec<Decimal> = self.labels().collect();
+        let mut out = Vec::new();
+        for step in 1..=MAX_CHART_MINOR_GRIDLINES {
+            let Some(digits) = minor_unit.digits.checked_mul(step) else {
+                break;
+            };
+            let rise = Decimal {
+                digits,
+                exponent: minor_unit.exponent,
+            };
+            let Some(value) = sum(self.low, rise) else {
+                break;
+            };
+            if value >= self.high {
+                break;
+            }
+            if value != self.crossing && !majors.contains(&value) {
+                out.push(value);
+            }
+        }
+        out
+    }
+
     /// Where `value` lies on the axis drawn from `from`, the place of its lowest value, to
     /// `to`, the place of its highest, such as from a plot area's bottom up to its top: its
     /// share of the axis from `from`, rounded toward `from`, for a value on the axis or beyond
@@ -342,6 +423,13 @@ pub(super) enum Across<'a> {
     Bands,
     /// The x axis of a scatter chart, and the x values of each series.
     Values(ValueAxis, &'a [Vec<Decimal>]),
+}
+
+/// Whether a vertical 2-D chart's primary value axis stands on the right edge (`plot.right`)
+/// because its category axis reverses order (`<c:orientation val="maxMin"/>`) without a secondary
+/// right value axis.
+pub(super) const fn primary_value_at_right(chart: &Columns) -> bool {
+    chart.axis_forms.is_reversed() && chart.secondary_axis.is_none()
 }
 
 /// The direction in which a drawn chart's bars run from the category axis to their values.
@@ -392,35 +480,60 @@ impl BarDirection {
         }
     }
 
-    /// The place `offset` along the run of the plot area `plot` from its start.
-    fn at(self, plot: Edges<Length>, offset: Length) -> Length {
-        match self {
-            Self::Up => plot.left + offset,
-            Self::Right => plot.bottom - offset,
+    /// The place `offset` along the run of the plot area `plot` from its start, mirrored from the
+    /// opposite end when `reversed` is true.
+    fn at_in(self, plot: Edges<Length>, offset: Length, reversed: bool) -> Length {
+        match (self, reversed) {
+            (Self::Up, false) => plot.left + offset,
+            (Self::Up, true) => plot.right - offset,
+            (Self::Right, false) => plot.bottom - offset,
+            (Self::Right, true) => plot.top + offset,
         }
     }
 
     /// The edges of the part of the run of the plot area `plot` that starts `offset` from the
-    /// run's start and is `length` long, the left or the upper one first.
-    fn part(self, plot: Edges<Length>, offset: Length, length: Length) -> (Length, Length) {
-        match self {
-            Self::Up => {
+    /// run's start and is `length` long, the left or the upper one first, mirrored from the
+    /// opposite end when `reversed` is true.
+    fn part_in(
+        self,
+        plot: Edges<Length>,
+        offset: Length,
+        length: Length,
+        reversed: bool,
+    ) -> (Length, Length) {
+        match (self, reversed) {
+            (Self::Up, false) => {
                 let start = plot.left + offset;
                 (start, start + length)
             }
-            Self::Right => {
+            (Self::Up, true) => {
+                let start = plot.right - offset;
+                (start - length, start)
+            }
+            (Self::Right, false) => {
                 let start = plot.bottom - offset;
                 (start - length, start)
+            }
+            (Self::Right, true) => {
+                let start = plot.top + offset;
+                (start, start + length)
             }
         }
     }
 
     /// The edges of the part `length` long outside the plot area `plot` before the run's start,
-    /// the left or the upper one first.
-    fn before_run(self, plot: Edges<Length>, length: Length) -> (Length, Length) {
-        match self {
-            Self::Up => (plot.left - length, plot.left),
-            Self::Right => (plot.bottom, plot.bottom + length),
+    /// the left or the upper one first, mirrored to the opposite edge when `reversed` is true.
+    fn before_run_in(
+        self,
+        plot: Edges<Length>,
+        length: Length,
+        reversed: bool,
+    ) -> (Length, Length) {
+        match (self, reversed) {
+            (Self::Up, false) => (plot.left - length, plot.left),
+            (Self::Up, true) => (plot.right, plot.right + length),
+            (Self::Right, false) => (plot.bottom, plot.bottom + length),
+            (Self::Right, true) => (plot.top - length, plot.top),
         }
     }
 
@@ -911,7 +1024,7 @@ fn low_need(least: i128, base_high: i128) -> Option<i128> {
 }
 
 /// Zero as a decimal.
-const ZERO: Decimal = Decimal {
+pub(super) const ZERO: Decimal = Decimal {
     digits: 0,
     exponent: 0,
 };
@@ -930,13 +1043,58 @@ fn axis_bar_values(chart: &Columns, stacked: bool) -> Option<Vec<Decimal>> {
     if stacked {
         return Some(bars::stacked_segments(chart)?.outer_ends().collect());
     }
-    Some(
-        chart
-            .bar_series()
-            .iter()
-            .flat_map(|s| s.values.iter().copied().flatten())
-            .collect(),
-    )
+    let mut vals: Vec<Decimal> = chart
+        .bar_series()
+        .iter()
+        .flat_map(|s| s.values.iter().copied().flatten())
+        .collect();
+    vals.extend(error_bars::error_bar_axis_values(
+        chart.bar_series(),
+        &chart.series_error_bars,
+    ));
+    Some(vals)
+}
+
+/// Value-axis inputs for a slice of line series under `stacking`: stacked cumulative values when
+/// stacked, else raw non-blank values plus error-bar endpoints.
+fn line_slice_axis_values(
+    series: &[crate::chart::Series],
+    error_bars: &[Option<crate::chart::ErrorBars>],
+    stacking: BarStacking,
+    categories: usize,
+) -> Option<Vec<Decimal>> {
+    if stacking != BarStacking::Clustered {
+        return Some(
+            bars::group_stacked_line_values(series, stacking, categories)?
+                .into_iter()
+                .flatten()
+                .flatten()
+                .collect(),
+        );
+    }
+    let mut vals: Vec<Decimal> = series
+        .iter()
+        .flat_map(|s| s.values.iter().copied().flatten())
+        .collect();
+    vals.extend(error_bars::error_bar_axis_values(series, error_bars));
+    Some(vals)
+}
+
+/// Selects the value axis for line series `index` (`secondary` for the second `<c:lineChart>`
+/// group in a dual-axis line chart, `primary` otherwise).
+pub(super) fn line_axis_for<'a>(
+    chart: &Columns,
+    index: usize,
+    primary: &'a ValueAxis,
+    secondary: Option<&'a ValueAxis>,
+) -> &'a ValueAxis {
+    match chart.group {
+        ChartGroup::Lines {
+            secondary: Some((start, _)),
+            ..
+        } if index >= start => secondary.unwrap_or(primary),
+        _ => primary,
+    }
 }
 
 /// The value-axis inputs from `chart`'s line series: cumulative stacked values when `stacked` is
@@ -951,13 +1109,21 @@ fn axis_line_values(chart: &Columns, stacked: bool) -> Option<Vec<Decimal>> {
                 .collect(),
         );
     }
-    Some(
-        chart
-            .line_series()
-            .iter()
-            .flat_map(|s| s.values.iter().copied().flatten())
-            .collect(),
-    )
+    let offset = match chart.group {
+        ChartGroup::Combo { bar_count, .. } => bar_count,
+        _ => 0,
+    };
+    let err_slice = chart.series_error_bars.get(offset..).unwrap_or(&[]);
+    let mut vals: Vec<Decimal> = chart
+        .line_series()
+        .iter()
+        .flat_map(|s| s.values.iter().copied().flatten())
+        .collect();
+    vals.extend(error_bars::error_bar_axis_values(
+        chart.line_series(),
+        err_slice,
+    ));
+    Some(vals)
 }
 
 /// `a` + `b`, with as many of its highest digits as a decimal holds ([`within_digits`]).
@@ -981,7 +1147,7 @@ pub(super) fn sum(a: Decimal, b: Decimal) -> Option<Decimal> {
 /// `digits` × 10^`exponent` with as many of its highest digits as 64 bits hold, the rest
 /// rounded half away from zero: a cache's 17 digits of a value and a value of other powers of
 /// ten can sum to more.
-fn within_digits(digits: i128, exponent: i32) -> Option<(i64, i32)> {
+pub(super) fn within_digits(digits: i128, exponent: i32) -> Option<(i64, i32)> {
     let fits = |drop: u32| {
         i128::from(TENTHS)
             .checked_pow(drop)
@@ -1004,7 +1170,7 @@ fn within_digits(digits: i128, exponent: i32) -> Option<(i64, i32)> {
 }
 
 /// −`value`, or `None` for the lowest digits, which have no opposite.
-fn negated(value: Decimal) -> Option<Decimal> {
+pub(super) fn negated(value: Decimal) -> Option<Decimal> {
     Some(Decimal {
         digits: value.digits.checked_neg()?,
         exponent: value.exponent,
@@ -1064,11 +1230,24 @@ fn line_width(width: StyleWidth, theme: &ShapeTheme, styles: i64) -> Option<Leng
 fn line_runs_items(
     look: &LineLook,
     points: &[Option<(Point, Point)>],
+    empty_date_slots: Option<&[bool]>,
     width: Option<Length>,
     (color, clip): (Rgb, Option<&GroupClip>),
 ) -> Option<Vec<Item>> {
+    let filtered: Vec<Option<(Point, Point)>>;
+    let slice = if let Some(empty) = empty_date_slots {
+        filtered = points
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| !empty.get(*slot).copied().unwrap_or(false))
+            .map(|(_, &pt)| pt)
+            .collect();
+        filtered.as_slice()
+    } else {
+        points
+    };
     let mut items = Vec::new();
-    for run in points.split(Option::is_none) {
+    for run in slice.split(Option::is_none) {
         let drawn: Vec<Point> = run
             .iter()
             .filter_map(|point| point.map(|(drawn, _)| drawn))
@@ -1202,6 +1381,28 @@ fn marker_span(
     (middle - reach, length)
 }
 
+/// Interior paint of a chart marker: solid RGB or a linear gradient resolved against `theme`.
+#[derive(Clone, Copy)]
+enum MarkerPaint<'a> {
+    Solid(Rgb),
+    Gradient(
+        &'a LinearGradient,
+        &'a f_office_drawingml::color::SchemeColors,
+    ),
+}
+
+impl MarkerPaint<'_> {
+    /// Emits the filled interior item for `commands` inside `bounds`.
+    fn fill_item(self, commands: Vec<PathCommand>, bounds: (Point, Point)) -> Option<Item> {
+        match self {
+            Self::Solid(color) => Some(path(commands, color)),
+            Self::Gradient(gradient, colors) => gradient
+                .fill_path(commands, FillRule::NonZero, bounds, colors)
+                .map(Item::Gradient),
+        }
+    }
+}
+
 /// The items of `marker` at a series point whose exact place is `point`: its fill, then its
 /// outline with flat ends and round joins when it has one, each in its own color or the
 /// series' (`series`, as the file gives it and as drawn), on the dots of `device` as
@@ -1220,7 +1421,6 @@ fn marker_items(
             .map(|(rgb, alpha)| on_white(rgb, alpha)),
         None => Some(series.1),
     };
-    // The outline's color and width, or none for a marker without an outline.
     let outline = match &marker.outline {
         Some(outline) => match (
             resolved(&outline.color),
@@ -1231,15 +1431,20 @@ fn marker_items(
         },
         None => None,
     };
-    let (Some(size), Some(fill)) = (marker_size(marker, theme), resolved(&marker.fill)) else {
+    let Some(size) = marker_size(marker, theme) else {
         return Vec::new();
+    };
+    let interior = match &marker.gradient {
+        Some(gradient) => MarkerPaint::Gradient(gradient, &theme.colors),
+        None => match resolved(&marker.fill) {
+            Some(color) => MarkerPaint::Solid(color),
+            None => return Vec::new(),
+        },
     };
     let width = outline.map_or(Length::ZERO, |(_, width)| width);
     let w = width.div_toward_zero(2);
-    // The outline's color and its half width on each side of the edge.
     let edge = outline.map(|(color, _)| (color, w));
     let odd_outline = device.count(width, Rounding::HalfUp).rem_euclid(2) == 1;
-    // The corners of a part's box, its top left and its bottom right.
     let span = |part: MarkerPart| {
         let (left, across) = marker_span(device, part, size, odd_outline, (point.x, true));
         let (top, down) = marker_span(device, part, size, odd_outline, (point.y, false));
@@ -1257,86 +1462,123 @@ fn marker_items(
     };
     let square =
         |(a, b): (Point, Point)| vec![a, Point { x: b.x, y: a.y }, b, Point { x: a.x, y: b.y }];
-    let corners = match marker.symbol {
+    match marker.symbol {
         MarkerSymbol::Circle => {
             let (a, b) = span(MarkerPart::Whole);
             let (center, r) = (middle((a, b)), (b.x - a.x).div_toward_zero(2));
-            return circle_items(center, r, fill, edge);
+            circle_items(center, r, interior, edge)
         }
         MarkerSymbol::X | MarkerSymbol::Star => {
-            let mut items = if marker.fill.is_some() {
-                outlined(&square(span(MarkerPart::Even)), fill, edge)
+            let box_span = span(MarkerPart::Even);
+            let mut items = if marker.fill.is_some() || marker.gradient.is_some() {
+                outlined(&square(box_span), box_span, interior, edge)
             } else {
                 Vec::new()
             };
-            let Some((color, _)) = outline else {
-                return items;
-            };
-            let (a, b) = span(MarkerPart::Lines);
-            let mut strokes = vec![(a, b), (Point { x: a.x, y: b.y }, Point { x: b.x, y: a.y })];
-            if marker.symbol == MarkerSymbol::Star {
-                let x = middle((a, b)).x;
-                strokes.push((Point { x, y: a.y }, Point { x, y: b.y }));
+            if let Some((color, _)) = outline {
+                let (a, b) = span(MarkerPart::Lines);
+                items.push(path(
+                    cross_marker_commands((a, b), marker.symbol == MarkerSymbol::Star, w),
+                    color,
+                ));
             }
-            let commands = strokes
-                .into_iter()
-                .filter_map(|(from, to)| stroke::band(from, to, w))
-                .flatten()
-                .collect();
-            items.push(path(commands, color));
-            return items;
+            items
         }
-        MarkerSymbol::Square => square(span(MarkerPart::Whole)),
+        MarkerSymbol::Square => {
+            let b = span(MarkerPart::Whole);
+            outlined(&square(b), b, interior, edge)
+        }
         MarkerSymbol::Diamond => {
             let (a, b) = span(MarkerPart::Even);
             let m = middle((a, b));
-            vec![
+            let corners = [
                 Point { x: m.x, y: a.y },
                 Point { x: b.x, y: m.y },
                 Point { x: m.x, y: b.y },
                 Point { x: a.x, y: m.y },
-            ]
+            ];
+            outlined(&corners, (a, b), interior, edge)
         }
         MarkerSymbol::Triangle => {
             let (a, b) = span(MarkerPart::Even);
-            vec![
+            let corners = [
                 Point {
                     x: middle((a, b)).x,
                     y: a.y,
                 },
                 b,
                 Point { x: a.x, y: b.y },
-            ]
+            ];
+            outlined(&corners, (a, b), interior, edge)
         }
-    };
-    outlined(&corners, fill, edge)
+    }
 }
 
-/// The items of a circle marker around `center` with the radius `r`: a disc filled in `fill`,
+/// Stroke bands for an `X` or `Star` marker inside `(a, b)` with half-width `w`.
+fn cross_marker_commands((a, b): (Point, Point), star: bool, w: Length) -> Vec<PathCommand> {
+    let mut strokes = vec![(a, b), (Point { x: a.x, y: b.y }, Point { x: b.x, y: a.y })];
+    if star {
+        let x = a.x + (b.x - a.x).div_toward_zero(2);
+        strokes.push((Point { x, y: a.y }, Point { x, y: b.y }));
+    }
+    strokes
+        .into_iter()
+        .filter_map(|(from, to)| stroke::band(from, to, w))
+        .flatten()
+        .collect()
+}
+
+/// The items of a circle marker around `center` with the radius `r`: a disc filled with `paint`,
 /// then, when `edge` gives its color and half width, a ring that wide on each side of its edge
-/// in that color, or one wider disc when that color is the fill's.
-fn circle_items(center: Point, r: Length, fill: Rgb, edge: Option<(Rgb, Length)>) -> Vec<Item> {
+/// in that color, or one wider disc when a solid fill matches the outline color.
+fn circle_items(
+    center: Point,
+    r: Length,
+    paint: MarkerPaint<'_>,
+    edge: Option<(Rgb, Length)>,
+) -> Vec<Item> {
+    let bounds = (
+        Point {
+            x: center.x - r,
+            y: center.y - r,
+        },
+        Point {
+            x: center.x + r,
+            y: center.y + r,
+        },
+    );
     let Some((color, w)) = edge else {
-        return vec![path(stroke::disc(center, r).to_vec(), fill)];
+        return paint
+            .fill_item(stroke::disc(center, r).to_vec(), bounds)
+            .into_iter()
+            .collect();
     };
-    if fill == color {
-        return vec![path(stroke::disc(center, r + w).to_vec(), fill)];
+    if matches!(paint, MarkerPaint::Solid(fill) if fill == color) {
+        return vec![path(stroke::disc(center, r + w).to_vec(), color)];
     }
     let mut ring = stroke::disc(center, r + w).to_vec();
     ring.extend(stroke::disc(center, r - w));
-    vec![
-        path(stroke::disc(center, r).to_vec(), fill),
-        Item::Path(PathItem {
-            commands: ring,
-            color,
-            fill_rule: FillRule::EvenOdd,
-        }),
-    ]
+    let mut items: Vec<Item> = paint
+        .fill_item(stroke::disc(center, r).to_vec(), bounds)
+        .into_iter()
+        .collect();
+    items.push(Item::Path(PathItem {
+        commands: ring,
+        color,
+        fill_rule: FillRule::EvenOdd,
+    }));
+    items
 }
 
-/// The shape of `corners` filled in `fill`, then, when `edge` gives its color and half width,
-/// its outline that wide on each side of its edge, with round joins, in that color.
-fn outlined(corners: &[Point], fill: Rgb, edge: Option<(Rgb, Length)>) -> Vec<Item> {
+/// The shape of `corners` filled with `paint` over `bounds`, then, when `edge` gives its color
+/// and half width, its outline that wide on each side of its edge, with round joins, in that
+/// color.
+fn outlined(
+    corners: &[Point],
+    bounds: (Point, Point),
+    paint: MarkerPaint<'_>,
+    edge: Option<(Rgb, Length)>,
+) -> Vec<Item> {
     let mut shape: Vec<PathCommand> = corners
         .iter()
         .enumerate()
@@ -1349,7 +1591,7 @@ fn outlined(corners: &[Point], fill: Rgb, edge: Option<(Rgb, Length)>) -> Vec<It
         })
         .collect();
     shape.push(PathCommand::Close);
-    let mut items = vec![path(shape, fill)];
+    let mut items: Vec<Item> = paint.fill_item(shape, bounds).into_iter().collect();
     if let Some((color, half)) = edge {
         items.push(path(stroke::round_outline(corners, half), color));
     }
@@ -1638,7 +1880,7 @@ impl Layout<'_> {
             // quirk: ChartPlotArea::FontLines (src/quirks.rs)
             PlotRule::FontLines => self.font_line_axes_and_plot(chart, frame)?,
         };
-        let legend_plot = self.legend_plot_for(chart, secondary.as_ref(), plot)?;
+        let legend_plot = self.legend_plot_for(chart, (&axis, secondary.as_ref()), plot)?;
         let across = self.axis_across(chart, frame, &mut plot)?;
         if plot.right <= plot.left
             || plot.bottom <= plot.top
@@ -1648,7 +1890,15 @@ impl Layout<'_> {
         }
         let up = BarDirection::Up;
         let mut items = self.plot_area_fill(chart, plot);
+        items.extend(self.minor_gridlines(chart, (&axis, up), plot));
         items.extend(self.gridlines(chart, (&axis, up), plot));
+        match &across {
+            Across::Values(x_axis, _) => {
+                items.extend(self.x_minor_gridlines(chart, x_axis, plot));
+                items.extend(self.x_gridlines(chart, x_axis, plot));
+            }
+            Across::Bands => items.extend(self.category_gridlines(chart, up, plot)),
+        }
         items.extend(self.plot_area_border(chart, plot));
         let crossing = self.place(&axis, up.values(plot), axis.crossing)?;
         let (group, data_labels) = self.group_and_axes(
@@ -1776,6 +2026,7 @@ impl Layout<'_> {
             ChartGroup::Columns { gap, overlap, .. } => {
                 let up = (axis, BarDirection::Up);
                 items.extend(self.bars(chart, (*gap, *overlap), up, (plot, crossing)));
+                items.extend(self.bar_error_bars(chart, (*gap, *overlap), up, plot));
                 let context = self.context;
                 let data_labels = decisions::chart_data_labels(&context.quirks, || {
                     self.data_labels(chart, (*gap, *overlap), up, (plot, frame))
@@ -1790,14 +2041,18 @@ impl Layout<'_> {
             | ChartGroup::Pie { .. }
             | ChartGroup::Doughnut { .. } => Some((Vec::new(), None)),
             ChartGroup::Lines { looks, extras, .. } => {
-                let mut lines = self.series_lines(chart, looks, (axis, across), plot)?;
+                let mut lines = self.line_error_bars(chart, (axis, secondary, across), plot);
+                lines.extend(self.series_lines(chart, looks, (axis, secondary, across), plot)?);
                 if let Some(extras) = extras.as_deref() {
                     self.append_line_extras(chart, extras, (axis, plot, crossing), &mut lines)?;
                 }
                 self.append_lines_and_axes(chart, axis, plot, (lines, axis_line), &mut items);
+                if let (Some(sec), Some(sec_axis)) = (chart.secondary_axis.as_deref(), secondary) {
+                    items.extend(self.secondary_value_axis(sec, sec_axis, plot));
+                }
                 let context = self.context;
                 let data_labels = decisions::chart_data_labels(&context.quirks, || {
-                    self.line_data_labels(chart, looks, axis, (plot, frame))
+                    self.line_data_labels(chart, looks, (axis, secondary), (plot, frame))
                 });
                 Some((items, data_labels))
             }
@@ -1822,7 +2077,7 @@ impl Layout<'_> {
                 Some((items, data_labels))
             }
             ChartGroup::Scatter { looks, .. } => {
-                let lines = self.series_lines(chart, looks, (axis, across), plot)?;
+                let lines = self.series_lines(chart, looks, (axis, None, across), plot)?;
                 self.append_lines_and_axes(chart, axis, plot, (lines, axis_line), &mut items);
                 Some((items, None))
             }
@@ -1835,16 +2090,23 @@ impl Layout<'_> {
                 let up = (axis, BarDirection::Up);
                 let line_axis = secondary.unwrap_or(axis);
                 items.extend(self.bars(chart, (*gap, *overlap), up, (plot, crossing)));
+                items.extend(self.bar_error_bars(chart, (*gap, *overlap), up, plot));
                 let context = self.context;
                 let data_labels = decisions::chart_data_labels(&context.quirks, || {
                     let mut all = self.data_labels(chart, (*gap, *overlap), up, (plot, frame))?;
-                    all.extend(self.line_data_labels(chart, looks, line_axis, (plot, frame))?);
+                    all.extend(self.line_data_labels(
+                        chart,
+                        looks,
+                        (line_axis, None),
+                        (plot, frame),
+                    )?);
                     Some(all)
                 });
-                let lines = self.series_lines(chart, looks, (line_axis, across), plot)?;
+                let mut lines = self.line_error_bars(chart, (line_axis, None, across), plot);
+                lines.extend(self.series_lines(chart, looks, (line_axis, None, across), plot)?);
                 self.append_lines_and_axes(chart, axis, plot, (lines, axis_line), &mut items);
                 if let (Some(sec), Some(sec_axis)) = (chart.secondary_axis.as_deref(), secondary) {
-                    items.extend(self.secondary_value_axis(chart, sec, sec_axis, plot));
+                    items.extend(self.secondary_value_axis(sec, sec_axis, plot));
                 }
                 Some((items, data_labels))
             }
@@ -1988,7 +2250,7 @@ impl Layout<'_> {
             if let (Some(sec), Some(sec_axis)) =
                 (chart.secondary_axis.as_deref(), secondary.as_ref())
             {
-                let sec_line = self.chart_line(chart, sec.label_size)?;
+                let sec_line = self.line_of(&styled_props(&sec.font, sec.label_size, sec.style))?;
                 let sec_most = room_units(height, sec_line);
                 if sec_axis.steps > sec_most {
                     secondary = Some(ValueAxis::for_secondary(chart, sec, sec_most)?);
@@ -2008,11 +2270,15 @@ impl Layout<'_> {
     fn legend_plot_for(
         &mut self,
         chart: &Columns,
-        secondary: Option<&ValueAxis>,
+        (axis, secondary): (&ValueAxis, Option<&ValueAxis>),
         mut plot: Edges<Length>,
     ) -> Option<Edges<Length>> {
         if let RightLabels::Shown(right_room) = self.right_labels_room(chart, secondary)? {
             plot.right = plot.right + right_room + CHART_LINES_LABEL_START - CHART_PLOT_RIGHT;
+        } else if primary_value_at_right(chart) && !chart.axis_forms.value_deleted {
+            let widest = self.widest_label(chart, axis)?;
+            let gap = self.value_lines(chart)?.label_gap()?;
+            plot.right = plot.right + widest + gap + CHART_LINES_LABEL_START - CHART_PLOT_RIGHT;
         }
         plot.right += self.secondary_axis_title_room(chart)?;
         Some(plot)
@@ -2031,8 +2297,11 @@ impl Layout<'_> {
         if sec.labels_hidden {
             return Some(RightLabels::Absent);
         }
-        let sec_lines = self.lines_of(&chart_props(chart, sec.label_size))?;
-        let widest = self.widest_formatted_label(chart, sec_axis, (&sec.format, sec.label_size))?;
+        let sec_lines = self.lines_of(&styled_props(&sec.font, sec.label_size, sec.style))?;
+        let widest = self.widest_formatted_label(
+            sec_axis,
+            (&sec.format, &sec.font, sec.label_size, sec.style),
+        )?;
         Some(RightLabels::Shown(widest + sec_lines.label_gap()?))
     }
 
@@ -2057,13 +2326,22 @@ impl Layout<'_> {
         } else {
             Some(self.widest_label(chart, axis)?)
         };
-        let right_room = match self.right_labels_room(chart, secondary)? {
-            RightLabels::Absent => None,
-            RightLabels::Shown(room) => Some(room),
+        let (left_widest, right_room) = if primary_value_at_right(chart) {
+            let room = match widest {
+                Some(w) => Some(w + self.value_lines(chart)?.label_gap()?),
+                None => None,
+            };
+            (None, room)
+        } else {
+            let room = match self.right_labels_room(chart, secondary)? {
+                RightLabels::Absent => None,
+                RightLabels::Shown(room) => Some(room),
+            };
+            (widest, room)
         };
         let labels_below = !chart.axis_forms.category_hidden
             && (axis.crossing == axis.low || chart.axis_forms.low_labels);
-        self.label_plot(chart, (widest, right_room), labels_below, frame)
+        self.label_plot(chart, (left_widest, right_room), labels_below, frame)
     }
 
     /// The plot area of [`Self::font_line_axes_and_plot`] whose labels at the left are `widest` wide at
@@ -2148,7 +2426,7 @@ impl Layout<'_> {
         let mut min_left =
             left_labels.map_or(frame.left, |w| frame.left + CHART_LINES_OUTER_GAP + w);
         if let Some(table) = chart.data_table.as_deref() {
-            let metrics = self.data_table_metrics(chart, table)?;
+            let metrics = self.data_table_metrics(chart, table, None)?;
             min_left = min_left.max(frame.left + CHART_DATA_TABLE_MANUAL_LEFT + metrics.stub_width);
         }
         let max_right = right_room.map_or(frame.right, |room| {
@@ -2185,9 +2463,15 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<(Length, Length, Length)> {
         if let Some(table) = chart.data_table.as_deref() {
-            let metrics = self.data_table_metrics(chart, table)?;
+            let base = self.data_table_metrics(chart, table, None)?;
+            let plot_left = left.max(frame.left + CHART_DATA_TABLE_LEFT + base.stub_width);
+            let metrics = if matches!(chart.group, ChartGroup::Columns3D { .. }) {
+                base
+            } else {
+                self.data_table_metrics(chart, table, Some((plot_left, right)))?
+            };
             return Some((
-                left.max(frame.left + CHART_DATA_TABLE_LEFT + metrics.stub_width),
+                plot_left,
                 right,
                 lines.legend_room()? + metrics.total_height + CHART_DATA_TABLE_BOTTOM,
             ));
@@ -2411,7 +2695,7 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<Length> {
         if let Some(table) = chart.data_table.as_deref() {
-            let metrics = self.data_table_metrics(chart, table)?;
+            let metrics = self.data_table_metrics(chart, table, Some((plot.left, plot.right)))?;
             return Some(metrics.total_height + CHART_DATA_TABLE_BOTTOM);
         }
         let lines = self.label_lines(chart)?;
@@ -2436,17 +2720,29 @@ impl Layout<'_> {
     /// target does not write a label in it.
     fn widest_label(&mut self, chart: &Columns, axis: &ValueAxis) -> Option<Length> {
         let format = chart.value_format.as_ref()?;
-        self.widest_formatted_label(chart, axis, (format, chart.value_label_size))
+        self.widest_formatted_label(
+            axis,
+            (
+                format,
+                &chart.font,
+                chart.value_label_size,
+                chart.axis_styles.value,
+            ),
+        )
     }
 
-    /// The width of the widest label of `axis` in `format` at `size` half-points.
+    /// The width of the widest label of `axis` in `format` with `font`, `size`, and `style`.
     fn widest_formatted_label(
         &mut self,
-        chart: &Columns,
         axis: &ValueAxis,
-        (format, size): (&LabelFormat, i64),
+        (format, font, size, style): (
+            &LabelFormat,
+            &crate::props::FontRef,
+            i64,
+            crate::chart::AxisTextStyle,
+        ),
     ) -> Option<Length> {
-        let props = chart_props(chart, size);
+        let props = styled_props(font, size, style);
         let widths = axis
             .labels()
             .map(|value| Some(self.written_width(&props, &format.write(value)?)))
@@ -2535,7 +2831,7 @@ impl Layout<'_> {
             any_outlined |= self.push_series_bars(
                 (&clusters, &spans),
                 (axis, direction, plot, crossing),
-                (index, one, outline),
+                (index, one, outline, chart.axis_forms.is_reversed()),
                 theme,
                 &mut items,
             );
@@ -2557,10 +2853,11 @@ impl Layout<'_> {
         &self,
         (clusters, spans): (&Clusters, &bars::BarSpans),
         (axis, direction, plot, crossing): (&ValueAxis, BarDirection, Edges<Length>, Length),
-        (index, one, outline): (
+        (index, one, outline, reversed): (
             i64,
             &crate::chart::Series,
             Option<(Rgb, f_office_paint::Opacity, Length)>,
+            bool,
         ),
         theme: &ShapeTheme,
         items: &mut Vec<Item>,
@@ -2579,7 +2876,7 @@ impl Layout<'_> {
                 (clusters, spans),
                 (axis, direction, plot, crossing),
                 (index, category, value),
-                exact,
+                (exact, reversed),
             ) else {
                 continue;
             };
@@ -2611,7 +2908,7 @@ impl Layout<'_> {
         (clusters, spans): (&Clusters, &bars::BarSpans),
         (axis, direction, plot, crossing): (&ValueAxis, BarDirection, Edges<Length>, Length),
         (index, category, value): (i64, i64, Decimal),
-        exact: bool,
+        (exact, reversed): (bool, bool),
     ) -> Option<((Length, Length), (Length, Length))> {
         let start = clusters.start((category, index))?;
         let (from_val, to_val) = spans.endpoints((index, category), (axis.crossing, value))?;
@@ -2623,7 +2920,7 @@ impl Layout<'_> {
             snap(axis.along(span, from_val)?)
         };
         let to_px = snap(axis.along(span, to_val)?);
-        let (first, last) = direction.part(plot, start, clusters.thickness);
+        let (first, last) = direction.part_in(plot, start, clusters.thickness, reversed);
         let (run, values) = (
             (snap(first), snap(last)),
             (from_px.min(to_px), from_px.max(to_px)),
@@ -2645,7 +2942,7 @@ impl Layout<'_> {
         &self,
         chart: &Columns,
         looks: &[LineLook],
-        (axis, across): (&ValueAxis, Across<'_>),
+        (axis, secondary, across): (&ValueAxis, Option<&ValueAxis>, Across<'_>),
         plot: Edges<Length>,
     ) -> Option<Vec<Item>> {
         let theme = &self.shaper.theme().shapes;
@@ -2675,9 +2972,10 @@ impl Layout<'_> {
             let values = stacked
                 .get(index)
                 .map_or(one.values.as_slice(), Vec::as_slice);
+            let series_axis = line_axis_for(chart, index, axis, secondary);
             let Some(points) = self.series_points(
                 chart,
-                (axis, across),
+                (series_axis, across),
                 plot,
                 (offset + index, values, clip.is_some()),
             ) else {
@@ -2687,6 +2985,10 @@ impl Layout<'_> {
             items.extend(line_runs_items(
                 look,
                 &points,
+                chart
+                    .empty_date_slots
+                    .get(offset + index)
+                    .map(Vec::as_slice),
                 width.flatten(),
                 (color, clip.as_ref()),
             )?);
@@ -2840,7 +3142,12 @@ impl Layout<'_> {
                 let middle = (plot.right - plot.left)
                     .checked_mul(point.checked_mul(2)?.checked_add(1)?)?
                     .div_toward_zero(bands);
-                Some((self.device.snap(plot.left + middle), plot.left + middle))
+                let exact = if chart.axis_forms.is_reversed() {
+                    plot.right - middle
+                } else {
+                    plot.left + middle
+                };
+                Some((self.device.snap(exact), exact))
             }
             Across::Values(x_axis, x_values) => {
                 let x = *x_values.get(index)?.get(usize::try_from(point).ok()?)?;
@@ -2872,6 +3179,52 @@ impl Layout<'_> {
         items
     }
 
+    /// The value axis' minor gridlines in `plot`, painted immediately before major gridlines.
+    fn minor_gridlines(
+        &self,
+        chart: &Columns,
+        (axis, direction): (&ValueAxis, BarDirection),
+        plot: Edges<Length>,
+    ) -> Vec<Item> {
+        let Some(look) = &chart.minor_gridlines else {
+            return Vec::new();
+        };
+        self.axis_minor_gridlines(look, (axis, chart.scale.minor_unit, direction), plot)
+    }
+
+    /// A scatter chart's vertical x-axis minor gridlines in `plot`, painted immediately before
+    /// scatter x-axis major gridlines.
+    fn x_minor_gridlines(
+        &self,
+        chart: &Columns,
+        x_axis: &ValueAxis,
+        plot: Edges<Length>,
+    ) -> Vec<Item> {
+        let Some(look) = &chart.x_minor_gridlines else {
+            return Vec::new();
+        };
+        let minor_unit = match chart.group {
+            ChartGroup::Scatter { x_scale, .. } => x_scale.minor_unit,
+            _ => None,
+        };
+        self.axis_minor_gridlines(look, (x_axis, minor_unit, BarDirection::Right), plot)
+    }
+
+    /// Minor gridlines of `axis` in `look`, running across `direction.run_ends(plot)` at each
+    /// minor tick from [`ValueAxis::minor_labels`].
+    fn axis_minor_gridlines(
+        &self,
+        look: &ShapeLook,
+        (axis, explicit_minor, direction): (&ValueAxis, Option<Decimal>, BarDirection),
+        plot: Edges<Length>,
+    ) -> Vec<Item> {
+        axis.minor_labels(explicit_minor)
+            .into_iter()
+            .filter_map(|value| self.place(axis, direction.values(plot), value))
+            .flat_map(|at| self.value_line(look, direction, direction.run_ends(plot), at))
+            .collect()
+    }
+
     /// The value axis' major gridlines in the plot area `plot` across its run, one at each
     /// label but the crossing, before the bars, placed as [`Self::place`] places them on the
     /// value axis that runs in the direction `direction`.
@@ -2885,6 +3238,69 @@ impl Layout<'_> {
             return Vec::new();
         };
         let axis_drawn = chart.axis.line(&self.shaper.theme().shapes).is_some();
+        self.axis_gridlines(look, axis_drawn, (axis, direction), plot)
+    }
+
+    /// A scatter chart's vertical x-axis major gridlines in `plot` from `plot.top` to
+    /// `plot.bottom`, skipping `x_axis.crossing` when the left value-axis line is drawn.
+    fn x_gridlines(&self, chart: &Columns, x_axis: &ValueAxis, plot: Edges<Length>) -> Vec<Item> {
+        let Some(look) = &chart.x_gridlines else {
+            return Vec::new();
+        };
+        let axis_drawn = chart.value_axis.line(&self.shaper.theme().shapes).is_some();
+        self.axis_gridlines(look, axis_drawn, (x_axis, BarDirection::Right), plot)
+    }
+
+    /// A 2-D category chart's major gridlines (`<c:catAx><c:majorGridlines>`) running along the
+    /// value-axis span (`direction.value_ends(plot)`): at the `n + 1` category slot boundaries for
+    /// `crossBetween="between"` (`0..=n`), or at the `n` point positions for `crossBetween="midCat"`
+    /// (`0..n` across `n - 1` intervals), omitting edge `0` when the value-axis line is drawn.
+    fn category_gridlines(
+        &self,
+        chart: &Columns,
+        direction: BarDirection,
+        plot: Edges<Length>,
+    ) -> Vec<Item> {
+        let Some(look) = &chart.x_gridlines else {
+            return Vec::new();
+        };
+        let Ok(count) = i64::try_from(chart.categories) else {
+            return Vec::new();
+        };
+        let steps = if chart.group.is_mid_cat() {
+            count - 1
+        } else {
+            count
+        };
+        if steps <= 0 {
+            return Vec::new();
+        }
+        let reversed = chart.axis_forms.is_reversed();
+        let axis_drawn = chart.value_axis.line(&self.shaper.theme().shapes).is_some();
+        let run = direction.run(plot);
+        let span = direction.value_ends(plot);
+        let start = i64::from(axis_drawn);
+        (start..=steps)
+            .filter_map(|edge| {
+                Some(direction.at_in(
+                    plot,
+                    run.checked_mul(edge)?.div_toward_zero(steps),
+                    reversed,
+                ))
+            })
+            .flat_map(|at| self.run_line(look, direction, span, at))
+            .collect()
+    }
+
+    /// Major gridlines of `axis` in `look`, running across `direction.run_ends(plot)` at each
+    /// major label placed by [`Self::place`], omitting `axis.crossing` when `axis_drawn`.
+    fn axis_gridlines(
+        &self,
+        look: &ShapeLook,
+        axis_drawn: bool,
+        (axis, direction): (&ValueAxis, BarDirection),
+        plot: Edges<Length>,
+    ) -> Vec<Item> {
         axis.labels()
             .filter(|&value| !axis_drawn || value != axis.crossing)
             .filter_map(|value| self.place(axis, direction.values(plot), value))
@@ -2903,11 +3319,15 @@ impl Layout<'_> {
         (axis, direction): (&ValueAxis, BarDirection),
         plot: Edges<Length>,
     ) -> Vec<Item> {
+        let reversed = match direction {
+            BarDirection::Up => primary_value_at_right(chart),
+            BarDirection::Right => chart.axis_forms.is_reversed(),
+        };
         let mut items = self.run_line(
             &chart.value_axis,
             direction,
             direction.value_ends(plot),
-            direction.at(plot, Length::ZERO),
+            direction.at_in(plot, Length::ZERO, reversed),
         );
         if !chart.ticks.value {
             return items;
@@ -2917,7 +3337,7 @@ impl Layout<'_> {
         };
         for value in axis.labels() {
             if let Some(at) = self.place(axis, direction.values(plot), value) {
-                let outside = direction.before_run(plot, length);
+                let outside = direction.before_run_in(plot, length, reversed);
                 items.extend(self.value_line(&chart.value_axis, direction, outside, at));
             }
         }
@@ -2928,7 +3348,6 @@ impl Layout<'_> {
     /// along `plot.right`.
     fn secondary_value_axis(
         &mut self,
-        chart: &Columns,
         sec: &SecondaryValueAxis,
         axis: &ValueAxis,
         plot: Edges<Length>,
@@ -2938,7 +3357,7 @@ impl Layout<'_> {
             return items;
         }
         let Some(length) = self
-            .lines_of(&chart_props(chart, sec.label_size))
+            .lines_of(&styled_props(&sec.font, sec.label_size, sec.style))
             .map(LabelLines::top_part)
         else {
             return items;
@@ -2989,11 +3408,16 @@ impl Layout<'_> {
         if count == 0 {
             return Vec::new();
         }
+        let reversed = chart.axis_forms.is_reversed();
         let run = direction.run(plot);
         let ticks = direction.below(crossing, length);
         (0..=count)
             .filter_map(|edge| {
-                Some(direction.at(plot, run.checked_mul(edge)?.div_toward_zero(count)))
+                Some(direction.at_in(
+                    plot,
+                    run.checked_mul(edge)?.div_toward_zero(count),
+                    reversed,
+                ))
             })
             .flat_map(|at| self.run_line(&chart.axis, direction, ticks, at))
             .collect()
@@ -3087,7 +3511,7 @@ impl Layout<'_> {
 
     /// The single line height of the chart's font at the exact length `size`.
     pub(super) fn chart_line_at(&mut self, chart: &Columns, size: Length) -> Option<Length> {
-        let mut props = chart_props(chart, 0);
+        let mut props = styled_props(&chart.font, 0, crate::chart::AxisTextStyle::default());
         props.exact_size = Some(size);
         self.line_of(&props)
     }
@@ -3098,12 +3522,12 @@ impl Layout<'_> {
         Some(self.shaper.faces().get(face)?.line_height())
     }
 
-    /// The win line and the top of the chart's font at the label size, the category labels'.
+    /// The win line and the top of the category axis' font at the label size.
     fn label_lines(&mut self, chart: &Columns) -> Option<LabelLines> {
-        self.lines_of(&chart_props(chart, chart.label_size))
+        self.lines_of(&category_props(chart, chart.label_size))
     }
 
-    /// The win line and the top of the chart's font at the value labels' size.
+    /// The win line and the top of the value axis' font at the value labels' size.
     fn value_lines(&mut self, chart: &Columns) -> Option<LabelLines> {
         self.lines_of(&chart_props(chart, chart.value_label_size))
     }
@@ -3265,12 +3689,28 @@ pub(super) fn legend_entry_props(
     props
 }
 
-/// The run properties of the chart's text at `size` half-points.
+/// The run properties of the value axis' text at `size` half-points.
 fn chart_props(chart: &Columns, size: i64) -> RunProps {
+    styled_props(&chart.font, size, chart.axis_styles.value)
+}
+
+/// The run properties of the category axis' (or scatter x-axis') text at `size` half-points.
+fn category_props(chart: &Columns, size: i64) -> RunProps {
+    styled_props(chart.category_font(), size, chart.axis_styles.category)
+}
+
+/// Run properties with `font`, `size` half-points, and axis emphasis `style`.
+fn styled_props(
+    font: &crate::props::FontRef,
+    size: i64,
+    style: crate::chart::AxisTextStyle,
+) -> RunProps {
     RunProps {
-        font_ascii: Some(chart.font.clone()),
-        font_hansi: Some(chart.font.clone()),
+        font_ascii: Some(font.clone()),
+        font_hansi: Some(font.clone()),
         size: Some(size),
+        bold: style.bold.then_some(true),
+        italic: style.italic.then_some(true),
         ..RunProps::default()
     }
 }
@@ -3280,6 +3720,7 @@ mod bars;
 mod categories;
 mod columns_3d;
 mod data_table;
+mod error_bars;
 mod labels;
 mod legend;
 mod legend_wraps;

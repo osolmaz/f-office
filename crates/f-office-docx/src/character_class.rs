@@ -208,6 +208,12 @@ pub(crate) const fn is_hangul(ch: char) -> bool {
     )
 }
 
+/// Whether `ch` is a half-width East Asian form or sign (Halfwidth Katakana, Halfwidth Hangul, or
+/// half-width forms/arrows/shapes in the Halfwidth and Fullwidth Forms block).
+pub(crate) const fn is_halfwidth_east_asian(ch: char) -> bool {
+    matches!(ch, '\u{FF61}'..='\u{FFDC}' | '\u{FFE8}'..='\u{FFEE}')
+}
+
 /// The characters above U+00FF that Windows code page 1252 has, in its bytes 0x80 to 0x9F, as
 /// the Unicode Consortium's mapping of the code page (`CP1252.TXT`) gives them.
 const CODE_PAGE_1252_ABOVE_LATIN_1: [char; 27] = [

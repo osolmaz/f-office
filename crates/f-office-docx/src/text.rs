@@ -11,8 +11,7 @@ use f_office_units::Length;
 use crate::character_class::{CharacterClass, in_code_page_1252};
 use crate::props::{BidiLanguageClass, EastAsianScript, FontRef, RunProps};
 use crate::styles::{
-    EastAsianCharset, EntryScript, FontClass, FontEntry, FontTable, PunctuationKerning,
-    SpaceBalance, Theme,
+    EastAsianCharset, EntryScript, FontClass, FontEntry, FontTable, SpaceBalance, Theme,
 };
 use crate::{ChosenFace, FaceMetrics, Fonts};
 
@@ -241,7 +240,23 @@ pub(crate) const TATWEEL: char = '\u{0640}';
 
 /// The fonts that Word tries, in order, for an East Asian character that the run's
 /// East Asian font has no glyph for.
-const EAST_ASIAN_GLYPH_FALLBACK: [&str; 3] = ["MS Mincho", "Yu Gothic", "Microsoft JhengHei"];
+const EAST_ASIAN_GLYPH_FALLBACK: [&str; 4] = [
+    "MS Mincho",
+    "Yu Gothic",
+    "Malgun Gothic",
+    "Microsoft JhengHei",
+];
+
+/// The East Asian glyph fallback order when the run's East Asian face is `Times New Roman`,
+/// which tries `SimSun` and `Batang` before `Microsoft JhengHei` after `MS Mincho` and
+/// `Yu Gothic`.
+const TIMES_EAST_ASIAN_GLYPH_FALLBACK: [&str; 5] = [
+    "MS Mincho",
+    "Yu Gothic",
+    "SimSun",
+    "Batang",
+    "Microsoft JhengHei",
+];
 
 /// The character that stands for `w:noBreakHyphen`, which looks like a hyphen-minus but never
 /// breaks. It is a private-use character, because Word's PDFs give the element the text of a
@@ -331,8 +346,8 @@ use decisions::Invisible;
 pub(crate) use decisions::StandInLines;
 pub use decisions::{ShaperSettings, SingleLine};
 pub(crate) use face::{
-    BackgroundSource, BalanceWidth, ColorEmojiMode, GapIsland, RunBorder, RunBorderIndex,
-    SeaLineBreak, ShapedBreak, TrailingItalic,
+    BackgroundSource, BalanceWidth, ColorEmojiMode, GapIsland, NoBreakSpaceWidth, RunBorder,
+    RunBorderIndex, SeaLineBreak, ShapedBreak, TrailingItalic,
 };
 pub(crate) use script::complex_script as is_complex_script;
 
@@ -873,6 +888,11 @@ pub struct Shaper<'a> {
     /// Whether the document's default run properties name an East Asian font or East Asian theme
     /// slot in `w:eastAsia` / `w:eastAsiaTheme` ([`Self::names_east_asian_default`]).
     east_asian_default: bool,
+    /// Sticky East Asian fallback family from the immediately preceding glyph in the current
+    /// paragraph (paired with the primary East Asian face it fell back from), so consecutive
+    /// glyphs missing from the primary face stay in that fallback font until a non-fallback glyph
+    /// or line break resets it.
+    sticky_ea_fallback: Option<(FaceIndex, &'static str)>,
 }
 
 /// Owned, lifetime-free shaper state preserved across incremental layout steps.
@@ -928,6 +948,7 @@ impl<'a> Shaper<'a> {
             settings: state.settings,
             label: state.label,
             east_asian_default: state.east_asian_default,
+            sticky_ea_fallback: None,
         }
     }
 
@@ -1008,7 +1029,13 @@ impl<'a> Shaper<'a> {
             settings: *settings,
             label: false,
             east_asian_default: false,
+            sticky_ea_fallback: None,
         }
+    }
+
+    /// Clears the sticky East Asian fallback font (at paragraph boundaries or non-text pieces).
+    pub(crate) fn reset_sticky_ea_fallback(&mut self) {
+        self.sticky_ea_fallback = None;
     }
 
     /// Records whether the document's default run properties name an East Asian font or theme slot
@@ -1117,6 +1144,14 @@ impl<'a> Shaper<'a> {
         (size, per_em): (i64, i64),
         without_bias: bool,
     ) -> Option<i64> {
+        if glyph.ch == ' '
+            && matches!(
+                glyph.space,
+                SpaceKind::Balanced | SpaceKind::BalancedStretch | SpaceKind::BalancedShrink
+            )
+        {
+            return None;
+        }
         let face = self.faces().get(glyph.face)?;
         let avg = i64::from(face.metrics.average_width);
         let em = i64::from(face.metrics.units_per_em.max(1));
@@ -1242,12 +1277,31 @@ impl<'a> Shaper<'a> {
         )))
     }
 
+    /// Scales `length` by `face.scale` (`w:w`), using `average_width_scale` under
+    /// `ScaledSteps::NominalSum` and `percent / 100` otherwise.
+    pub(crate) fn scale_length_for_face(&self, face: &Face, length: Length) -> Length {
+        let Some(percent) = face
+            .scale
+            .filter(|&p| p > 0 && p != f_office_units::scale::PERCENT)
+        else {
+            return length;
+        };
+        if let Some((n_des, avg)) = self
+            .settings
+            .average_width_scale(Some(percent), i64::from(face.metrics.average_width))
+        {
+            return Length::from_units(f_office_units::div_round(length.units() * n_des, avg));
+        }
+        (length * percent).div_toward_zero(f_office_units::scale::PERCENT)
+    }
+
     /// Gives a balanced space either half an em (when `use_average_width` is false, or the face
-    /// uses the East Asian balance unit) or the face's scaled `OS/2` `xAvgCharWidth`, plus its
-    /// run's character spacing (twice the spacing when `w:balanceSingleByteDoubleByteWidth` is
-    /// set). The space keeps its own width for the PDF writer, as a kerned glyph does. When
-    /// `use_average_width` is true, marks the space [`SpaceKind::Balanced`] if balancing widened
-    /// it (`target > unspaced`) or `mark_unwidened` is true.
+    /// uses the East Asian balance unit) or the face's scaled `OS/2` `xAvgCharWidth`, scaled by
+    /// `w:w` (`face.scale`), plus its run's character spacing (twice the spacing when
+    /// `w:balanceSingleByteDoubleByteWidth` is set). The space keeps its own width for the PDF
+    /// writer, as a kerned glyph does. When `use_average_width` is true, marks the space
+    /// [`SpaceKind::Balanced`] if balancing widened it (`target > unspaced`) or `mark_unwidened`
+    /// is true.
     pub(crate) fn balance_space_width(
         &self,
         glyph: &mut Glyph,
@@ -1257,17 +1311,21 @@ impl<'a> Shaper<'a> {
         let Some(face) = self.faces().get(glyph.face) else {
             return;
         };
-        let target = if use_average_width && face.balance_width == face::BalanceWidth::AverageWidth
-        {
-            self.scaled_average_width(glyph.face)
-                .unwrap_or_else(|| face.size.div_toward_zero(2))
-        } else {
-            face.size.div_toward_zero(2)
-        };
+        let raw_target =
+            if use_average_width && face.balance_width == face::BalanceWidth::AverageWidth {
+                self.scaled_average_width(glyph.face)
+                    .unwrap_or_else(|| face.size.div_toward_zero(2))
+            } else {
+                face.size.div_toward_zero(2)
+            };
+        let target = self.scale_length_for_face(face, raw_target);
         let unspaced = if glyph.run_spacing == Length::ZERO {
             glyph.advance
         } else {
-            face.scale(i64::from(self.advance_units(face.font, glyph.ch, glyph.id)))
+            self.scale_length_for_face(
+                face,
+                face.scale(i64::from(self.advance_units(face.font, glyph.ch, glyph.id))),
+            )
         };
         let widened = target > unspaced;
         let final_advance = if glyph.run_spacing == Length::ZERO {
@@ -1291,6 +1349,7 @@ impl<'a> Shaper<'a> {
                 SpaceKind::BalancedStretch
             };
         }
+        glyph.counted = self.bold_counted_length(glyph);
     }
 
     /// Whether `glyph` occupies a full East Asian cell based on its character class and unscaled
@@ -1744,6 +1803,8 @@ impl<'a> Shaper<'a> {
         } else {
             size
         };
+        let balance_width = self.face_balance_width(&chosen.metrics, props);
+        let balance_bold_upm = self.face_balance_bold_upm(&chosen, balance_width, props);
         let mut face = Face {
             font: chosen.font,
             metrics: chosen.metrics,
@@ -1777,7 +1838,8 @@ impl<'a> Shaper<'a> {
             border: face::RunBorder::None,
             border_room: Length::ZERO,
             border_spec: None,
-            balance_width: self.face_balance_width(&chosen.metrics, props),
+            balance_width,
+            balance_bold_upm,
             math_symbol: (props.math == Some(true))
                 .then(|| self.symbol_font(props))
                 .flatten(),
@@ -1994,9 +2056,11 @@ impl<'a> Shaper<'a> {
     /// Measures the text of a list label into glyphs, as [`Self::measure`] does with the
     /// substitute faces of labels.
     pub fn measure_label(&mut self, props: &RunProps, text: &str, out: &mut Vec<Glyph>) {
+        self.reset_sticky_ea_fallback();
         self.label = true;
         self.measure(props, text, out);
         self.label = false;
+        self.reset_sticky_ea_fallback();
     }
 
     /// Measures text into glyphs. Hidden text has no glyphs.
@@ -2012,7 +2076,7 @@ impl<'a> Shaper<'a> {
         let text = mirrored(text, right_to_left);
         let text = text.as_ref();
         let start = out.len();
-        let symbol_font = self.symbol_font(props);
+        let symbol_font = self.any_symbol_font(props);
         let chars: Vec<char> = text.chars().collect();
         let unit_brackets = !right_to_left && self.mirrors_unit_brackets(props, &chars);
         // A stretch of characters of a shaped script takes its glyphs from the font's layout
@@ -2069,10 +2133,16 @@ impl<'a> Shaper<'a> {
             // the full size.
             let small = small_caps && (original.is_lowercase() || original.is_whitespace());
             for ch in upper(original, caps || small) {
-                let face = self.char_face(&faces, (ch, small, all_complex, numeric), props);
+                let (face, unsticky_ea_face) =
+                    self.char_face_resolved(&faces, (ch, small, all_complex, numeric), props, true);
                 if let Some(mut glyph) = face.and_then(|f| self.glyph(f, ch)) {
+                    glyph.unsticky_ea_face = unsticky_ea_face;
                     glyph.sizing = self.line_sizing(&faces, (ch, small, all_complex), glyph.face);
-                    glyph.ch = self.settings.symbol_text(ch, symbol_font, glyph.id);
+                    let mapped = self.settings.symbol_text(ch, symbol_font, glyph.id);
+                    if mapped != ch {
+                        glyph.symbol_source = Some(ch);
+                        glyph.ch = mapped;
+                    }
                     self.mark_bracket(&mut glyph, right_to_left, unit_brackets);
                     out.push(glyph);
                 }
@@ -2154,6 +2224,16 @@ impl<'a> Shaper<'a> {
         }
     }
 
+    /// Records the run's raw `w:spacing` on every non-part glyph before kerning so punctuation
+    /// kerning reads the same spacing both inside a run and across run boundaries.
+    fn record_run_spacing(measured: &mut [Glyph], spacing: Option<Length>) {
+        if let Some(spacing) = spacing.filter(|s| *s != Length::ZERO) {
+            for glyph in measured.iter_mut().filter(|g| !g.part) {
+                glyph.run_spacing = spacing;
+            }
+        }
+    }
+
     /// Applies the run's direction, optional ligatures and spacing to its measured glyphs.
     fn finish_run(&self, props: &RunProps, measured: &mut [Glyph]) {
         // A page number that Word computes has the direction that the reader of fields gives
@@ -2200,6 +2280,7 @@ impl<'a> Shaper<'a> {
         if self.settings.ligatures && props.ligatures.unwrap_or(false) && !spaced {
             self.join_ligatures(measured);
         }
+        Self::record_run_spacing(measured, props.spacing);
         if kerned(props) {
             self.kern(measured);
         }
@@ -2234,46 +2315,79 @@ impl<'a> Shaper<'a> {
             return;
         };
         for glyph in glyphs.iter_mut().filter(|g| !g.part) {
-            let Some(face) = self.faces().get(glyph.face) else {
-                glyph.advance =
-                    (glyph.advance * percent).div_toward_zero(f_office_units::scale::PERCENT);
-                continue;
-            };
-            let Some((n_des, avg)) = self
-                .settings
-                .average_width_scale(Some(percent), i64::from(face.metrics.average_width))
-            else {
-                glyph.advance =
-                    (glyph.advance * percent).div_toward_zero(f_office_units::scale::PERCENT);
-                continue;
-            };
-            let em = i64::from(face.metrics.units_per_em.max(1));
-            let size = face.size.units();
-            if let Some(u) = self.fonts.advance(face.font, self.width_glyph(glyph)) {
-                let u = i64::from(u);
-                let unscaled_base = Length::from_units(f_office_units::div_round(u * size, em));
-                if glyph.advance == unscaled_base + glyph.kerning {
-                    let scaled_u = f_office_units::div_round(u * n_des, avg);
-                    let scaled_base =
-                        Length::from_units(f_office_units::div_round(scaled_u * size, em));
-                    if glyph.kerning == Length::ZERO {
-                        glyph.advance = scaled_base;
-                    } else if self.kerning_on_its_own(glyph) == Length::ZERO {
-                        let kern_u = f_office_units::div_round(glyph.kerning.units() * em, size);
-                        let scaled_kern_u = f_office_units::div_round(kern_u * n_des, avg);
-                        let scaled_kern =
-                            Length::from_units(f_office_units::div_round(scaled_kern_u * size, em));
-                        glyph.kerning = scaled_kern;
-                        glyph.advance = scaled_base + scaled_kern;
-                    } else {
-                        // When pair kerning steps on its own (pre-mode-15), kerning stays unscaled.
-                        glyph.advance = scaled_base + glyph.kerning;
-                    }
-                    continue;
-                }
+            self.scale_one_glyph(glyph, percent);
+        }
+    }
+
+    /// Scales a single glyph's advance (and its punctuation kerning `auto_space` / inline kerning)
+    /// by `percent`.
+    fn scale_one_glyph(&self, glyph: &mut Glyph, percent: i64) {
+        let Some(face) = self.faces().get(glyph.face) else {
+            Self::scale_glyph_percent(glyph, percent);
+            return;
+        };
+        let Some((n_des, avg)) = self
+            .settings
+            .average_width_scale(Some(percent), i64::from(face.metrics.average_width))
+        else {
+            Self::scale_glyph_percent(glyph, percent);
+            return;
+        };
+        if !self.scale_glyph_font_units(glyph, face, n_des, avg) {
+            if glyph.auto_space != Length::ZERO {
+                glyph.auto_space = (glyph.auto_space * n_des).div_round(avg);
             }
+            glyph
+                .punctuation_half
+                .scale_taken(|t| (t * n_des).div_round(avg));
             glyph.advance = (glyph.advance * n_des).div_round(avg);
         }
+    }
+
+    fn scale_glyph_percent(glyph: &mut Glyph, percent: i64) {
+        if glyph.auto_space != Length::ZERO {
+            glyph.auto_space =
+                (glyph.auto_space * percent).div_toward_zero(f_office_units::scale::PERCENT);
+        }
+        glyph
+            .punctuation_half
+            .scale_taken(|t| (t * percent).div_toward_zero(f_office_units::scale::PERCENT));
+        glyph.advance = (glyph.advance * percent).div_toward_zero(f_office_units::scale::PERCENT);
+    }
+
+    /// Scales `glyph` in whole font units by `n_des / avg` when its advance equals its unscaled
+    /// font advance plus `kerning + auto_space`. Returns `true` when handled.
+    fn scale_glyph_font_units(&self, glyph: &mut Glyph, face: &Face, n_des: i64, avg: i64) -> bool {
+        let Some(u) = self.fonts.advance(face.font, self.width_glyph(glyph)) else {
+            return false;
+        };
+        let em = i64::from(face.metrics.units_per_em.max(1));
+        let size = face.size.units();
+        let u = i64::from(u);
+        let unscaled_base = Length::from_units(f_office_units::div_round(u * size, em));
+        if glyph.advance != unscaled_base + glyph.kerning + glyph.auto_space {
+            return false;
+        }
+        let scale_len = |len: Length| {
+            let len_u = f_office_units::div_round(len.units() * em, size);
+            let scaled_u = f_office_units::div_round(len_u * n_des, avg);
+            Length::from_units(f_office_units::div_round(scaled_u * size, em))
+        };
+        let scaled_base = Length::from_units(f_office_units::div_round(
+            f_office_units::div_round(u * n_des, avg) * size,
+            em,
+        ));
+        if glyph.auto_space != Length::ZERO {
+            glyph.auto_space = scale_len(glyph.auto_space);
+            glyph.punctuation_half.scale_taken(scale_len);
+        } else if glyph.kerning != Length::ZERO && self.kerning_on_its_own(glyph) == Length::ZERO {
+            glyph.punctuation_half.scale_taken(scale_len);
+        }
+        if glyph.kerning != Length::ZERO && self.kerning_on_its_own(glyph) == Length::ZERO {
+            glyph.kerning = scale_len(glyph.kerning);
+        }
+        glyph.advance = scaled_base + glyph.kerning + glyph.auto_space;
+        true
     }
 
     /// The face that an Arabic stretch in `chars` uses, when `chars` contains at least one
@@ -2590,6 +2704,7 @@ impl<'a> Shaper<'a> {
             label: false,
             space: SpaceKind::Free,
             starts_run: false,
+            no_break_space_width: face::NoBreakSpaceWidth::PlainSpace,
             left_out_before: LeftOutBefore::Nothing,
             direction: RunDirection::LeftToRight,
             side: FontSide::Open,
@@ -2603,6 +2718,8 @@ impl<'a> Shaper<'a> {
             fit_text: None,
             shaped_break: ShapedBreak::None,
             gap_island: face::GapIsland::None,
+            symbol_source: None,
+            unsticky_ea_face: None,
         };
         let glyph_units = self.fonts.advance(f.font, shaped.glyph).unwrap_or(0);
         let advance =
@@ -2623,11 +2740,17 @@ impl<'a> Shaper<'a> {
             .unwrap_or(id)
     }
 
-    /// Whether `glyph` is a no-break space (`U+00A0`) that starts a text object in a document
-    /// with East Asian run defaults, which keeps its own glyph advance instead of taking the plain
-    /// space's advance under `FixedSpaceWidths::DashWidths`.
+    /// Whether `glyph` is a standalone no-break space (`U+00A0`) in a document with East Asian
+    /// run defaults (not continuing a non-East-Asian text object in the same face), which keeps
+    /// its own glyph advance instead of taking the plain space's advance under
+    /// `FixedSpaceWidths::DashWidths`.
     pub(crate) const fn keeps_own_no_break_space_width(&self, glyph: &Glyph) -> bool {
-        self.east_asian_default && glyph.starts_run && glyph.ch == '\u{00A0}'
+        self.east_asian_default
+            && matches!(
+                glyph.no_break_space_width,
+                face::NoBreakSpaceWidth::OwnGlyph
+            )
+            && glyph.ch == '\u{00A0}'
     }
 
     /// Restores the advance of `glyph` from its substituted space width back to its own glyph
@@ -2797,26 +2920,66 @@ impl<'a> Shaper<'a> {
     /// rounded to half-EMUs: what the edge check counts ([`Self::bold_counted_extra`]).
     fn count_bold_units(&self, glyphs: &mut [Glyph]) {
         for glyph in glyphs.iter_mut() {
-            if let Some((size, per)) = self.bold_counted_extra(glyph) {
-                glyph.counted = Length::from_units((2 * size + per) / (2 * per));
-            }
+            glyph.counted = self.bold_counted_length(glyph);
         }
+    }
+
+    /// Rounded half-EMU form of [`Self::bold_counted_extra`] for `glyph`.
+    fn bold_counted_length(&self, glyph: &Glyph) -> Length {
+        self.bold_counted_extra(glyph)
+            .map_or(Length::ZERO, |(size, per)| {
+                Length::from_units((2 * size + per) / (2 * per))
+            })
+    }
+
+    /// Whether `glyph` is drawn with synthetic bold (`2 Tr`) and therefore carries synthetic bold
+    /// entry/exit overhang (`short_ease`).
+    pub(crate) fn is_synthetic_bold_glyph(&self, glyph: &Glyph) -> bool {
+        !glyph.part
+            && self
+                .faces()
+                .get(glyph.face)
+                .is_some_and(|face| face.standing.synthetic_bold)
+    }
+
+    /// Scaled advance of a synthetic bold glyph inside a turned frame (`tbRlV`, `tbRl`, `btLr`),
+    /// or `None` when the target keeps regular turned advances.
+    pub(crate) fn turned_bold_advance(&self, base: Length, upm: u16) -> Option<Length> {
+        self.settings.turned_bold_advance(base, upm)
+    }
+
+    /// Downward vertical-origin shift for an upright East Asian glyph of a synthetic bold face
+    /// inside `tbRlV`, or zero elsewhere.
+    pub(crate) fn upright_bold_shift(&self, size: Length) -> Length {
+        self.settings.upright_bold_shift(size)
     }
 
     /// What the edge check and the segment rule count beside the advance of `glyph`, a
     /// numerator over a denominator in half-EMUs: one font unit of the face, the font size over
     /// its units per em, for a glyph of a synthetic bold face under the variant
-    /// `CountsAFontUnit`, a space too, except a later part of a ligature, and nothing otherwise.
+    /// `CountsAFontUnit`, a space too, except a later part of a ligature; half a font unit
+    /// (`size / (2 * upm)`) for a half-em balanced space under `w:balanceSingleByteDoubleByteWidth`
+    /// when either the space's own face or the run's East Asian face is synthetic bold; and
+    /// nothing otherwise.
     pub(crate) fn bold_counted_extra(&self, glyph: &Glyph) -> Option<(i64, i64)> {
-        self.faces()
-            .get(glyph.face)
-            .filter(|f| !glyph.part && f.standing.synthetic_bold)
-            .and_then(|face| {
-                self.settings.bold_counted_unit(
-                    face.size.units(),
-                    i64::from(face.metrics.layout_units_per_em().max(1)),
-                )
-            })
+        let face = self.faces().get(glyph.face).filter(|_| !glyph.part)?;
+        let balanced_half_em = glyph.ch == ' '
+            && self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice
+            && face.balance_width == face::BalanceWidth::HalfEm
+            && matches!(
+                glyph.space,
+                SpaceKind::Balanced | SpaceKind::BalancedStretch | SpaceKind::BalancedShrink
+            );
+        if balanced_half_em {
+            let upm = i64::from(face.balance_bold_upm?);
+            return self.settings.bold_counted_unit(face.size.units(), 2 * upm);
+        }
+        face.standing.synthetic_bold.then_some(()).and_then(|()| {
+            self.settings.bold_counted_unit(
+                face.size.units(),
+                i64::from(face.metrics.layout_units_per_em().max(1)),
+            )
+        })
     }
 
     /// Whether a run's characters come from a symbol font that the table of symbol text has
@@ -2829,13 +2992,19 @@ impl<'a> Shaper<'a> {
     /// The symbol font that a run's characters come from, if they come from one that the table
     /// of symbol text has codes for.
     fn symbol_font(&self, props: &RunProps) -> Option<SymbolFont> {
+        self.any_symbol_font(props)
+            .filter(|&font| symbol_table::has_codes(font))
+    }
+
+    /// The symbol font that a run's characters come from, including Symbol, Wingdings,
+    /// Wingdings 2, Wingdings 3, and Webdings.
+    fn any_symbol_font(&self, props: &RunProps) -> Option<SymbolFont> {
         props
             .font_hansi
             .as_ref()
             .or(props.font_ascii.as_ref())
             .and_then(|f| self.theme.family(f))
             .and_then(SymbolFont::of)
-            .filter(|&font| symbol_table::has_codes(font))
     }
 
     /// Adds the pair kerning and East Asian punctuation kerning of each glyph and the next one
@@ -3082,12 +3251,13 @@ impl<'a> Shaper<'a> {
         l.scale(i64::from(units))
     }
 
-    /// Applies East Asian punctuation kerning to a pair of same-size glyphs, closing the blank
+    /// Applies East Asian punctuation kerning to a pair of adjacent glyphs, closing the blank
     /// half of whichever mark gave it up so justified punctuation compression does not shrink it
-    /// a second time.
+    /// a second time. The closed-up half is half of the shortened mark's full cell width
+    /// (`size + spacing_pitch`, where `spacing_pitch` is `2 * run_spacing` under
+    /// `FullWidthSpacing::Twice` and `run_spacing` otherwise).
     fn punctuation_kerning(&self, left: &mut Glyph, right: &mut Glyph) {
-        if self.settings.punctuation_kerning != PunctuationKerning::On
-            || left.punctuation_half == PunctuationHalf::Absent
+        if left.punctuation_half == PunctuationHalf::Absent
             || right.punctuation_half == PunctuationHalf::Absent
         {
             return;
@@ -3095,23 +3265,37 @@ impl<'a> Shaper<'a> {
         let (Some(l), Some(r)) = (self.faces().get(left.face), self.faces().get(right.face)) else {
             return;
         };
-        if l.size != r.size {
-            return;
-        }
         let Some(closed) = crate::lines::kerned_pair(left.ch, right.ch, l.east_asian_script) else {
             return;
         };
-        let half = l.size.div_toward_zero(2);
+        let (mark_size, mark_spacing) = match closed {
+            crate::lines::KernedMark::Left => (l.size, left.run_spacing),
+            crate::lines::KernedMark::Right => (r.size, right.run_spacing),
+        };
+        let Some(half) = self.settings.punctuation_kerning_half(
+            self.east_asian_default,
+            mark_size,
+            mark_spacing,
+        ) else {
+            return;
+        };
         self.kern_punctuation(left, half);
         match closed {
             crate::lines::KernedMark::Left => {
-                left.punctuation_half = PunctuationHalf::ClosedShortened;
+                let reopen = left.punctuation_half.is_open();
+                left.punctuation_half = PunctuationHalf::ClosedShortened {
+                    taken: half,
+                    reopen,
+                };
             }
             crate::lines::KernedMark::Right => {
                 left.punctuation_half = match left.punctuation_half {
                     PunctuationHalf::Open => PunctuationHalf::OpenShortened(half),
                     PunctuationHalf::Closed | PunctuationHalf::Absent => {
-                        PunctuationHalf::ClosedShortened
+                        PunctuationHalf::ClosedShortened {
+                            taken: half,
+                            reopen: false,
+                        }
                     }
                     other => other,
                 };
@@ -3204,15 +3388,33 @@ impl<'a> Shaper<'a> {
         (ch, small, all_complex, numeric): (char, bool, bool, bool),
         props: &RunProps,
     ) -> Option<FaceIndex> {
+        self.char_face_resolved(faces, (ch, small, all_complex, numeric), props, false)
+            .0
+    }
+
+    fn char_face_resolved(
+        &mut self,
+        faces: &RunFaces,
+        (ch, small, all_complex, numeric): (char, bool, bool, bool),
+        props: &RunProps,
+        update_sticky: bool,
+    ) -> (Option<FaceIndex>, Option<FaceIndex>) {
+        let clear_sticky = |shaper: &mut Self| {
+            if update_sticky {
+                shaper.sticky_ea_fallback = None;
+            }
+        };
         let slot = face_slot(ch, small, (all_complex, faces.hinted));
         let Some(face) = faces.get(slot) else {
+            clear_sticky(self);
             self.note_not_drawn(props, slot);
-            return None;
+            return (None, None);
         };
         if slot == FaceSlot::Other
             && let Some(split) = faces.split.and_then(|split| split.face(ch))
         {
-            return Some(split);
+            clear_sticky(self);
+            return (Some(split), None);
         }
         let face = self.digit_face(faces, (face, slot), numeric);
         if let Some(math_face) = faces.math_fallback
@@ -3221,13 +3423,17 @@ impl<'a> Shaper<'a> {
                 FaceSlot::Ascii | FaceSlot::Other | FaceSlot::SmallAscii | FaceSlot::SmallOther
             )
         {
+            clear_sticky(self);
             let symbol_pua = ('\u{F000}'..='\u{F0FF}').contains(&ch);
-            return Some(
-                if (ch.is_alphanumeric() || symbol_pua) && self.has_glyph(face, ch) {
-                    face
-                } else {
-                    math_face
-                },
+            return (
+                Some(
+                    if (ch.is_alphanumeric() || symbol_pua) && self.has_glyph(face, ch) {
+                        face
+                    } else {
+                        math_face
+                    },
+                ),
+                None,
             );
         }
         let settings = self.settings;
@@ -3251,20 +3457,25 @@ impl<'a> Shaper<'a> {
                     .flatten()
             })
         {
-            return Some(substitute);
+            clear_sticky(self);
+            return (Some(substitute), None);
         }
         if self.has_glyph(face, ch) {
-            return Some(face);
+            clear_sticky(self);
+            return (Some(face), None);
         }
         if let Some(substitute) =
             settings.block_substitute(|| self.block_substitute(face, slot, props, ch))
         {
-            return Some(substitute);
+            clear_sticky(self);
+            return (Some(substitute), None);
         }
         if slot == FaceSlot::EastAsian {
-            return self.east_asian_fallback(props, ch).or(Some(face));
+            let (fallback, unsticky) = self.east_asian_fallback(face, props, ch, update_sticky);
+            return (fallback.or(Some(face)), unsticky);
         }
-        Some(face)
+        clear_sticky(self);
+        (Some(face), None)
     }
 
     /// Whether the glyph of `ch` that the face `drawn` draws sizes its line: an en or em space
@@ -3420,19 +3631,21 @@ impl<'a> Shaper<'a> {
         }
     }
 
-    /// The face for an East Asian character that the run's East Asian font has no glyph for:
-    /// the first font of Word's list that the caller has and that has the glyph.
-    fn east_asian_fallback(&mut self, props: &RunProps, ch: char) -> Option<FaceIndex> {
-        let (bold, italic) = (props.bold.unwrap_or(false), props.italic.unwrap_or(false));
-        let mut missed = Vec::new();
-        let family = EAST_ASIAN_GLYPH_FALLBACK.into_iter().find(|family| {
-            self.fallback_family_face(&FamilyName::from_static(family), bold, italic, &mut missed)
-                .is_some_and(|chosen| self.fonts.glyph(chosen.font, ch).is_some())
-        });
-        let Some(family) = family else {
-            self.record_faceless(missed);
-            return None;
-        };
+    /// Fallback family chain for an East Asian character missing from `primary`.
+    fn east_asian_fallback_chain(&self, primary: FaceIndex) -> &'static [&'static str] {
+        let is_times = self
+            .faces()
+            .get(primary)
+            .and_then(|f| self.fonts.layout_family(f.font))
+            .is_some_and(|fam| LAST_RESORT.is(&fam));
+        if is_times {
+            &TIMES_EAST_ASIAN_GLYPH_FALLBACK
+        } else {
+            &EAST_ASIAN_GLYPH_FALLBACK
+        }
+    }
+
+    fn fallback_face_index(&mut self, props: &RunProps, family: &str) -> Option<FaceIndex> {
         let named = Some(FontRef::Name(family.to_owned()));
         let other = RunProps {
             font_ascii: named.clone(),
@@ -3440,6 +3653,51 @@ impl<'a> Shaper<'a> {
             ..props.east_asian()
         };
         self.face_at(&other, true, false, Script::Latin)
+    }
+
+    /// The face for an East Asian character that the run's East Asian font (`primary`) has no
+    /// glyph for: sticks to the immediately preceding fallback font when it carries `ch`, else
+    /// tries Word's fallback list in order. Returns `(chosen, unsticky_face)` where
+    /// `unsticky_face` is `Some` only when stickiness overrode an earlier fallback font.
+    fn east_asian_fallback(
+        &mut self,
+        primary: FaceIndex,
+        props: &RunProps,
+        ch: char,
+        update_sticky: bool,
+    ) -> (Option<FaceIndex>, Option<FaceIndex>) {
+        let (bold, italic) = (props.bold.unwrap_or(false), props.italic.unwrap_or(false));
+        let chain = self.east_asian_fallback_chain(primary);
+        let mut missed = Vec::new();
+        let fresh = chain.iter().copied().find(|family| {
+            self.fallback_family_face(&FamilyName::from_static(family), bold, italic, &mut missed)
+                .is_some_and(|chosen| self.fonts.glyph(chosen.font, ch).is_some())
+        });
+        if update_sticky
+            && let Some((prev_primary, prev_family)) = self.sticky_ea_fallback
+            && prev_primary == primary
+            && self
+                .fonts
+                .face(&FamilyName::from_static(prev_family), bold, italic)
+                .is_some_and(|chosen| self.fonts.glyph(chosen.font, ch).is_some())
+        {
+            let chosen = self.fallback_face_index(props, prev_family);
+            let unsticky = fresh
+                .filter(|&f| f != prev_family)
+                .and_then(|f| self.fallback_face_index(props, f));
+            return (chosen, unsticky);
+        }
+        let Some(family) = fresh else {
+            if update_sticky {
+                self.sticky_ea_fallback = None;
+            }
+            self.record_faceless(missed);
+            return (None, None);
+        };
+        if update_sticky {
+            self.sticky_ea_fallback = Some((primary, family));
+        }
+        (self.fallback_face_index(props, family), None)
     }
 
     pub fn glyph(&self, face: FaceIndex, ch: char) -> Option<Glyph> {
@@ -3491,6 +3749,7 @@ impl<'a> Shaper<'a> {
             label: false,
             space: SpaceKind::Free,
             starts_run: false,
+            no_break_space_width: face::NoBreakSpaceWidth::PlainSpace,
             left_out_before: LeftOutBefore::Nothing,
             direction: RunDirection::LeftToRight,
             side: FontSide::Open,
@@ -3504,6 +3763,8 @@ impl<'a> Shaper<'a> {
             fit_text: None,
             shaped_break: ShapedBreak::None,
             gap_island: face::GapIsland::None,
+            symbol_source: None,
+            unsticky_ea_face: None,
         })
     }
 
@@ -4003,11 +4264,33 @@ impl<'a> Shaper<'a> {
     /// Which width unit balanced spaces and East Asian auto-space use for a run with `metrics`
     /// and `props`.
     fn face_balance_width(&self, metrics: &FaceMetrics, props: &RunProps) -> face::BalanceWidth {
-        if metrics.east_asian || self.run_has_east_asian_font(props) {
+        if self.any_symbol_font(props).is_some() {
+            face::BalanceWidth::AverageWidth
+        } else if metrics.east_asian || self.run_has_east_asian_font(props) {
             face::BalanceWidth::HalfEm
         } else {
             face::BalanceWidth::AverageWidth
         }
+    }
+
+    /// Layout units per em of the synthetic bold face governing half-em balanced spaces in this
+    /// run: the face's own units per em if it is synthetic bold, else the run's resolved East
+    /// Asian face's units per em if that face is synthetic bold, else `None`.
+    fn face_balance_bold_upm(
+        &self,
+        chosen: &ChosenFace,
+        balance_width: face::BalanceWidth,
+        props: &RunProps,
+    ) -> Option<u16> {
+        if balance_width != face::BalanceWidth::HalfEm || props.bold != Some(true) {
+            return None;
+        }
+        if chosen.synthetic_bold {
+            return Some(chosen.metrics.layout_units_per_em().max(1));
+        }
+        let (ea, _) = self.find(props.font_east_asia.as_deref(), props, Script::EastAsian)?;
+        ea.synthetic_bold
+            .then(|| ea.metrics.layout_units_per_em().max(1))
     }
 
     /// Whether a run's resolved `w:eastAsia` / `w:eastAsiaTheme` font is a concrete East Asian
@@ -4425,6 +4708,11 @@ fn lacks_punctuation_half(
             side != FontSide::EastAsian
                 || advance <= face_size.div_toward_zero(2)
                 || !matches!(script, Some(Simplified | Japanese))
+        }
+        '\u{00B7}' => {
+            side != FontSide::EastAsian
+                || advance <= face_size.div_toward_zero(2)
+                || script != Some(Simplified)
         }
         '\u{3016}' | '\u{3017}' => script != Some(Simplified),
         '\u{301D}' | '\u{301E}' => script != Some(Traditional),

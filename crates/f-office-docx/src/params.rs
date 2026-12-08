@@ -1476,6 +1476,32 @@ pub const CHART_STYLE_C14_OFFSET: u32 = 100;
 /// - unit: thousandths of a percent
 /// - status: measured
 pub const CHART_STYLE_LINE_TINT: i64 = 75_000;
+/// How much of each channel, in linear light, the style look of chart style 2 keeps of the
+/// text color (`tx1`) for bare minor gridlines (`<c:minorGridlines/>`), the rest mixed with
+/// white: 50 %, before the modifiers of the theme's first line style (`#B7B7B7` in Office 2007).
+///
+/// - unit: thousandths of a percent
+/// - status: measured
+pub const CHART_STYLE_MINOR_GRID_TINT: i64 = 50_000;
+/// Automatic minor gridline subdivisions per major unit when `<c:minorUnit>` is omitted: 5
+/// (`minor_unit = major_unit / 5`).
+///
+/// - unit: subdivisions per major unit
+/// - status: specified
+pub const CHART_MINOR_GRID_SUBDIVISIONS: i64 = 5;
+/// Upper bound on the number of minor gridlines emitted on one chart value axis, guarding against
+/// pathologically tiny explicit `<c:minorUnit>` values.
+///
+/// - unit: minor gridlines
+/// - status: limit
+pub const MAX_CHART_MINOR_GRIDLINES: i64 = 200;
+/// Half-width of a chart error-bar end cap (`<c:errBars>` without `<c:noEndCap val="1"/>`):
+/// 2.25 pt on each side (4.5 pt total cap span), independent of bar width, stroke width, or
+/// orientation.
+///
+/// - unit: half-EMU
+/// - status: measured
+pub const CHART_ERROR_BAR_CAP_HALF: Length = point_parts(9, 4);
 
 // Justified lines.
 
@@ -2578,6 +2604,37 @@ pub const SHORT_NAME_LETTERS: usize = 3;
 /// - unit: letters
 /// - status: specified
 pub const FULL_NAME_LETTERS: usize = 4;
+
+/// The epoch year of Excel's 1900 serial date system (ECMA-376 Part 1, 18.17.4.1).
+///
+/// - unit: years
+/// - status: specified
+pub const EXCEL_1900_EPOCH_YEAR: i32 = 1900;
+
+/// The epoch year of Excel's 1904 serial date system (ECMA-376 Part 1, 18.17.4.1).
+///
+/// - unit: years
+/// - status: specified
+pub const EXCEL_1904_EPOCH_YEAR: i32 = 1904;
+
+/// The fictitious 1900-02-29 serial number in Excel's 1900 date system (ECMA-376 Part 1, 18.17.4.1).
+///
+/// - unit: days
+/// - status: specified
+pub const EXCEL_1900_LEAP_SERIAL: i64 = 60;
+
+/// The largest valid Excel 1900 serial date (`9999-12-31`, ECMA-376 Part 1, 18.17.4.1).
+///
+/// - unit: days
+/// - status: specified
+pub const EXCEL_MAX_DATE_SERIAL: i64 = 2_958_465;
+
+/// Cap on expanded calendar slots for a chart date axis (`<c:dateAx>`), bounding memory and work
+/// on malformed or extreme date ranges.
+///
+/// - unit: slots
+/// - status: limit
+pub const MAX_CHART_DATE_SLOTS: usize = 10_000;
 
 // Lists.
 

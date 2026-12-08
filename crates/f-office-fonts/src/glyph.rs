@@ -86,6 +86,28 @@ impl FontDb {
         font.tables().hmtx().ok()?.advance(GlyphId::new(glyph))
     }
 
+    /// Returns the vertical origin Y coordinate of `glyph` in font units above the horizontal
+    /// baseline, from `VORG` (for CFF fonts) or `glyf` `yMax + vmtx` `topSideBearing` (for
+    /// TrueType fonts). Returns `None` when the face lacks vertical metrics or outline bounds.
+    #[must_use]
+    pub fn vertical_origin_y(&self, id: FontId, glyph: u32) -> Option<i16> {
+        let font = self.face(id)?.font()?;
+        if glyph >= font.num_glyphs() {
+            return None;
+        }
+        let gid = GlyphId::new(glyph);
+        let tables = font.tables();
+        if let Ok(vorg) = tables.vorg() {
+            return Some(vorg.vertical_origin_y(gid));
+        }
+        let vmtx = tables.vmtx().ok()?;
+        let tsb = vmtx.side_bearing(gid)?;
+        let loca = tables.loca(None).ok()?;
+        let glyf = tables.glyf().ok()?;
+        let outline = loca.get_glyf(gid, &glyf).ok()??;
+        outline.y_max().checked_add(tsb)
+    }
+
     /// Returns the outline of a glyph in font units, without hinting.
     ///
     /// A glyph without contours, such as a space, has an empty outline.

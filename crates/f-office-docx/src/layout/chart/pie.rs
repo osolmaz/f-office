@@ -5,16 +5,19 @@
 //! legend stand as a column chart's; the legend names the points. A 3-D pie is one picture of
 //! its plot area ([`PiePicture`]).
 
-use f_office_drawingml::color::{DrawColor, on_white};
+use f_office_drawingml::color::{DrawColor, SchemeColors, on_white};
 use f_office_drawingml::custom::circle_arc;
-use f_office_effects::{Angle, Picture, Pie, PixelLength, Scene, Share, Slice};
+use f_office_drawingml::gradient::LinearGradient;
+use f_office_effects::{
+    Angle, GradientStop, Picture, Pie, PixelLength, Scene, Share, Slice, SliceGradient,
+};
 use f_office_paint::Rgb;
 use f_office_paint::{
-    Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand, Point,
-    stroke,
+    FillRule, Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand,
+    Point, stroke,
 };
-use f_office_units::scale::{DEGREE, FULL_TURN, PERCENT, QUARTER_TURN, THOUSANDTHS};
-use f_office_units::{Edges, Length};
+use f_office_units::scale::{DEGREE, DRAWING_WHOLE, FULL_TURN, PERCENT, QUARTER_TURN, THOUSANDTHS};
+use f_office_units::{Edges, Length, div_round_i128};
 
 use super::bars::{SHARE_EXPONENT, SHARE_SCALE};
 use super::labels::{
@@ -28,7 +31,7 @@ use super::{
 use crate::chart::{
     Columns, DataLabelPosition, DataLabelTurn, Decimal, LabelFormat, LegendPlace, PercentMode,
     PieExplosion, PieLabelPlace, PieView, PlotPlace, PointLabelLayout, Series, SeriesFill,
-    SeriesLabels, SliceOutline, Title,
+    SeriesLabels, SliceFill, SliceOutline, Title,
 };
 use crate::layout::Layout;
 use crate::layout::decisions::{self, SliceStroke};
@@ -41,7 +44,14 @@ use crate::params::{
 use crate::props::RunProps;
 
 /// The fills and the outlines of a pie's slices, in the order of its points.
-type SliceLooks<'a> = (&'a [DrawColor], &'a [Option<SliceOutline>]);
+type SliceLooks<'a> = (&'a [SliceFill], &'a [Option<SliceOutline>]);
+
+/// Resolved paint for one pie slice before emitting vector paths or a 3-D effect scene.
+#[derive(Clone, Copy)]
+pub(super) enum SlicePaint<'a> {
+    Solid(Rgb),
+    Gradient(&'a LinearGradient),
+}
 
 impl Layout<'_> {
     /// The items of the pie `chart`, whose first slice starts at `first_angle` degrees and
@@ -65,24 +75,29 @@ impl Layout<'_> {
         let (plot, legend_plot) = self.pie_plot(chart, frame)?;
         let series = chart.series.first()?;
         let angles = slice_angles(&series.values, first_angle)?;
-        let colors = self.slice_colors(fills)?;
+        let paints = self.slice_paints(fills)?;
         let strokes = self.slice_strokes(outlines);
         let slice_outlines = !strokes.contains(&SliceStroke::LeftOut);
         let mut items = Vec::with_capacity(angles.len() * 2 + strokes.len() + 2);
         let shrinks = place.outside() && chart.plot_place == PlotPlace::Automatic;
+        let scheme = &self.shaper.theme().shapes.colors;
         let labels = if let Some(view) = view {
             let picture = PiePicture::of(
                 picture_plot(plot, shrinks)?,
                 view,
                 &angles,
-                (&colors, &strokes),
+                (&paints, &strokes),
                 &explosion.slices,
+                scheme,
             )?;
             items.push(picture.item());
             self.pie_labels(
                 chart,
                 series,
-                (PieSlices::of(&angles, &explosion.slices, fills), frame),
+                (
+                    PieSlices::of(&angles, &explosion.slices, PieLabelFills::Slices(fills)),
+                    frame,
+                ),
                 PieLabelPlace::BestFit,
                 |bisector, pull, size, eff| picture.label_box_center(eff, bisector, pull, size),
             )
@@ -92,13 +107,17 @@ impl Layout<'_> {
             items.extend(pie_slices(
                 (center, radius),
                 &angles,
-                (&colors, &strokes),
+                (&paints, &strokes),
                 &explosion.slices,
+                scheme,
             )?);
             self.pie_labels(
                 chart,
                 series,
-                (PieSlices::of(&angles, &explosion.slices, fills), frame),
+                (
+                    PieSlices::of(&angles, &explosion.slices, PieLabelFills::Slices(fills)),
+                    frame,
+                ),
                 PieLabelPlace::BestFit,
                 |bisector, pull, size, eff| {
                     let apex = slice_center(center, radius, bisector, pull)?;
@@ -169,7 +188,10 @@ impl Layout<'_> {
             let drawn = self.pie_labels(
                 chart,
                 series,
-                (PieSlices::of(&angles, &zeros, fills), frame),
+                (
+                    PieSlices::of(&angles, &zeros, PieLabelFills::Colors(fills)),
+                    frame,
+                ),
                 PieLabelPlace::Center,
                 |bisector, _, _, _| Some(circle_arc(center, r_mid, [bisector, 0])?.0),
             );
@@ -209,6 +231,22 @@ impl Layout<'_> {
                 .map(|legend| items.extend(legend))
         });
         (title.is_some() && legend.is_some(), items)
+    }
+
+    /// Resolves `fills` into solid colors on white or linear gradient references, or `None` when
+    /// any solid color does not resolve.
+    fn slice_paints<'a>(&self, fills: &'a [SliceFill]) -> Option<Vec<SlicePaint<'a>>> {
+        let theme = &self.shaper.theme().shapes;
+        fills
+            .iter()
+            .map(|fill| match fill {
+                SliceFill::Color(color) => {
+                    let (rgb, alpha) = color.resolve(&theme.colors)?;
+                    Some(SlicePaint::Solid(on_white(rgb, alpha)))
+                }
+                SliceFill::Gradient(gradient) => Some(SlicePaint::Gradient(gradient)),
+            })
+            .collect()
     }
 
     /// The colors of the fills `fills` on white, or `None` when one does not resolve.
@@ -286,7 +324,7 @@ impl Layout<'_> {
                 percent,
                 rich_lines,
             };
-            let key_fill = slices.fills.get(idx).map(KeyFill::Color);
+            let key_fill = slices.fills.key_at(idx);
             let label =
                 self.shaped_label((labels, &point), (frame.right - frame.left, key_fill))?;
             let lines = label.lines;
@@ -354,6 +392,22 @@ fn clamp_label_to_frame(
     turned_box_origin(clamped, (room, height), look, turn)
 }
 
+/// Per-slice fills carried into [`Layout::pie_labels`] for legend-key swatches.
+#[derive(Clone, Copy)]
+enum PieLabelFills<'a> {
+    Slices(&'a [SliceFill]),
+    Colors(&'a [DrawColor]),
+}
+
+impl<'a> PieLabelFills<'a> {
+    fn key_at(self, idx: usize) -> Option<KeyFill<'a>> {
+        match self {
+            Self::Slices(fills) => fills.get(idx).map(KeyFill::of_slice),
+            Self::Colors(fills) => fills.get(idx).map(KeyFill::Color),
+        }
+    }
+}
+
 /// The slices of a pie whose data labels [`Layout::pie_labels`] draws.
 #[derive(Clone, Copy)]
 struct PieSlices<'a> {
@@ -362,13 +416,13 @@ struct PieSlices<'a> {
     /// Each slice's pull-out.
     explosions: &'a [u32],
     /// Each slice's fill, which the legend key of its label takes.
-    fills: &'a [DrawColor],
+    fills: PieLabelFills<'a>,
 }
 
 impl<'a> PieSlices<'a> {
     /// The slices of the starts and swings `angles`, the pull-outs `explosions` and the fills
     /// `fills`.
-    const fn of(angles: &'a [(i64, i64)], explosions: &'a [u32], fills: &'a [DrawColor]) -> Self {
+    const fn of(angles: &'a [(i64, i64)], explosions: &'a [u32], fills: PieLabelFills<'a>) -> Self {
         Self {
             angles,
             explosions,
@@ -561,18 +615,63 @@ pub(super) fn slice_center(
     Some(circle_arc(center, shift, [bisector, 0])?.0)
 }
 
+/// Tight axis-aligned bounding box `(top_left, bottom_right)` of a pie wedge around `apex` of
+/// `radius` spanning `(start, swing)` in 60,000ths of a degree clockwise from the right.
+fn slice_bounds(apex: Point, radius: Length, (start, swing): (i64, i64)) -> Option<(Point, Point)> {
+    let end = start.checked_add(swing)?;
+    let (arc_start, _) = circle_arc(apex, radius, [start, 0])?;
+    let (arc_end, _) = circle_arc(apex, radius, [end, 0])?;
+    let mut min_x = apex.x.min(arc_start.x).min(arc_end.x);
+    let mut max_x = apex.x.max(arc_start.x).max(arc_end.x);
+    let mut min_y = apex.y.min(arc_start.y).min(arc_end.y);
+    let mut max_y = apex.y.max(arc_start.y).max(arc_end.y);
+    let cardinals = [
+        Point {
+            x: apex.x + radius,
+            y: apex.y,
+        },
+        Point {
+            x: apex.x,
+            y: apex.y + radius,
+        },
+        Point {
+            x: apex.x - radius,
+            y: apex.y,
+        },
+        Point {
+            x: apex.x,
+            y: apex.y - radius,
+        },
+    ];
+    let first_q = (start.div_euclid(QUARTER_TURN) + 1).checked_mul(QUARTER_TURN)?;
+    for step in 0..(FULL_TURN / QUARTER_TURN) {
+        let q = first_q.checked_add(step * QUARTER_TURN)?;
+        if q >= end {
+            break;
+        }
+        let idx = usize::try_from(q.rem_euclid(FULL_TURN) / QUARTER_TURN).ok()?;
+        let pt = *cardinals.get(idx)?;
+        min_x = min_x.min(pt.x);
+        max_x = max_x.max(pt.x);
+        min_y = min_y.min(pt.y);
+        max_y = max_y.max(pt.y);
+    }
+    Some((Point { x: min_x, y: min_y }, Point { x: max_x, y: max_y }))
+}
+
 /// The paths of the slices of a 2-D pie around `center` of `radius`, whose starts and swings
-/// are `angles`, in `colors`, pulled out by `explosions` percent of `radius`; a slice of no
-/// swing has none. `None` when a slice's arc does not fit the units.
+/// are `angles`, painted with `paints`, pulled out by `explosions` percent of `radius`; a slice
+/// of no swing has none. `None` when a slice's arc or gradient does not fit.
 pub(super) fn pie_slices(
     (center, radius): (Point, Length),
     angles: &[(i64, i64)],
-    (colors, strokes): (&[Rgb], &[SliceStroke]),
+    (paints, strokes): (&[SlicePaint<'_>], &[SliceStroke]),
     explosions: &[u32],
+    scheme: &SchemeColors,
 ) -> Option<Vec<Item>> {
     let mut items = Vec::with_capacity(angles.len() * 2);
-    for (index, ((&(start, swing), &color), &explosion)) in
-        angles.iter().zip(colors).zip(explosions).enumerate()
+    for (index, ((&(start, swing), &paint), &explosion)) in
+        angles.iter().zip(paints).zip(explosions).enumerate()
     {
         if swing == 0 {
             continue;
@@ -582,7 +681,14 @@ pub(super) fn pie_slices(
         let mut commands = vec![PathCommand::MoveTo(apex), PathCommand::LineTo(from)];
         commands.extend(curves);
         commands.push(PathCommand::Close);
-        items.push(path(commands, color));
+        let fill_item = match paint {
+            SlicePaint::Solid(color) => path(commands, color),
+            SlicePaint::Gradient(gradient) => {
+                let bounds = slice_bounds(apex, radius, (start, swing))?;
+                Item::Gradient(gradient.fill_path(commands, FillRule::NonZero, bounds, scheme)?)
+            }
+        };
+        items.push(fill_item);
         // Each slice's outline follows its fill, before the next slice.
         // quirk: ChartSliceOutline::RoundJoins (src/quirks.rs)
         if let Some(&SliceStroke::Round { color, width }) = strokes.get(index) {
@@ -693,16 +799,54 @@ pub(super) struct PiePicture {
     picture: Picture,
 }
 
+/// Converts a 2-D [`LinearGradient`] on a 3-D pie slice `(start, swing)` into a
+/// [`SliceGradient`] in 100,000ths of the slice radius around the slice apex, alongside a fallback
+/// RGB color from its first stop.
+fn pie_3d_gradient(
+    gradient: &LinearGradient,
+    angles: (i64, i64),
+    scheme: &SchemeColors,
+) -> Option<([u8; 3], SliceGradient)> {
+    let unit_radius = Length::from_units(Length::UNITS_PER_INCH);
+    let origin = Point {
+        x: Length::ZERO,
+        y: Length::ZERO,
+    };
+    let bounds = slice_bounds(origin, unit_radius, angles)?;
+    let item = gradient.item(bounds, scheme)?;
+    let whole = i128::from(DRAWING_WHOLE);
+    let denom = i128::from(unit_radius.units());
+    let scale = |pt: Point| -> Option<[i32; 2]> {
+        let sx = i32::try_from(div_round_i128(i128::from(pt.x.units()) * whole, denom)).ok()?;
+        let sy = i32::try_from(div_round_i128(i128::from(pt.y.units()) * whole, denom)).ok()?;
+        Some([sx, sy])
+    };
+    let first = item.stops.first()?.color;
+    let stops = item
+        .stops
+        .into_iter()
+        .map(|s| GradientStop {
+            place: s.place,
+            rgba: [s.color.r, s.color.g, s.color.b, u8::MAX],
+        })
+        .collect();
+    Some((
+        [first.r, first.g, first.b],
+        SliceGradient::new(scale(item.start)?, scale(item.end)?, stops),
+    ))
+}
+
 impl PiePicture {
     /// The picture of a 3-D pie seen in `view` over the plot area `plot`, whose slices' starts
-    /// and swings are `angles`, in `colors`, pulled out by `explosions` percent of the slice
-    /// radius. `None` when the plot area has no pixels or the scene's numbers do not fit.
+    /// and swings are `angles`, painted with `paints`, pulled out by `explosions` percent of the
+    /// slice radius. `None` when the plot area has no pixels or the scene's numbers do not fit.
     pub(super) fn of(
         plot: Edges<Length>,
         view: PieView,
         angles: &[(i64, i64)],
-        (colors, strokes): (&[Rgb], &[SliceStroke]),
+        (paints, strokes): (&[SlicePaint<'_>], &[SliceStroke]),
         explosions: &[u32],
+        scheme: &SchemeColors,
     ) -> Option<Self> {
         let pixels = |side: Length| {
             let whole = side
@@ -715,11 +859,11 @@ impl PiePicture {
         };
         let slices = angles
             .iter()
-            .zip(colors)
+            .zip(paints)
             .zip(strokes)
             .zip(explosions)
             .filter(|((((_, swing), _), _), _)| *swing != 0)
-            .map(|(((&(start, swing), color), &stroke), &explosion)| {
+            .map(|(((&(start, swing), &paint), &stroke), &explosion)| {
                 let outline = match stroke {
                     SliceStroke::Round { color, width } => Some((
                         PixelLength::ratio(width.units(), Length::UNITS_PER_POINT)?,
@@ -727,12 +871,20 @@ impl PiePicture {
                     )),
                     SliceStroke::None | SliceStroke::LeftOut => None,
                 };
+                let (color, gradient) = match paint {
+                    SlicePaint::Solid(c) => ([c.r, c.g, c.b], None),
+                    SlicePaint::Gradient(g) => {
+                        let (fallback, grad) = pie_3d_gradient(g, (start, swing), scheme)?;
+                        (fallback, Some(grad))
+                    }
+                };
                 Some(Slice {
                     start: Angle::from_sixty_thousandths(start),
                     swing: Angle::from_sixty_thousandths(swing),
-                    color: [color.r, color.g, color.b],
+                    color,
                     explosion,
                     outline,
+                    gradient,
                 })
             })
             .collect::<Option<Vec<_>>>()?;

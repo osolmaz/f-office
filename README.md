@@ -8,6 +8,8 @@
   <br />
   <a href="https://f-office.org/docs">Live demo</a>
   ·
+  <a href="docs/index.md">Docs</a>
+  ·
   <a href="https://f-office.org/check">Fidelity Check</a>
   ·
   <a href="#quick-setup-tell-your-agent-about-f-office">Agent setup</a>

@@ -2268,7 +2268,7 @@ fn balanced_spaces_skips_run_leading_no_break_spaces() {
             .map(|s| s.index)
             .collect()
     };
-    let cases: [(&[&str], &[usize]); 12] = [
+    let cases: [(&[&str], &[usize]); 14] = [
         (&["AA", "\u{00A0}\u{00A0}\u{00A0}"], &[]),
         (&["AA", "\u{00A0}\u{00A0}", "BB"], &[]),
         (&["A", "A\u{00A0}\u{00A0}"], &[2, 3]),
@@ -2281,10 +2281,33 @@ fn balanced_spaces_skips_run_leading_no_break_spaces() {
         (&["AA", "  ", "BB"], &[2, 3]),
         (&["AA ", " ", "BB"], &[2, 3]),
         (&["AA", "\u{00A0}\u{00A0}", "\u{00A0}\u{00A0}", "BB"], &[]),
+        (&["A1\u{00A0}甲"], &[2]),
+        (&["A1\u{00A0}BB"], &[]),
     ];
     for (runs, expected) in cases {
         assert_eq!(balanced_idx(runs), expected, "runs {runs:?}");
     }
+    let mut own_pieces: Vec<Piece> = "AA\u{00A0}\u{00A0}BB"
+        .chars()
+        .map(|ch| {
+            let mut g = Glyph::plain(FaceIndex::nth(0), ch);
+            if ch == '\u{00A0}' {
+                g.no_break_space_width = crate::text::NoBreakSpaceWidth::OwnGlyph;
+            }
+            Piece::Glyph(g)
+        })
+        .collect();
+    assert_eq!(balanced_spaces(&own_pieces), []);
+    if let Piece::Glyph(g) = &mut own_pieces[2] {
+        g.no_break_space_width = crate::text::NoBreakSpaceWidth::PlainSpace;
+    }
+    assert_eq!(
+        balanced_spaces(&own_pieces)
+            .into_iter()
+            .map(|s| s.index)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
 }
 
 #[test]
@@ -2966,47 +2989,56 @@ fn balanced_stretch_and_shrink_follow_spread_sign() {
     );
 }
 
+fn gap_island_line(pieces: Vec<crate::lines::Piece>) -> crate::lines::Line {
+    use crate::lines::{Line, Piece, Placed};
+    let adv = Length::from_units(20);
+    let mut x = Length::ZERO;
+    let placed = pieces
+        .into_iter()
+        .map(|piece| {
+            let a = if matches!(piece, Piece::Glyph(_)) {
+                adv
+            } else {
+                Length::ZERO
+            };
+            let p = Placed {
+                piece,
+                x,
+                advance: a,
+                leader: None,
+                tab: None,
+            };
+            x += a;
+            p
+        })
+        .collect();
+    Line {
+        placed,
+        end: crate::lines::LineEnd::Wrap,
+        ..Line::default()
+    }
+}
+
+fn gap_island_glyph(
+    ch: char,
+    space: crate::text::SpaceKind,
+    island: crate::text::GapIsland,
+) -> crate::lines::Piece {
+    let mut g = crate::text::Glyph::plain(crate::text::FaceIndex::nth(0), ch);
+    g.advance = Length::from_units(20);
+    g.space = space;
+    g.gap_island = island;
+    crate::lines::Piece::Glyph(g)
+}
+
 #[test]
 fn east_asian_gap_spread_handles_note_mark_islands_and_inline_edge_spaces() {
-    use crate::lines::{Line, Piece, Placed};
-    use crate::text::{FaceIndex, GapIsland, Glyph, SpaceKind};
+    use crate::lines::{Line, Piece};
+    use crate::text::{GapIsland, SpaceKind};
 
     let u = Length::from_units;
-    let adv = u(20);
-    let glyph = |ch: char, space: SpaceKind, island: GapIsland| {
-        let mut g = Glyph::plain(FaceIndex::nth(0), ch);
-        g.advance = adv;
-        g.space = space;
-        g.gap_island = island;
-        Piece::Glyph(g)
-    };
-    let make_line = |pieces: Vec<Piece>| {
-        let mut x = Length::ZERO;
-        let placed = pieces
-            .into_iter()
-            .map(|piece| {
-                let a = if matches!(piece, Piece::Glyph(_)) {
-                    adv
-                } else {
-                    Length::ZERO
-                };
-                let p = Placed {
-                    piece,
-                    x,
-                    advance: a,
-                    leader: None,
-                    tab: None,
-                };
-                x += a;
-                p
-            })
-            .collect();
-        Line {
-            placed,
-            end: crate::lines::LineEnd::Wrap,
-            ..Line::default()
-        }
-    };
+    let glyph = gap_island_glyph;
+    let make_line = gap_island_line;
     let gap_indices = |line: &Line, mode: GapSpreadMode| -> Vec<usize> {
         (0..line.placed.len())
             .filter(|&i| spread_gap_in(line, i, mode))
@@ -3071,6 +3103,57 @@ fn east_asian_gap_spread_handles_note_mark_islands_and_inline_edge_spaces() {
             gap_indices(&flanked, GapSpreadMode::EastAsianWithSpaces),
         ),
         (false, false, true, vec![2, 3], vec![2, 3])
+    );
+}
+
+#[test]
+fn east_asian_gap_spread_handles_inline_equation_islands() {
+    use crate::text::{GapIsland, SpaceKind};
+
+    let glyph = gap_island_glyph;
+    let gap_indices = |line: &crate::lines::Line| -> Vec<usize> {
+        (0..line.placed.len())
+            .filter(|&i| spread_gap_in(line, i, GapSpreadMode::EastAsian))
+            .collect()
+    };
+    // Touching inline equation opens both outer gaps; `BalancedShrink` spaces beside the equation
+    // carry their own trailing Phase-3 gap without duplicating a gap at `x | sp_after`.
+    let touching_eq = gap_island_line(vec![
+        glyph('a', SpaceKind::Free, GapIsland::None),
+        glyph(' ', SpaceKind::Free, GapIsland::None),
+        glyph('b', SpaceKind::Free, GapIsland::None),
+        glyph('x', SpaceKind::Free, GapIsland::Equation),
+        glyph('.', SpaceKind::Free, GapIsland::None),
+    ]);
+    let flanked_eq = gap_island_line(vec![
+        glyph('a', SpaceKind::Free, GapIsland::None),
+        glyph(' ', SpaceKind::BalancedShrink, GapIsland::None),
+        glyph('x', SpaceKind::Free, GapIsland::Equation),
+        glyph(' ', SpaceKind::BalancedShrink, GapIsland::None),
+        glyph('b', SpaceKind::Free, GapIsland::None),
+    ]);
+    let right_space_eq = gap_island_line(vec![
+        glyph('a', SpaceKind::Free, GapIsland::None),
+        glyph('x', SpaceKind::Free, GapIsland::Equation),
+        glyph(' ', SpaceKind::BalancedShrink, GapIsland::None),
+        glyph('b', SpaceKind::Free, GapIsland::None),
+    ]);
+    // A footnote mark (`GapIsland::NoteMark`) followed by a `SpaceKind::Balanced` space keeps both
+    // the leaving-island gap (`[1] | sp`) and the balanced space's trailing gap (`sp | b`).
+    let note_before_balanced = gap_island_line(vec![
+        glyph('a', SpaceKind::Free, GapIsland::None),
+        glyph('1', SpaceKind::Free, GapIsland::NoteMark),
+        glyph(' ', SpaceKind::Balanced, GapIsland::None),
+        glyph('b', SpaceKind::Free, GapIsland::None),
+    ]);
+    assert_eq!(
+        (
+            gap_indices(&touching_eq),
+            gap_indices(&flanked_eq),
+            gap_indices(&right_space_eq),
+            gap_indices(&note_before_balanced),
+        ),
+        (vec![3, 4], vec![2, 4], vec![1, 3], vec![1, 2, 3])
     );
 }
 
@@ -3206,6 +3289,7 @@ fn mixed_size_punctuation_saturates_into_auto_space_and_shares_centered_end_mode
         MarkSides::Centered,
         CenteredEnd::StaysIn,
         false,
+        u(1),
     )
     .unwrap();
     assert_eq!(
@@ -3248,14 +3332,22 @@ fn centered_end_mark_mode15_shares_quarters_with_inner_marks() {
         MarkSides::Centered,
         CenteredEnd::StaysIn,
         false,
+        u(1),
     )
     .unwrap();
     assert_eq!(
         (shrink_in.for_half(u(60)), share_in.before(4)),
         (u(-34), u(-17))
     );
-    let (shrink_out, _, share_out) =
-        centered_end_mode15(&one, u(50), MarkSides::Centered, CenteredEnd::Shares, false).unwrap();
+    let (shrink_out, _, share_out) = centered_end_mode15(
+        &one,
+        u(50),
+        MarkSides::Centered,
+        CenteredEnd::Shares,
+        false,
+        u(1),
+    )
+    .unwrap();
     assert_eq!(
         (shrink_out.for_half(u(60)), share_out.before(4)),
         (u(-14), u(-7))
@@ -3273,12 +3365,39 @@ fn centered_end_mark_mode15_shares_quarters_with_inner_marks() {
         MarkSides::Centered,
         CenteredEnd::StaysIn,
         false,
+        u(1),
     )
     .unwrap();
     assert_eq!(
         (shrink_none, share_none.before(4)),
         (MarkShrink::None, u(-20))
     );
+}
+
+#[test]
+fn centered_end_mark_mode15_hung_narrows_trailing_gaps() {
+    let u = Length::from_units;
+    let mut one = line_of("永、永永，");
+    for placed in &mut one.placed {
+        if let Piece::Glyph(g) = &mut placed.piece {
+            g.advance = u(120);
+        }
+    }
+    // When `hung` is true, `-gap` narrows the trailing character gaps in whole dots
+    // while also applying `gap` before the mark.
+    let (_, _, share_hung) = centered_end_mode15(
+        &one,
+        u(50),
+        MarkSides::Centered,
+        CenteredEnd::Shares,
+        true,
+        u(1),
+    )
+    .unwrap();
+    let hung_gaps: Vec<i64> = (1..one.placed.len())
+        .map(|i| share_hung.before(i).units())
+        .collect();
+    assert_eq!(hung_gaps, vec![-3, -3, -3, -21]);
 }
 
 #[test]
@@ -3308,6 +3427,7 @@ fn centered_end_marks_cap_and_spill_into_auto_space() {
         MarkSides::Centered,
         CenteredEnd::StaysIn,
         false,
+        u(1),
     )
     .unwrap();
     assert_eq!(
@@ -3323,6 +3443,7 @@ fn centered_end_marks_cap_and_spill_into_auto_space() {
         MarkSides::Centered,
         CenteredEnd::StaysIn,
         false,
+        u(1),
     )
     .unwrap();
     assert_eq!(
@@ -3339,6 +3460,7 @@ fn centered_end_marks_cap_and_spill_into_auto_space() {
         MarkSides::Centered,
         CenteredEnd::StaysIn,
         false,
+        u(1),
     )
     .unwrap();
     assert_eq!(
@@ -4808,7 +4930,7 @@ fn floating_table_contextual_spacing_and_body_upward_wrap() {
     assert!(narrow[0].0 > narrow[1].0 + pt(150));
 }
 
-fn justified_math_line_gaps(ea_attr: &str) -> Vec<i64> {
+fn justified_first_line_gaps(ea_attr: &str, use_fe: bool, runs_xml: &str) -> Vec<i64> {
     let styles = format!(
         r#"
         <w:docDefaults>
@@ -4821,23 +4943,24 @@ fn justified_math_line_gaps(ea_attr: &str) -> Vec<i64> {
             <w:name w:val="Normal"/>
         </w:style>"#
     );
-    let body = r#"
+    let body = format!(
+        r#"
         <w:p>
             <w:pPr><w:jc w:val="both"/></w:pPr>
-            <w:r><w:t xml:space="preserve">aa bb </w:t></w:r>
-            <m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
-                <m:r><m:t>x</m:t></m:r>
-            </m:oMath>
-            <w:r><w:t xml:space="preserve"> cc dd eeeeeeeeeeeeeeeeee</w:t></w:r>
+            {runs_xml}
         </w:p>
         <w:sectPr>
             <w:pgSz w:w="4200" w:h="15840"/>
             <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
-        </w:sectPr>"#;
-    let settings = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>"#;
+        </w:sectPr>"#
+    );
+    let fe = if use_fe { "<w:useFELayout/>" } else { "" };
+    let settings = format!(
+        r#"<w:compat>{fe}<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>"#
+    );
     let bytes = crate::testing::WordParts::word_part(
         crate::testing::WordParts::word_part(
-            crate::testing::docx(body),
+            crate::testing::docx(&body),
             "styles",
             "styles",
             "styles.xml",
@@ -4848,7 +4971,7 @@ fn justified_math_line_gaps(ea_attr: &str) -> Vec<i64> {
         "settings",
         "settings.xml",
         "settings",
-        settings,
+        &settings,
     )
     .zip()
     .unwrap();
@@ -4877,11 +5000,16 @@ fn justified_math_line_gaps(ea_attr: &str) -> Vec<i64> {
 
 #[test]
 fn east_asian_default_defers_spaces_beside_inline_equation_to_phase_3() {
+    let runs = concat!(
+        r#"<w:r><w:t xml:space="preserve">aa bb </w:t></w:r>"#,
+        r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x</m:t></m:r></m:oMath>"#,
+        r#"<w:r><w:t xml:space="preserve"> cc dd eeeeeeeeeeeeeeeeee</w:t></w:r>"#,
+    );
     // Line 1 carries "aa bb x cc dd"; pick the 4 inter-word gaps (> 200_000 half-EMUs) and
     // compare the 2 gaps surrounding 'x' against the 2 outer word gaps.
-    let latin = justified_math_line_gaps(r#"w:eastAsia="Times New Roman""#);
+    let latin = justified_first_line_gaps(r#"w:eastAsia="Times New Roman""#, false, runs);
     let ea_attr = format!(r#"w:eastAsia="{}""#, super::testing::EAST_ASIAN_FAKE);
-    let east_asian = justified_math_line_gaps(&ea_attr);
+    let east_asian = justified_first_line_gaps(&ea_attr, false, runs);
     assert_eq!(latin.len(), east_asian.len());
     let word_gaps =
         |gaps: &[i64]| -> Vec<i64> { gaps.iter().copied().filter(|&g| g > 200_000).collect() };
@@ -4898,6 +5026,40 @@ fn east_asian_default_defers_spaces_beside_inline_equation_to_phase_3() {
     assert!(
         eg[0] > eg[1] + Length::UNITS_PER_POINT / 2 && eg[3] > eg[2] + Length::UNITS_PER_POINT / 2,
         "East Asian default should leave math-adjacent spaces narrower than outer spaces: {eg:?}"
+    );
+}
+
+#[test]
+fn east_asian_gap_spread_follows_east_asian_default_font_not_use_fe_layout() {
+    let ea_attr = format!(r#"w:eastAsia="{}""#, super::testing::EAST_ASIAN_FAKE);
+    // Pure CJK line without interior spaces (the space before the wrapped token is stripped at the
+    // line end): spreads under East Asian docDefaults even with useFELayout off, and stays natural
+    // under Latin docDefaults even with useFELayout on.
+    let cjk_runs = r"<w:r><w:t>永永永永永永永永永永永永永永永 eeeeeeeeeeeeeeeeee</w:t></w:r>";
+    let ea_nofe = justified_first_line_gaps(&ea_attr, false, cjk_runs);
+    let latin_fe = justified_first_line_gaps(r#"w:eastAsia="Times New Roman""#, true, cjk_runs);
+    let latin_nofe = justified_first_line_gaps(r#"w:eastAsia="Times New Roman""#, false, cjk_runs);
+    assert_eq!(latin_fe, latin_nofe);
+    assert!(
+        ea_nofe.iter().sum::<i64>() > latin_fe.iter().sum::<i64>() + 5 * Length::UNITS_PER_POINT,
+        "EA default without useFELayout should spread CJK gaps: ea_nofe={ea_nofe:?}, latin_fe={latin_fe:?}"
+    );
+
+    // Touching inline equation ("aa bb[x]. cc dd"): opens outer Phase-3 gaps around 'x' under
+    // East Asian docDefaults without useFELayout, and keeps 'x' tight under Latin docDefaults.
+    let touching_eq = concat!(
+        r#"<w:r><w:t xml:space="preserve">aa bb</w:t></w:r>"#,
+        r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x</m:t></m:r></m:oMath>"#,
+        r#"<w:r><w:t xml:space="preserve">. cc dd eeeeeeeeeeeeeeeeee</w:t></w:r>"#,
+    );
+    let eq_ea = justified_first_line_gaps(&ea_attr, false, touching_eq);
+    let eq_latin = justified_first_line_gaps(r#"w:eastAsia="Times New Roman""#, true, touching_eq);
+    assert_eq!(eq_ea.len(), eq_latin.len());
+    // Index 4 is 'b' -> 'x' and index 5 is 'x' -> '.' (spaces are emitted as glyphs too).
+    assert!(
+        eq_ea[4] > eq_latin[4] + Length::UNITS_PER_POINT
+            && eq_ea[5] > eq_latin[5] + Length::UNITS_PER_POINT,
+        "touching m:oMath should open outer Phase-3 gaps under EA default: ea={eq_ea:?}, latin={eq_latin:?}"
     );
 }
 

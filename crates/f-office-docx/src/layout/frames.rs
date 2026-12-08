@@ -271,7 +271,14 @@ impl Layout<'_> {
             let widest = lines
                 .iter()
                 .zip(starts)
-                .map(|(line, start)| start + line.width())
+                .map(|(line, start)| {
+                    let width = if line.placed.is_empty() {
+                        self.empty_mark_width(resolved)
+                    } else {
+                        line.width()
+                    };
+                    start + width
+                })
                 .max()
                 .unwrap_or(Length::ZERO);
             let indents = resolved.props.indent_left.unwrap_or(Length::ZERO)
@@ -302,10 +309,14 @@ impl Layout<'_> {
             below: bottom,
             sides: Some(WrapSides::Both),
             line_steps: false,
-            polygon: false,
+            band_only: true,
             outline: None,
             narrowest,
-            start_past: StartPastWrap::Whole,
+            start_past: if self.uses_modern_floating_layout() {
+                StartPastWrap::FirstLineIndent
+            } else {
+                StartPastWrap::Whole
+            },
             table: false,
             anchor_order: None,
         }
@@ -320,25 +331,45 @@ impl Layout<'_> {
         (left, width): (Length, Length),
         (top, end): (Length, Length),
     ) {
-        // Only frames of the body move its text: a story such as a footer keeps its frames to
-        // itself.
-        if self.column.cell.is_some() || self.story.is_some() {
+        if self.column.cell.is_some() {
             return;
         }
+        // Body frames wrap the body. Margin-anchored header/footer frames wrap body text without
+        // wrapping later paragraphs of the header/footer itself; text- and page-anchored
+        // header/footer frames do not wrap body text. Nested stories (frames, text boxes,
+        // footnotes) keep their frames to themselves.
+        let body_only = match self.story.as_ref().map(|story| &story.kind) {
+            None => false,
+            Some(super::StoryKind::Header { .. } | super::StoryKind::Footer { .. }) => {
+                if self.v_anchor(frame) != Anchor::Margin {
+                    return;
+                }
+                true
+            }
+            Some(_) => return,
+        };
         let bottom = frame_bottom(frame, top, end);
         let (h_space, v_space) = frame.spacing;
         let span = (left - h_space, left + width + h_space);
         let vertical = (top - v_space, bottom + v_space);
-        match frame.wrap {
+        let shape = match frame.wrap {
             // The text flows on both sides of a frame where there is room.
-            FrameWrap::Around => self.squares.push(self.frame_square(span, vertical)),
-            FrameWrap::NotBeside => self.bands.push(super::Band {
+            FrameWrap::Around => super::UpwardShape::Square(self.frame_square(span, vertical)),
+            FrameWrap::NotBeside => super::UpwardShape::Band(super::Band {
                 top: vertical.0,
                 bottom: vertical.1,
                 left: span.0,
                 right: span.1,
             }),
-            FrameWrap::None => {}
+            FrameWrap::None => return,
+        };
+        if body_only {
+            self.output.story_frame_wraps.push(shape);
+        } else {
+            match shape {
+                super::UpwardShape::Square(square) => self.squares.push(square),
+                super::UpwardShape::Band(band) => self.bands.push(band),
+            }
         }
     }
 
@@ -547,14 +578,27 @@ impl Layout<'_> {
         }
     }
 
-    /// What a frame's place down is measured from. Without `w:vAnchor`, a frame of the body
-    /// aligns in the margins and counts `w:y` from the top of the page, while a frame of a
-    /// story, such as a header or footer, counts from its paragraph.
+    /// What a frame's place down is measured from. Omitted `w:vAnchor` defaults to `Anchor::Margin`
+    /// (ECMA-376 Part 1, 17.3.1.11). In compatibility modes below 15, `Anchor::Margin` with no
+    /// `w:yAlign` and zero (or omitted) `w:y` resolves to `Anchor::Text` (the paragraph's flow
+    /// position), while explicit non-zero `w:y`, `w:yAlign`, or mode 15+ keep `Anchor::Margin`.
     pub(super) fn v_anchor(&self, frame: FramePr) -> Anchor {
-        match (frame.v_anchor_named, self.story.is_some(), frame.y_align) {
-            (true, _, _) | (false, true, _) => frame.v_anchor,
-            (false, false, Some(_)) => Anchor::Margin,
-            (false, false, None) => Anchor::Page,
+        if frame.inline {
+            return Anchor::Text;
+        }
+        let anchor = if frame.v_anchor_named {
+            frame.v_anchor
+        } else {
+            Anchor::Margin
+        };
+        if anchor == Anchor::Margin
+            && !self.uses_modern_floating_layout()
+            && frame.y_align.is_none()
+            && frame.y.unwrap_or(Length::ZERO) == Length::ZERO
+        {
+            Anchor::Text
+        } else {
+            anchor
         }
     }
 }

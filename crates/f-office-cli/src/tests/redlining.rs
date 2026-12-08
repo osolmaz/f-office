@@ -1,5 +1,6 @@
 //! Integration tests for `foffice edit --track-changes`, `foffice redline`,
-//! `foffice read --revisions --comments`, `foffice convert --markup`, and MCP parity.
+//! `foffice read --revisions --comments`, `foffice convert --markup` and its default, and MCP
+//! parity.
 
 use std::path::{Path, PathBuf};
 
@@ -196,6 +197,42 @@ fn redline_command_and_convert_markup_modes() {
     assert_ne!(none_bytes, orig_bytes);
 }
 
+/// The first page of `docx` as a PNG image, with `markup` as the arguments of the markup mode
+/// (none for the default).
+fn first_page_png(docx: &Path, dir: &Path, name: &str, markup: &[&str]) -> Vec<u8> {
+    let outdir = dir.join(name);
+    let mut args = vec![
+        "convert",
+        text(docx),
+        "--to",
+        "png",
+        "--pages",
+        "1",
+        "--outdir",
+        text(&outdir),
+    ];
+    args.extend_from_slice(markup);
+    let ran = foffice(&args);
+    assert_eq!(ran.code, 0, "{name}: {}", ran.stderr);
+    let mut pages: Vec<PathBuf> = std::fs::read_dir(&outdir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(pages.len(), 1, "{name}: {pages:?}");
+    std::fs::read(pages.remove(0)).unwrap()
+}
+
+#[test]
+fn convert_shows_all_markup_by_default_as_word_saves_a_pdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracked = write_tracked_sample(dir.path());
+    let default = first_page_png(&tracked, dir.path(), "default", &[]);
+    let all = first_page_png(&tracked, dir.path(), "all", &["--markup", "all-markup"]);
+    let none = first_page_png(&tracked, dir.path(), "none", &["--markup", "no-markup"]);
+    assert_eq!(default, all);
+    assert_ne!(default, none);
+}
+
 #[cfg(feature = "mcp")]
 #[tokio::test]
 async fn mcp_redline_review_and_markup_match_cli() {
@@ -283,14 +320,19 @@ async fn mcp_redline_review_and_markup_match_cli() {
     assert_eq!(review_json["revisions"].as_array().unwrap().len(), 2);
     assert_eq!(review_json["comments"], json!([]));
 
-    let conv = client
-        .call_tool(call(
-            "convert",
-            json!({ "file": text(&out), "to": "png", "markup_mode": "all-markup" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(conv.is_error, Some(false));
+    // The page images of all markup, of the default and of no markup.
+    let mut images = Vec::new();
+    for mode in [Some("all-markup"), None, Some("no-markup")] {
+        let mut args = json!({ "file": text(&out), "to": "png" });
+        if let Some(mode) = mode {
+            args["markup_mode"] = json!(mode);
+        }
+        let conv = client.call_tool(call("convert", args)).await.unwrap();
+        assert_eq!(conv.is_error, Some(false));
+        images.push(serde_json::to_value(&conv.content).unwrap());
+    }
+    assert_eq!(images[1], images[0]);
+    assert_ne!(images[1], images[2]);
 
     client.cancel().await.unwrap();
 }

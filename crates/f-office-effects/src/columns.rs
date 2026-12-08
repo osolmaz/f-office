@@ -233,14 +233,8 @@ impl Faces {
         self.count += 1;
         let depth = 1.0 / f64::from(self.count);
         let [a, b, c, d] = corners.map(|(x, y)| Projected { x, y, depth });
-        self.triangles.push(Triangle {
-            corners: [a, b, c],
-            color,
-        });
-        self.triangles.push(Triangle {
-            corners: [a, c, d],
-            color,
-        });
+        self.triangles.push(Triangle::solid([a, b, c], color));
+        self.triangles.push(Triangle::solid([a, c, d], color));
     }
 
     /// Adds the line from `from` to `to`, `half` on each side and past each end, in `color`.

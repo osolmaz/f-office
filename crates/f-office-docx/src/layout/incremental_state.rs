@@ -7,7 +7,7 @@ use std::rc::Rc;
 use f_office_paint::{Item, Page, Rect, Rgb};
 use f_office_units::Length;
 
-use crate::body::{Block, Body, ParagraphId, Section, SectionStart, Sections};
+use crate::body::{Block, Body, ParagraphId, Section, Sections};
 use crate::note_setup::NoteLabel;
 use crate::numbering::{NumberContext, Numbering};
 use crate::table::Table;
@@ -23,7 +23,7 @@ use super::notes;
 use super::output;
 use super::page_items;
 use super::paragraph::{HeldBorders, NewPageSpace, ParagraphChunkState, PartFrame, Previous};
-use super::sections::SectionIndex;
+use super::sections::{SectionFlow, SectionIndex};
 use super::{
     AlignedParts, Band, CellPlace, Column, Context, Layout, PageWraps, PlacedLine, Rest,
     SectionLayout, Story, TableChain, TableTwips, TwipsRest, UpwardWrap, goes_on,
@@ -142,6 +142,17 @@ impl BodyCursor {
     #[must_use]
     pub(crate) const fn is_done(&self, section_count: usize) -> bool {
         self.section_index >= section_count
+    }
+
+    fn advance_section(&mut self, next_begin: Option<usize>) {
+        if let Some(end) = next_begin {
+            self.section_begin = end;
+        }
+        self.section_index += 1;
+        self.section_entered = false;
+        self.chunk_index = 0;
+        self.joined_table = None;
+        self.paragraph_chunk = None;
     }
 }
 
@@ -440,105 +451,48 @@ impl<'a> Layout<'a> {
         max_blocks: usize,
         processed: &mut usize,
     ) -> bool {
-        let index = cursor.section_index;
-        let Some((raw_end, start)) = self.sections.get(index).map(|s| (s.end, s.start)) else {
-            cursor.section_index += 1;
-            cursor.section_entered = false;
-            cursor.chunk_index = 0;
-            return true;
-        };
-        let end = raw_end.clamp(cursor.section_begin, blocks.len());
-        let part = blocks.get(cursor.section_begin..end).unwrap_or_default();
-        let continuous = self.continues_on_same_page(index + 1);
-        let final_section = index + 1 == self.sections.count();
-        let flushes_endnotes = self.flushes_section_endnotes(index, final_section);
-        let (body_part, trailing_empty_end, suppress_break) =
-            Self::section_end_split(part, flushes_endnotes, final_section, continuous);
-
-        if !cursor.section_entered
-            && self.enter_section(
-                index,
-                start,
-                (part, body_part, trailing_empty_end, suppress_break),
-                continuous,
-                cursor,
-                processed,
-            )
-        {
-            cursor.section_begin = end;
-            cursor.section_index += 1;
-            return true;
-        }
-
-        if !self.step_section_chunks(body_part, cursor, stop_pages, max_blocks, processed) {
-            return false;
-        }
-
-        self.leave_blocks();
-        self.section_top = super::columns::SectionTop::Placed;
-        let next_is_para = matches!(blocks.get(end), Some(Block::Paragraph(_)));
-        self.finish_section_tail(
-            part,
-            body_part.len(),
-            trailing_empty_end,
-            (flushes_endnotes, final_section, continuous, next_is_para),
+        let outcome = self.flow_section(
+            blocks,
+            cursor.section_index,
+            cursor.section_begin,
+            cursor.section_entered,
+            |layout, body_part, entering| {
+                if entering {
+                    layout.enter_blocks();
+                    cursor.section_entered = true;
+                    cursor.chunk_index = 0;
+                    cursor.joined_table = None;
+                    cursor.paragraph_chunk = None;
+                }
+                if !layout.step_section_chunks(body_part, cursor, stop_pages, max_blocks, processed)
+                {
+                    return false;
+                }
+                layout.leave_blocks();
+                true
+            },
         );
-        if trailing_empty_end.is_some() {
-            cursor.blocks_done += 1;
+        match outcome {
+            SectionFlow::Missing => {
+                cursor.advance_section(None);
+                true
+            }
+            SectionFlow::Balanced { end, block_count } => {
+                cursor.blocks_done += block_count;
+                *processed += block_count.max(1);
+                cursor.advance_section(Some(end));
+                true
+            }
+            SectionFlow::Paused => false,
+            SectionFlow::Finished {
+                end,
+                trailing_empty,
+            } => {
+                cursor.blocks_done += usize::from(trailing_empty);
+                cursor.advance_section(Some(end));
+                true
+            }
         }
-        cursor.section_begin = end;
-        cursor.section_index += 1;
-        cursor.section_entered = false;
-        cursor.chunk_index = 0;
-        cursor.joined_table = None;
-        cursor.paragraph_chunk = None;
-        true
-    }
-
-    fn enter_section(
-        &mut self,
-        index: usize,
-        start: SectionStart,
-        (part, body_part, trailing_empty_end, suppress_break): (
-            &[Block],
-            &[Block],
-            Option<&crate::body::Paragraph>,
-            Option<ParagraphId>,
-        ),
-        continuous: bool,
-        cursor: &mut BodyCursor,
-        processed: &mut usize,
-    ) -> bool {
-        if index > 0 {
-            self.start_section(index, start);
-        }
-        let final_section = index + 1 == self.sections.count();
-        let flushes_endnotes = self.flushes_section_endnotes(index, final_section);
-        self.section_end_paragraph = match part.last() {
-            Some(Block::Paragraph(paragraph)) if !final_section => Some((paragraph.id, continuous)),
-            _ => None,
-        };
-        self.suppress_trailing_page_break = suppress_break;
-        if let Some(kind) = self.section_balance_kind(flushes_endnotes, continuous) {
-            self.balanced_blocks(body_part, kind);
-            self.finish_section_tail(
-                part,
-                body_part.len(),
-                trailing_empty_end,
-                (flushes_endnotes, final_section, continuous, false),
-            );
-            cursor.blocks_done += part.len();
-            *processed += part.len().max(1);
-            cursor.section_entered = false;
-            cursor.chunk_index = 0;
-            return true;
-        }
-        self.enter_blocks();
-        cursor.section_entered = true;
-        cursor.chunk_index = 0;
-        cursor.joined_table = None;
-        cursor.paragraph_chunk = None;
-        false
     }
 
     fn step_section_chunks(

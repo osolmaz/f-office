@@ -12,11 +12,33 @@ pub(crate) struct Projected {
     pub(crate) depth: f64,
 }
 
-/// One triangle of the picture with its color.
+/// How a [`Triangle`] is shaded: one flat lit RGB color, or a linear gradient sampled per covered
+/// sample using perspective-correct vertex parameters `t` and a face brightness multiplier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TriangleFill {
+    Solid([u8; 3]),
+    Gradient {
+        gradient: usize,
+        t: [f64; 3],
+        brightness: f64,
+    },
+}
+
+/// One triangle of the picture with its shading.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Triangle {
     pub(crate) corners: [Projected; 3],
-    pub(crate) color: [u8; 3],
+    pub(crate) fill: TriangleFill,
+}
+
+impl Triangle {
+    /// A flat-shaded triangle.
+    pub(crate) const fn solid(corners: [Projected; 3], color: [u8; 3]) -> Self {
+        Self {
+            corners,
+            fill: TriangleFill::Solid(color),
+        }
+    }
 }
 
 /// The bytes of one RGBA pixel.
@@ -48,7 +70,17 @@ struct Sample {
 }
 
 /// The pixels of a picture of `size` that shows `triangles`.
-pub(crate) fn draw((width, height): (u32, u32), triangles: &[Triangle]) -> Vec<u8> {
+pub(crate) fn draw(size: (u32, u32), triangles: &[Triangle]) -> Vec<u8> {
+    draw_with_gradients(size, triangles, &[])
+}
+
+/// The pixels of a picture of `size` that shows `triangles`, sampling gradient triangles from
+/// `gradients`.
+pub(crate) fn draw_with_gradients(
+    (width, height): (u32, u32),
+    triangles: &[Triangle],
+    gradients: &[&[crate::GradientStop]],
+) -> Vec<u8> {
     let columns = usize::try_from(width).unwrap_or(0);
     let rows = usize::try_from(height).unwrap_or(0);
     let mut samples = vec![
@@ -59,7 +91,7 @@ pub(crate) fn draw((width, height): (u32, u32), triangles: &[Triangle]) -> Vec<u
         columns * rows * PLACES.len()
     ];
     for triangle in triangles {
-        cover(triangle, (columns, rows), &mut samples);
+        cover(triangle, (columns, rows), gradients, &mut samples);
     }
     samples
         .as_chunks::<{ PLACES.len() }>()
@@ -70,7 +102,12 @@ pub(crate) fn draw((width, height): (u32, u32), triangles: &[Triangle]) -> Vec<u
 }
 
 /// Marks the samples that `triangle` covers nearer than what they hold.
-fn cover(triangle: &Triangle, (columns, rows): (usize, usize), samples: &mut [Sample]) {
+fn cover(
+    triangle: &Triangle,
+    (columns, rows): (usize, usize),
+    gradients: &[&[crate::GradientStop]],
+    samples: &mut [Sample],
+) {
     let [a, b, c] = triangle.corners;
     let area = edge(a, b, (c.x, c.y));
     if area == 0.0 {
@@ -86,7 +123,7 @@ fn cover(triangle: &Triangle, (columns, rows): (usize, usize), samples: &mut [Sa
         for column in first..last {
             let first = (row * columns + column) * PLACES.len();
             if let Some(pixel) = samples.get_mut(first..first + PLACES.len()) {
-                cover_pixel(triangle, area, (column, row), pixel);
+                cover_pixel(triangle, area, (column, row), gradients, pixel);
             }
         }
     }
@@ -94,7 +131,13 @@ fn cover(triangle: &Triangle, (columns, rows): (usize, usize), samples: &mut [Sa
 
 /// Marks the samples `pixel` of the pixel at `column` and `row` that `triangle`, of twice the
 /// signed area `area`, covers nearer than what they hold.
-fn cover_pixel(triangle: &Triangle, area: f64, pixel_at: (usize, usize), pixel: &mut [Sample]) {
+fn cover_pixel(
+    triangle: &Triangle,
+    area: f64,
+    pixel_at: (usize, usize),
+    gradients: &[&[crate::GradientStop]],
+    pixel: &mut [Sample],
+) {
     let [a, b, c] = triangle.corners;
     for (sample, place) in pixel.iter_mut().zip(PLACES) {
         let point = at(pixel_at, place);
@@ -103,12 +146,36 @@ fn cover_pixel(triangle: &Triangle, area: f64, pixel_at: (usize, usize), pixel: 
         if wa < 0.0 || wb < 0.0 || wc < 0.0 {
             continue;
         }
-        let nearness = wa / a.depth + wb / b.depth + wc / c.depth;
+        let inv = [wa / a.depth, wb / b.depth, wc / c.depth];
+        let nearness = inv[0] + inv[1] + inv[2];
         if nearness > sample.nearness {
+            let color = sample_color(triangle.fill, inv, nearness, gradients);
             *sample = Sample {
                 nearness,
-                color: Some(triangle.color),
+                color: Some(color),
             };
+        }
+    }
+}
+
+/// Evaluates the lit RGB color of `fill` for one covered sample with perspective weights `inv`.
+fn sample_color(
+    fill: TriangleFill,
+    inv: [f64; 3],
+    nearness: f64,
+    gradients: &[&[crate::GradientStop]],
+) -> [u8; 3] {
+    match fill {
+        TriangleFill::Solid(rgb) => rgb,
+        TriangleFill::Gradient {
+            gradient,
+            t,
+            brightness,
+        } => {
+            let param = (inv[0] * t[0] + inv[1] * t[1] + inv[2] * t[2]) / nearness;
+            let stops = gradients.get(gradient).copied().unwrap_or(&[]);
+            let [r, g, b, _] = crate::gradient::sample_stops(stops, param);
+            crate::pie::tone([r, g, b], brightness)
         }
     }
 }

@@ -236,6 +236,7 @@ mod tests {
                     color: [200, 40, 40],
                     explosion: 0,
                     outline: None,
+                    gradient: None,
                 }],
             }),
         }

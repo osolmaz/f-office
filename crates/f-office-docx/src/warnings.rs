@@ -23,6 +23,9 @@ pub use f_office_emf::Warning as MetafileWarning;
 /// [`MetafileWarning`] of a record names.
 pub use f_office_emf::RecordType as MetafileRecordType;
 
+/// What the player of an SVG picture left out of it, which [`Warning::Svg`] holds.
+pub use f_office_svg::Warning as SvgWarning;
+
 /// What a reader of DrawingML read in another way than the file asks, which
 /// [`Warning::DrawingMl`] holds.
 pub use f_office_drawingml::Warning as DrawingMlWarning;
@@ -236,6 +239,15 @@ pub enum Warning {
         part: Name,
         /// What the player warns of.
         warning: MetafileWarning,
+    },
+    /// A part of an SVG picture that the layout leaves out, such as a text that it cannot place:
+    /// the part that holds the picture, and what the player warns of. One warning for each
+    /// time that the layout draws the picture.
+    Svg {
+        /// The part that holds the picture.
+        part: Name,
+        /// What the player warns of.
+        warning: SvgWarning,
     },
     /// A value of DrawingML that a reader of DrawingML read in another way than the file asks,
     /// such as a line width that does not read: the part, and what the reader warns of.
@@ -1025,6 +1037,7 @@ impl Warning {
             Self::UndeclaredPrefix { .. } => "undeclared-prefix",
             Self::LimitReached { .. } => "limit-reached",
             Self::Metafile { warning, .. } => warning.kind(),
+            Self::Svg { warning, .. } => warning.kind(),
             Self::DrawingMl { warning, .. } => warning.kind(),
             Self::FeatureNotSupported { feature, .. } => feature.kind(),
         }
@@ -1063,7 +1076,9 @@ impl Warning {
             | Self::NoteIdRepeated { .. }
             | Self::UndeclaredPrefix { .. }
             | Self::LimitReached { .. } => Some("document-limit-or-invalid"),
-            Self::Metafile { .. } | Self::DrawingMl { .. } => Some("drawing-detail-skipped"),
+            Self::Metafile { .. } | Self::Svg { .. } | Self::DrawingMl { .. } => {
+                Some("drawing-detail-skipped")
+            }
         }
     }
 }
@@ -1497,6 +1512,7 @@ impl fmt::Display for Warning {
             ),
             Self::LimitReached { part, limit } => write!(f, "in part {part}, {limit}"),
             Self::Metafile { part, warning } => write!(f, "in the picture {part}, {warning}"),
+            Self::Svg { part, warning } => write!(f, "in part {part}, {warning}"),
             Self::DrawingMl { part, warning } => write!(f, "in part {part}, {warning}"),
             Self::FeatureNotSupported { part, feature } => write!(f, "in part {part}, {feature}"),
         }

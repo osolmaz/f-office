@@ -3,16 +3,17 @@
 //! its tick marks and its labels; and the clip of its series' lines. The scatter chart takes the plot area, the value axis and the
 //! value labels of its line chart twin, the line chart of its y values in the same frame.
 
-use f_office_paint::{GroupClip, Item};
+use f_office_paint::{GroupClip, Item, Rgb};
 use f_office_units::scale::TENTHS;
 use f_office_units::{Edges, Length};
 
-use super::{LabelLines, ValueAxis, chart_props};
+use super::{LabelLines, ValueAxis, category_props};
 use crate::chart::{Columns, Decimal, LabelFormat, PlotPlace, SetScale, all_digits};
 use crate::layout::Layout;
 use crate::params::{
     CHART_AXIS_STEPS, CHART_SCATTER_CLIP_ROOM, CHART_SCATTER_FRAME_ROOM, CHART_SCATTER_ZERO_SPACING,
 };
+use crate::props::RunProps;
 
 impl Layout<'_> {
     /// The x axis of a scatter chart whose series' x values are `x_values`, in its frame
@@ -27,7 +28,7 @@ impl Layout<'_> {
         (x_values, x_scale): (&[Vec<Decimal>], SetScale),
         (frame, plot): (Edges<Length>, Edges<Length>),
     ) -> Option<(ValueAxis, Length)> {
-        let props = chart_props(chart, chart.label_size);
+        let props = category_props(chart, chart.label_size);
         let zero = self.chart_text(&props, "0")?.width();
         let most = x_units(frame.right - frame.left, zero);
         let axis = ValueAxis::over(x_values.iter().flatten().copied(), x_scale, most)?;
@@ -84,26 +85,28 @@ impl Layout<'_> {
     }
 
     /// One label for each value of the axis `axis` across the bottom, in the label format
-    /// `format` (General for a scatter chart's x axis): centered by its width at the size
-    /// `size`, in half-points, on its value's exact place across, with its baseline
-    /// [`LabelLines::category_baseline`] below the plot area, as a category label stands. When
-    /// a label is wider than the distance between two labels, which these rules do not place,
-    /// none is drawn.
+    /// `format` (General for a scatter chart's x axis), shaped with `props` and colored `color`:
+    /// centered by its width on its value's exact place across, with its baseline
+    /// [`LabelLines::category_baseline`] below `anchor` (`plot.bottom` when the horizontal axis
+    /// sits at the plot's bottom or uses `tickLblPos="low"`, else the crossing height), as a
+    /// category label stands. When a label is wider than the distance between two labels, which
+    /// these rules do not place, none is drawn.
     pub(super) fn x_labels(
         &mut self,
-        chart: &Columns,
-        (axis, format, size): (&ValueAxis, &LabelFormat, i64),
-        plot: Edges<Length>,
+        (axis, format, props, color): (&ValueAxis, &LabelFormat, &RunProps, Rgb),
+        (plot, anchor, above): (Edges<Length>, Length, bool),
         lines: LabelLines,
     ) -> Option<Vec<Item>> {
-        let baseline = plot.bottom + lines.category_baseline()?;
+        let baseline = if above {
+            anchor - lines.category_baseline()? + lines.value_baseline()?.checked_mul(2)?
+        } else {
+            anchor + lines.category_baseline()?
+        };
         let spacing = (plot.right - plot.left).div_toward_zero(axis.steps.max(1));
-        let color = self.label_color(chart.category_label_fill.as_ref());
-        let props = chart_props(chart, size);
         let mut items = Vec::new();
         for value in axis.labels() {
             let at = axis.along((plot.left, plot.right), value)?;
-            items.extend(self.value_label(&props, (format, value), color, |room| {
+            items.extend(self.value_label(props, (format, value), color, |room| {
                 (room <= spacing).then(|| (at - room.div_toward_zero(2), baseline))
             })?);
         }

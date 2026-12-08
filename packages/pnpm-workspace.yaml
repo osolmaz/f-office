@@ -1,5 +1,6 @@
 packages:
   - "core"
+  - "convert"
   - "docs"
   - "docs-react"
   - "app"

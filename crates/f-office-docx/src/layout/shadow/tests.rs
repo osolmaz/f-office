@@ -155,8 +155,12 @@ fn shadowed_picture(file: Vec<u8>, crop: Edges<i64>) -> crate::picture::Picture 
     let look =
         f_office_drawingml::shape::picture_properties(&doc, doc.root().unwrap(), &mut warnings);
     let point = |points: i64| Length::from_units(points * Length::UNITS_PER_POINT);
-    let mut picture =
-        crate::picture::Picture::new("rId1", Edges::sized(point(72), point(36)), crop);
+    let mut picture = crate::picture::Picture::new(
+        "word/document.xml",
+        "rId1",
+        Edges::sized(point(72), point(36)),
+        crop,
+    );
     picture.image = Some(f_office_paint::Image::new(file));
     picture.line = look.line.map(Box::new);
     picture.shadow = look.shadow.map(|shadow| {

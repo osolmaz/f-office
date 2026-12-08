@@ -189,7 +189,8 @@ fn picture(
     width: Length,
     height: Length,
 ) -> Picture {
-    let mut pic = Picture::new(embed, Edges::sized(width, height), crop(reader, data));
+    let crop = crop(reader, data);
+    let mut pic = Picture::new(reader.part(), embed, Edges::sized(width, height), crop);
     pic.color = image_color(reader, data);
     pic.from_vml = true;
     pic
@@ -418,6 +419,13 @@ fn text_box(reader: &mut PartReader, shape: NodeId, floating: &mut Floating, rot
             == Some(true)
         {
             floating.fits_text = true;
+        }
+        if shape_style
+            .get("mso-wrap-style")
+            .or_else(|| tb_style.get("mso-wrap-style"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+        {
+            floating.fits_width = true;
         }
         // Page numbers in a text box count like those around it.
         if let Some(content) = ns::text_box_content(doc, text_box) {

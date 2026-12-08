@@ -356,37 +356,84 @@ fn seq_field_counters_and_switches() {
 
 #[test]
 fn toc_field_switch_parsing() {
-    use super::{ParsedTocField, TocKind, parse_toc_field};
+    use super::{TocKind, parse_toc_field};
 
     let std_toc = parse_toc_field(r#"TOC \o "1-3" \h \z \u"#).unwrap();
     assert_eq!(
-        std_toc,
-        ParsedTocField {
-            kind: TocKind::Headings {
+        (
+            std_toc.kind,
+            std_toc.hyperlinks,
+            std_toc.omit_page_numbers,
+            std_toc.separator
+        ),
+        (
+            TocKind::Headings {
                 min_level: 1,
                 max_level: 3,
             },
-            hyperlinks: true,
-            omit_page_numbers: None,
-            separator: None,
-        }
+            true,
+            None,
+            None,
+        )
     );
+
+    let no_pages = parse_toc_field(r#"TOC \o "1-2" \n "2-2" \p " - ""#).unwrap();
+    assert!(!no_pages.omits_page_number(1) && no_pages.omits_page_number(2));
+    assert_eq!(no_pages.separator.as_deref(), Some(" - "));
+    assert_eq!(parse_toc_field("SEQ Figure"), None);
+}
+
+#[test]
+fn toc_field_figure_and_custom_switches() {
+    use super::{TocKind, parse_toc_field};
 
     let tof = parse_toc_field(r#"TOC \c "Figure" \h"#).unwrap();
     assert_eq!(
-        tof.kind,
-        TocKind::Sequence {
-            identifier: "FIGURE".to_owned(),
-        }
+        (tof.kind, tof.hyperlinks),
+        (
+            TocKind::Sequence {
+                identifier: "FIGURE".to_owned(),
+                omit_label: false,
+            },
+            true,
+        )
     );
-    assert!(tof.hyperlinks);
 
-    let no_pages = parse_toc_field(r#"TOC \o "1-2" \n "2-2" \p " - ""#).unwrap();
-    assert!(!no_pages.omits_page_number(1));
-    assert!(no_pages.omits_page_number(2));
-    assert_eq!(no_pages.separator.as_deref(), Some(" - "));
+    let tof_a = parse_toc_field(r#"TOC \a "Figure" \h"#).unwrap();
+    assert_eq!(
+        (tof_a.kind, tof_a.hyperlinks),
+        (
+            TocKind::Sequence {
+                identifier: "FIGURE".to_owned(),
+                omit_label: true,
+            },
+            true,
+        )
+    );
 
-    assert_eq!(parse_toc_field("SEQ Figure"), None);
+    let custom_t = parse_toc_field(r#"TOC \t "Style1,1,Style2,2" \h"#).unwrap();
+    assert_eq!(
+        (
+            custom_t.kind,
+            custom_t.switches.outline_levels,
+            custom_t.switches.styles
+        ),
+        (
+            TocKind::Custom,
+            None,
+            vec![("Style1".to_owned(), 0), ("Style2".to_owned(), 1)],
+        )
+    );
+
+    let tc_only = parse_toc_field(r#"TOC \f x \l "2-3""#).unwrap();
+    assert_eq!(
+        (
+            tc_only.kind,
+            tc_only.switches.outline_levels,
+            tc_only.switches.entry_fields.is_some()
+        ),
+        (TocKind::Custom, None, true)
+    );
 }
 
 #[test]

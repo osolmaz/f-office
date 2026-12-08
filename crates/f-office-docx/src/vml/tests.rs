@@ -728,6 +728,19 @@ fn reads_vml_text_anchor_and_fit_shape_to_text() {
 }
 
 #[test]
+fn reads_vml_mso_wrap_style_none_as_fits_width() {
+    let read_box = |shape_style: &str| {
+        let doc = parse(&format!(
+            r#"<v:rect style="position:absolute;width:100pt;height:80pt;{shape_style}"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox></v:rect>"#
+        ));
+        read_floating(&mut PartReader::new(&doc), doc.root().unwrap()).unwrap()
+    };
+    assert!(read_box("mso-wrap-style:none").fits_width);
+    assert!(!read_box("mso-wrap-style:square").fits_width);
+    assert!(!read_box("").fits_width);
+}
+
+#[test]
 fn reads_the_look_of_a_text_box() {
     let look = text_box().look.unwrap();
     assert_eq!(look.geometry, Geometry::Rect);

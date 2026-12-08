@@ -312,6 +312,13 @@ pub trait Fonts {
     fn glyph(&self, font: FontId, ch: char) -> Option<u32>;
     /// Returns the advance width of a glyph in font units.
     fn advance(&self, font: FontId, glyph: u32) -> Option<u16>;
+    /// Returns the vertical origin Y coordinate of a glyph in font units above the horizontal
+    /// baseline (`VORG` or `glyf` `yMax + vmtx` `topSideBearing`), when the font carries vertical
+    /// metrics; else nothing.
+    fn vertical_origin_y(&self, font: FontId, glyph: u32) -> Option<i16> {
+        let _ = (font, glyph);
+        None
+    }
     /// Returns the pair kerning between two glyphs in font units from the table `table`,
     /// negative to move closer. The default means no pair kerning known: 0 for every pair.
     fn kerning(&self, font: FontId, left: u32, right: u32, table: KerningTable) -> i32 {
@@ -657,7 +664,7 @@ pub use text_map::{StoryBookmark, StoryLink, StoryParagraph, TextLine, TextMap, 
 pub use warnings::{
     ChartReason, Drawing, DrawingMlFeature, DrawingMlWarning, Feature, FontOutcome, FontRecord,
     GroupTransform, Limit, MetafileRecordType, MetafileWarning, NoteKind, ReadAs, Reason,
-    SubstituteLayout, UnicodeBlock, ValuePlace, Warned, Warning, Warnings,
+    SubstituteLayout, SvgWarning, UnicodeBlock, ValuePlace, Warned, Warning, Warnings,
 };
 
 /// The layout's own choices: the choices of `f_office::Options` that the layout reads, which
@@ -734,6 +741,11 @@ pub struct LaidOut {
     pub revisions: Vec<Revision>,
     /// Comments collected from `comments.xml`, `commentsExtended.xml`, and `document.xml` anchors.
     pub comments: Vec<CommentInfo>,
+    /// Formatted page number text of each laid-out page in 0-based page order, respecting
+    /// section restarts, page number formats, and chapter prefixes.
+    pub page_numbers: Vec<String>,
+    /// Formatted page number text recorded during layout for each bookmark.
+    pub bookmark_pages: std::collections::BTreeMap<String, String>,
 }
 
 /// The first warnings of a package's layout: one for each entry that the package skips as
@@ -1061,6 +1073,7 @@ impl LaidOut {
         } else {
             pass.list
         };
+        let bookmark_pages = pass.bookmarks.into_iter().collect();
         let laid_out = Self {
             text_blocks,
             text_map,
@@ -1072,6 +1085,8 @@ impl LaidOut {
             fonts: f_office_fonts::FontDb::default(),
             revisions,
             comments,
+            page_numbers: pass.page_numbers,
+            bookmark_pages,
         };
         Ok(Warned::new(laid_out, warnings))
     }

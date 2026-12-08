@@ -169,6 +169,77 @@ fn gives_no_east_asian_space_without_an_east_asian_default_font() {
     }
 }
 
+#[test]
+fn skips_east_asian_auto_space_around_header_and_footer_page_fields() {
+    use crate::layout::testing::Fake;
+    use crate::testing::{WordParts, docx};
+
+    // Glyphs of the fake font are 5 pt wide at 10 pt, and autoSpaceDN adds 2.5 pt (5 half-pt)
+    // between an East Asian character and a digit. In headers and footers, dynamic PAGE and
+    // NUMPAGES fields skip automatic spacing on both sides, while literal digits, SECTIONPAGES,
+    // and body PAGE fields keep it.
+    let half_pt = |v: i64| v * 25_400 / 2;
+    let styles = run_defaults(&format!(r#"<w:rFonts w:eastAsia="{EAST_ASIAN_FAKE}"/>"#));
+    let fld = |instr: &str, cached: &str| {
+        format!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> {instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>{cached}</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+        )
+    };
+    let sect = r#"<w:sectPr><w:footerReference w:type="default" r:id="fDef"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#;
+    let body = format!(
+        r"<w:p><w:r><w:t>第</w:t></w:r>{}<w:r><w:t>頁</w:t></w:r></w:p>{sect}",
+        fld("PAGE", "1")
+    );
+    let footer = format!(
+        concat!(
+            r#"<w:p><w:r><w:t>第</w:t></w:r>{}<w:r><w:t>頁</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>共</w:t></w:r><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t>頁</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>附6頁</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>節</w:t></w:r>{}<w:r><w:t>頁</w:t></w:r></w:p>"#,
+        ),
+        fld("PAGE", "1"),
+        fld("SECTIONPAGES", "1"),
+    );
+    let bytes = docx(&body)
+        .word_part("rStyles", "styles", "styles.xml", "styles", &styles)
+        .word_part("fDef", "footer", "footer1.xml", "ftr", &footer)
+        .zip()
+        .unwrap();
+    let pkg = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let list = crate::layout(
+        &pkg,
+        (&Fake, &crate::ArtPictures::new()),
+        &crate::Options::base(),
+    )
+    .unwrap()
+    .value;
+    let mut by_line: std::collections::BTreeMap<i64, Vec<i64>> = std::collections::BTreeMap::new();
+    for item in list.pages()[0].items() {
+        if let Item::Glyphs(run) = item {
+            for glyph in &run.glyphs {
+                by_line
+                    .entry(glyph.y.units())
+                    .or_default()
+                    .push(glyph.x.units());
+            }
+        }
+    }
+    let gaps: Vec<Vec<i64>> = by_line
+        .into_values()
+        .map(|xs| xs.windows(2).map(|w| w[1] - w[0]).collect())
+        .collect();
+    assert_eq!(
+        gaps,
+        vec![
+            vec![half_pt(15), half_pt(15)], // body PAGE: keeps autoSpaceDN
+            vec![half_pt(10), half_pt(10)], // footer PAGE: skips autoSpaceDN
+            vec![half_pt(10), half_pt(10)], // footer fldSimple NUMPAGES: skips autoSpaceDN
+            vec![half_pt(15), half_pt(15)], // footer literal digit: keeps autoSpaceDN
+            vec![half_pt(15), half_pt(15)], // footer SECTIONPAGES: keeps autoSpaceDN
+        ]
+    );
+}
+
 /// How far `b` lies from `a` in a filled justified line that starts with `a`, a no-break space
 /// and `b`, laid out with `styles` in compatibility `mode` on the base target with the variant
 /// `share`.
@@ -313,10 +384,16 @@ fn keeps_own_no_break_space_width_at_run_start_under_east_asian_defaults() {
 
     // Without East Asian run defaults, both mid-run and run-start U+00A0 use U+0020 width.
     assert_eq!(gap(new_run, &latin_defaults), gap(mid_run, &latin_defaults));
-    // With East Asian run defaults, mid-run U+00A0 uses U+0020 width while run-start U+00A0
-    // keeps its own wider glyph advance.
+    // With East Asian run defaults, mid-run U+00A0 after ASCII uses U+0020 width while run-start
+    // U+00A0 runs and U+00A0 runs after an East Asian glyph keep their own wider glyph advance.
     assert_eq!(gap(mid_run, &ea_defaults), gap(mid_run, &latin_defaults));
     assert!(gap(new_run, &ea_defaults) > gap(mid_run, &ea_defaults));
+    let two_new = r#"<w:r><w:t>a</w:t></w:r><w:r w:rsidR="00100001"><w:t xml:space="preserve">&#xA0;&#xA0;b</w:t></w:r>"#;
+    let two_mid = r#"<w:r><w:t xml:space="preserve">a&#xA0;&#xA0;b</w:t></w:r>"#;
+    let after_cjk = r#"<w:r><w:t xml:space="preserve">a甲&#xA0;&#xA0;b</w:t></w:r>"#;
+    let after_cjk_sp = r#"<w:r><w:t xml:space="preserve">a甲 &#xA0;b</w:t></w:r>"#;
+    assert!(gap(two_new, &ea_defaults) > gap(two_mid, &ea_defaults) + 1);
+    assert!(gap(after_cjk, &ea_defaults) > gap(after_cjk_sp, &ea_defaults));
 }
 
 #[test]

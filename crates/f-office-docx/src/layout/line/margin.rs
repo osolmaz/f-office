@@ -112,7 +112,11 @@ impl Layout<'_> {
             right_to_left: None,
             starts_at_indent: false,
             segment_rest: Length::ZERO,
-            steps_alone,
+            line_steps: if steps_alone {
+                super::LineSteps::Alone
+            } else {
+                super::LineSteps::Checked
+            },
             rtl_end_excess: 0,
         };
         // The numbers of empty paragraphs on the page that a page break began do not keep a

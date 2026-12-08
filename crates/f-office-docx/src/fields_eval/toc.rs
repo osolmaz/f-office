@@ -1,26 +1,35 @@
-//! Word `TOC` (Table of Contents) and `TOC \c` (Table of Figures) instruction parser and
-//! entry paragraph synthesizer.
+//! Word `TOC` (Table of Contents) and `TOC \c` / `TOC \a` (Table of Figures) instruction
+//! representation and entry paragraph synthesizer.
+//!
+//! Switch parsing delegates to [`crate::body::toc::parse_instruction`] so layout outline reading
+//! and edit-time TOC/TOF rebuild always agree on every switch.
 
 use std::fmt::Write as _;
 
-use super::seq::{next_arg, split_first_word};
+use crate::body::toc::{Switches, parse_instruction};
 use crate::params::HEADING_LEVELS;
 
 /// Target items collected by a `TOC` field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TocKind {
-    /// Headings with 1-based outline levels in `min_level..=max_level` (`\o "min-max"`).
+    /// Headings with 1-based outline levels in `min_level..=max_level` (`\o` / `\u` / default),
+    /// optionally combined with `\t` styles or `\f`/`\l` `TC` fields.
     Headings {
         /// Lowest included 1-based heading level (`1..=9`).
         min_level: u8,
         /// Highest included 1-based heading level (`1..=9`).
         max_level: u8,
     },
-    /// Captions containing a `SEQ <identifier>` field (`\c "Figure"`).
+    /// Entries selected only by custom style mappings (`\t`) and/or `TC` fields (`\f`, `\l`),
+    /// without outline levels.
+    Custom,
+    /// Captions containing a `SEQ <identifier>` field (`\c "Figure"` or `\a "Figure"`).
     Sequence {
         /// Sequence identifier (normalized uppercase).
         identifier: String,
+        /// Whether `\a` omits the caption label and sequence number.
+        omit_label: bool,
     },
 }
 
@@ -28,7 +37,7 @@ pub enum TocKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ParsedTocField {
-    /// Whether this table lists headings or `SEQ` captions.
+    /// Whether this table lists headings, custom style/`TC` entries, or `SEQ` captions.
     pub kind: TocKind,
     /// Whether `\h` wraps each entry in an internal hyperlink.
     pub hyperlinks: bool,
@@ -36,6 +45,8 @@ pub struct ParsedTocField {
     pub omit_page_numbers: Option<(u8, u8)>,
     /// Optional custom separator between entry title and page number (`\p`).
     pub separator: Option<String>,
+    /// Selection switches shared with the layout's TOC reader (`\o`, `\u`, `\t`, `\f`, `\l`).
+    pub(crate) switches: Switches,
 }
 
 impl ParsedTocField {
@@ -58,123 +69,42 @@ pub(crate) struct TocEntrySpec {
     pub text: String,
     /// Internal bookmark anchor on the target paragraph (e.g. `_Toc1000001`).
     pub bookmark: String,
-    /// Resolved page number display string (e.g. `"2"`).
+    /// Resolved page number display string (e.g. `"2"` or `"iv"`).
     pub page_text: String,
 }
 
-/// Parses a Word `TOC ...` field instruction string.
+/// Parses a Word `TOC ...` field instruction string using the library's TOC switch parser.
 ///
 /// Returns `None` when `instruction` does not begin with `TOC`.
 #[must_use]
 pub fn parse_toc_field(instruction: &str) -> Option<ParsedTocField> {
-    let trimmed = instruction.trim();
-    let (head, tail) = split_first_word(trimmed)?;
-    if !head.eq_ignore_ascii_case("TOC") {
-        return None;
-    }
-    let mut spec = ParsedTocField {
-        kind: TocKind::Headings {
-            min_level: 1,
-            max_level: HEADING_LEVELS,
-        },
-        hyperlinks: false,
-        omit_page_numbers: None,
-        separator: None,
+    let parsed = parse_instruction(instruction)?;
+    let kind = if parsed.is_figures {
+        match parsed.sequence {
+            Some(seq) => TocKind::Sequence {
+                identifier: seq.identifier,
+                omit_label: seq.omit_label,
+            },
+            None => TocKind::Custom,
+        }
+    } else if let Some(range) = &parsed.switches.outline_levels {
+        TocKind::Headings {
+            min_level: *range.start() + 1,
+            max_level: *range.end() + 1,
+        }
+    } else {
+        TocKind::Custom
     };
-    parse_toc_switches(tail, &mut spec);
-    Some(spec)
-}
-
-fn parse_toc_switches(mut tail: &str, out: &mut ParsedTocField) {
-    while let Some(pos) = tail.find('\\') {
-        let Some(after_bs) = tail.get(pos + 1..) else {
-            break;
-        };
-        let mut chars = after_bs.chars();
-        let Some(flag) = chars.next() else {
-            break;
-        };
-        tail = apply_toc_switch(flag, chars.as_str(), out);
-    }
-}
-
-fn apply_toc_switch<'a>(flag: char, after_flag: &'a str, out: &mut ParsedTocField) -> &'a str {
-    match flag.to_ascii_lowercase() {
-        'h' => {
-            out.hyperlinks = true;
-            after_flag
-        }
-        'o' => {
-            if let Some((arg, rest)) = next_arg(after_flag) {
-                if let Some((min_level, max_level)) = parse_level_range(&arg) {
-                    out.kind = TocKind::Headings {
-                        min_level,
-                        max_level,
-                    };
-                }
-                return rest;
-            }
-            after_flag
-        }
-        'c' => {
-            if let Some((arg, rest)) = next_arg(after_flag) {
-                if !arg.is_empty() {
-                    out.kind = TocKind::Sequence {
-                        identifier: arg.to_ascii_uppercase(),
-                    };
-                }
-                return rest;
-            }
-            after_flag
-        }
-        'n' => {
-            let trimmed = after_flag.trim_start();
-            if !trimmed.starts_with('\\')
-                && let Some((arg, rest)) = next_arg(trimmed)
-                && let Some(range) = parse_level_range(&arg)
-            {
-                out.omit_page_numbers = Some(range);
-                return rest;
-            }
-            out.omit_page_numbers = Some((1, HEADING_LEVELS));
-            after_flag
-        }
-        'p' => {
-            if let Some((arg, rest)) = next_arg(after_flag) {
-                out.separator = Some(arg);
-                return rest;
-            }
-            after_flag
-        }
-        't' | 'f' | 'b' | 'd' | 's' | 'l' => {
-            // Known switches taking an optional argument: consume argument if not another switch.
-            let trimmed = after_flag.trim_start();
-            if !trimmed.starts_with('\\')
-                && let Some((_, rest)) = next_arg(trimmed)
-            {
-                return rest;
-            }
-            after_flag
-        }
-        _ => after_flag,
-    }
-}
-
-fn parse_level_range(arg: &str) -> Option<(u8, u8)> {
-    let trimmed = arg.trim();
-    if let Some((lo, hi)) = trimmed.split_once('-') {
-        let min_lvl: u8 = lo.trim().parse().ok()?;
-        let max_lvl: u8 = hi.trim().parse().ok()?;
-        if (1..=HEADING_LEVELS).contains(&min_lvl) && (min_lvl..=HEADING_LEVELS).contains(&max_lvl)
-        {
-            return Some((min_lvl, max_lvl));
-        }
-        return None;
-    }
-    let single: u8 = trimmed.parse().ok()?;
-    (1..=HEADING_LEVELS)
-        .contains(&single)
-        .then_some((single, single))
+    let omit_page_numbers = parsed
+        .omit_page_numbers
+        .map(|range| (*range.start() + 1, *range.end() + 1));
+    Some(ParsedTocField {
+        kind,
+        hyperlinks: parsed.hyperlinks,
+        omit_page_numbers,
+        separator: parsed.separator,
+        switches: parsed.switches,
+    })
 }
 
 /// Renders the complete multi-paragraph WordprocessingML XML for a rebuilt `TOC` / `TOF` field.
@@ -218,7 +148,9 @@ pub(crate) fn render_toc_xml(
 
 fn build_entry_ppr(p: &str, spec: &ParsedTocField, level: u8, tab_pos_twips: i64) -> String {
     let style = match spec.kind {
-        TocKind::Headings { .. } => format!("TOC{}", level.clamp(1, HEADING_LEVELS)),
+        TocKind::Headings { .. } | TocKind::Custom => {
+            format!("TOC{}", level.clamp(1, HEADING_LEVELS))
+        }
         TocKind::Sequence { .. } => "TableofFigures".to_owned(),
     };
     let tabs = if !spec.omits_page_number(level) && spec.separator.is_none() {

@@ -231,7 +231,12 @@ mod tests {
         let mut picture = Picture {
             image: Some(Image::new(image)),
             scale_steps: steps,
-            ..Picture::new("rId1", Edges::sized(width, height), Edges::default())
+            ..Picture::new(
+                "word/document.xml",
+                "rId1",
+                Edges::sized(width, height),
+                Edges::default(),
+            )
         };
         scale_to_image(&mut picture, (&mut width, &mut height));
         (picture, width, height)

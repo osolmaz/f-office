@@ -148,6 +148,7 @@ fn axis_of(values: &[&str], set: [Option<&str>; 3]) -> [String; 4] {
         min,
         max,
         major_unit,
+        minor_unit: None,
     };
     let axis = ValueAxis::of(&chart).unwrap();
     [axis.low, axis.high, axis.unit, axis.crossing].map(all_digits)
@@ -737,6 +738,7 @@ fn draws_a_line_charts_legend_with_line_keys_in_areas_of_24_points() {
                 looks: vec![plain_look(); 2],
                 stacking: crate::chart::BarStacking::Clustered,
                 extras: None,
+                secondary: None,
             },
             ..twin.clone()
         };
@@ -784,6 +786,7 @@ fn gives_dashed_line_keys_a_wider_area_and_caps_a_keys_marker_below_the_legends_
             looks,
             stacking: crate::chart::BarStacking::Clustered,
             extras: None,
+            secondary: None,
         },
         ..named_columns()
     };
@@ -808,6 +811,7 @@ fn gives_dashed_line_keys_a_wider_area_and_caps_a_keys_marker_below_the_legends_
             symbol: MarkerSymbol::Square,
             size: Some(points(17)),
             fill: None,
+            gradient: None,
             outline: None,
         }),
         ..plain_look()
@@ -1090,6 +1094,7 @@ fn gives_the_style_lines_and_markers_their_widths_and_sizes_from_the_theme() {
         symbol: MarkerSymbol::Diamond,
         size: None,
         fill: None,
+        gradient: None,
         outline: Some(MarkerOutline::STYLE),
     };
     // Word's lines and markers under themes whose first line style is 0.25 to 2 pt.
@@ -1887,6 +1892,7 @@ fn draws_a_scatter_chart_with_its_line_chart_twins_value_labels_and_its_x_labels
         looks: vec![plain_look()],
         stacking: crate::chart::BarStacking::Clustered,
         extras: None,
+        secondary: None,
     });
     let scatter = five_points(ChartGroup::Scatter {
         looks: vec![plain_look()],
@@ -1976,6 +1982,7 @@ fn draws_each_scatter_line_alone_in_a_clip_and_a_line_charts_without_one() {
         looks: vec![plain_look()],
         stacking: crate::chart::BarStacking::Clustered,
         extras: None,
+        secondary: None,
     });
     assert_eq!(groups_of(&twin), Vec::new());
 }
@@ -2024,6 +2031,7 @@ fn paints_the_axis_line_across_before_the_series_lines_where_the_target_does() {
         looks: vec![plain_look()],
         stacking: crate::chart::BarStacking::Clustered,
         extras: None,
+        secondary: None,
     });
     for chart in [&scatter, &twin] {
         let (axis, line) = axis_and_first_line(chart, ChartAxisOrder::BeforeLines);
@@ -2079,6 +2087,7 @@ fn draws_a_smooth_series_in_curves_and_a_straight_one_in_pieces() {
             }],
             stacking: crate::chart::BarStacking::Clustered,
             extras: None,
+            secondary: None,
         });
         let mut out = None;
         with_layout_on(
@@ -2150,6 +2159,7 @@ fn draws_a_dashed_series_line_as_its_dashes_and_leaves_out_a_chart_of_too_many()
             }],
             stacking: crate::chart::BarStacking::Clustered,
             extras: None,
+            secondary: None,
         });
         let mut out = None;
         with_layout_on(
@@ -2201,6 +2211,7 @@ fn clips_a_line_charts_lines_where_the_target_does() {
             looks: vec![plain_look()],
             stacking: crate::chart::BarStacking::Clustered,
             extras: None,
+            secondary: None,
         });
         let mut out = None;
         with_layout_on(
@@ -3096,7 +3107,7 @@ fn draws_a_manual_2d_pie_in_its_box_without_shrinking_for_outside_labels() {
         chart.group = ChartGroup::Pie {
             first_angle: 0,
             view: None,
-            fills: vec![DrawColor::rgb(Rgb::default()); 2],
+            fills: vec![crate::chart::SliceFill::Color(DrawColor::rgb(Rgb::default())); 2],
             outlines: vec![None; 2],
             labels,
             explosion: PieExplosion {
@@ -4038,12 +4049,14 @@ fn skips_blank_points_in_lines_and_pies() {
                 symbol: crate::chart::MarkerSymbol::Square,
                 size: Length::from_points(5),
                 fill: None,
+                gradient: None,
                 outline: None,
             }),
             ..plain_look()
         }],
         stacking: crate::chart::BarStacking::Clustered,
         extras: None,
+        secondary: None,
     });
     // [3, 5, None, 8, None] -> one 2-point line run + 3 markers.
     lines_chart.series[0].values[2] = None;
@@ -4314,6 +4327,7 @@ fn applies_explicit_scatter_x_scale_and_keeps_unclamped_clipped_slope() {
         min: Some(decimal("2")),
         max: Some(decimal("8")),
         major_unit: Some(decimal("2")),
+        minor_unit: None,
     };
     let xs = vec![vec![
         decimal("0"),
@@ -4400,6 +4414,7 @@ fn places_bar_inside_and_line_data_labels_with_marker_clearance() {
             symbol: MarkerSymbol::Circle,
             size: Some(points(pt)),
             fill: None,
+            gradient: None,
             outline: None,
         });
         let look = LineLook {
@@ -4420,6 +4435,7 @@ fn places_bar_inside_and_line_data_labels_with_marker_clearance() {
                 looks: vec![look],
                 stacking: crate::chart::BarStacking::Clustered,
                 extras: None,
+                secondary: None,
             },
             None,
         );
@@ -4455,6 +4471,7 @@ fn draws_scatter_legends_with_line_or_square_marker_keys_beside_twin_plot() {
             symbol: MarkerSymbol::Circle,
             size: Some(points(7)),
             fill: Some(DrawColor::rgb(Rgb::BLACK)),
+            gradient: None,
             outline: None,
         }),
         form: LineForm::Straight,
@@ -4531,6 +4548,7 @@ fn stacks_lines_algebraically_treats_blanks_as_zero_and_reverses_side_legend() {
             looks: vec![plain_look(); 3],
             stacking: BarStacking::Stacked,
             extras: None,
+            secondary: None,
         },
         None,
     );
@@ -4603,7 +4621,7 @@ fn formats_pie_hamilton_percents_and_two_line_default_separator() {
     chart.group = ChartGroup::Pie {
         first_angle: 0,
         view: None,
-        fills: vec![DrawColor::rgb(Rgb::default()); 4],
+        fills: vec![crate::chart::SliceFill::Color(DrawColor::rgb(Rgb::default())); 4],
         outlines: vec![None; 4],
         labels: PieLabelPlace::Center,
         explosion: PieExplosion {
@@ -5491,8 +5509,15 @@ fn strokes_each_slice_after_its_fill_with_parts_that_all_turn_one_way() {
     let items = super::pie::pie_slices(
         (center, points(100)),
         &angles,
-        (&[red, red], &[stroke, SliceStroke::None]),
+        (
+            &[
+                super::pie::SlicePaint::Solid(red),
+                super::pie::SlicePaint::Solid(red),
+            ],
+            &[stroke, SliceStroke::None],
+        ),
         &[0, 0],
+        &f_office_drawingml::color::SchemeColors::default(),
     )
     .unwrap();
     let colors: Vec<Rgb> = items
@@ -5566,6 +5591,8 @@ fn divides_each_series_by_the_display_units_of_its_own_axis() {
         scale: SetScale::default(),
         format: LabelFormat::all_digits(),
         label_size: chart.value_label_size,
+        font: FontRef::MinorLatin,
+        style: crate::chart::AxisTextStyle::default(),
         label_fill: None,
         line: ShapeLook::plain(Geometry::Line, None, None),
         ticks: false,
@@ -5851,7 +5878,10 @@ fn lay_out_pie_labels(
     chart.group = ChartGroup::Pie {
         first_angle: 0,
         view: None,
-        fills,
+        fills: fills
+            .into_iter()
+            .map(crate::chart::SliceFill::Color)
+            .collect(),
         labels: place,
         explosion: PieExplosion {
             series: 0,
@@ -6411,6 +6441,8 @@ fn combo_with_secondary_title(
         scale: SetScale::default(),
         format: LabelFormat::all_digits(),
         label_size: chart.value_label_size,
+        font: FontRef::MinorLatin,
+        style: crate::chart::AxisTextStyle::default(),
         label_fill: None,
         line: ShapeLook::plain(Geometry::Line, None, None),
         ticks: false,
@@ -6992,6 +7024,7 @@ fn line_extras_chart(
                 Some((red, points(3))),
             )),
         })),
+        secondary: None,
     };
     chart
 }
@@ -8260,8 +8293,21 @@ fn plain_pie_picture(
     colors: &[Rgb],
     explosions: &[u32],
 ) -> super::pie::PiePicture {
+    let paints: Vec<_> = colors
+        .iter()
+        .copied()
+        .map(super::pie::SlicePaint::Solid)
+        .collect();
     let strokes = vec![crate::layout::decisions::SliceStroke::None; colors.len()];
-    super::pie::PiePicture::of(plot, view, angles, (colors, &strokes), explosions).unwrap()
+    super::pie::PiePicture::of(
+        plot,
+        view,
+        angles,
+        (&paints, &strokes),
+        explosions,
+        &f_office_drawingml::color::SchemeColors::default(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -8277,16 +8323,16 @@ fn draws_3d_pie_slice_outlines_under_round_joins_and_skips_under_unknown() {
             field_of_view: 0,
         }),
         fills: vec![
-            DrawColor::rgb(Rgb {
+            crate::chart::SliceFill::Color(DrawColor::rgb(Rgb {
                 r: 68,
                 g: 114,
                 b: 196,
-            }),
-            DrawColor::rgb(Rgb {
+            })),
+            crate::chart::SliceFill::Color(DrawColor::rgb(Rgb {
                 r: 237,
                 g: 125,
                 b: 49,
-            }),
+            })),
         ],
         outlines: vec![
             Some(SliceOutline {
@@ -8501,4 +8547,791 @@ fn draws_coexisting_primary_and_secondary_display_unit_labels() {
     assert!(right_unit_x < right_title_x);
     // Both unit labels stand near the top of the axis (above the centered axis titles).
     assert!(left_unit_y < left_title_y && right_unit_y < right_title_y);
+}
+
+fn wrapped_data_table_items(group: ChartGroup, categories: Vec<String>) -> Vec<Item> {
+    use crate::chart::{DataTable, DataTableBorders, PlotPlace};
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let mut chart = three_reds(group);
+    chart.legend = None;
+    chart.title = None;
+    chart.categories = categories.len();
+    chart.category_names = Some(categories);
+    chart.series.truncate(2);
+    for (idx, name) in ["Alpha", "Beta"].into_iter().enumerate() {
+        chart.series[idx].name = Some(name.into());
+        chart.series[idx].values = vec![Some(decimal("20")); chart.categories];
+    }
+    chart.data_table = Some(Box::new(DataTable {
+        borders: DataTableBorders {
+            horz: true,
+            vert: true,
+            outline: true,
+        },
+        keys: true,
+        border: ShapeLook::plain(Geometry::Line, None, Some((Rgb::BLACK, points(1)))),
+        text_size: 18,
+        text_font: crate::props::FontRef::MinorLatin,
+        text_fill: None,
+        bold: false,
+        italic: false,
+    }));
+    chart.plot_place = PlotPlace::Automatic;
+    let mut out = None;
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(crate::quirks::ChartColumns3D::Picture)
+        },
+        |layout| {
+            let frame = Edges {
+                left: Length::ZERO,
+                top: Length::ZERO,
+                right: points(432),
+                bottom: points(252),
+            };
+            out = layout.columns(&chart, frame);
+        },
+    );
+    let (items, drawn) = out.unwrap();
+    assert!(drawn.axes_and_legend);
+    items
+}
+
+#[test]
+fn wraps_data_table_category_headers_on_2d_and_3d_charts() {
+    use crate::chart::{ColumnView, WallLook};
+
+    let y_of = |items: &[Item], needle: &str| {
+        runs_of(items)
+            .into_iter()
+            .find(|(t, _, _)| *t == needle)
+            .map(|(_, _, y)| y)
+            .unwrap()
+    };
+
+    // 2-D explicit 3-line vs 2-line vs 1-line: vertically centered inside the grown header row.
+    let r2d = wrapped_data_table_items(
+        ChartGroup::Columns {
+            gap: 150,
+            overlap: 0,
+            stacking: crate::chart::BarStacking::Clustered,
+        },
+        vec![
+            "Q1".into(),
+            "Line One\nLine Two\nLine Three".into(),
+            "Mid\nTerm".into(),
+            "Q4".into(),
+        ],
+    );
+    let (y_l1, y_l2, y_l3) = (
+        y_of(&r2d, "Line One"),
+        y_of(&r2d, "Line Two"),
+        y_of(&r2d, "Line Three"),
+    );
+    let (y_single, y_mid, y_term) = (y_of(&r2d, "Q1"), y_of(&r2d, "Mid"), y_of(&r2d, "Term"));
+    assert_eq!(
+        (
+            y_single,
+            y_l1 < y_mid,
+            y_mid < y_l2,
+            y_l2 < y_term,
+            y_term < y_l3
+        ),
+        (y_l2, true, true, true, true)
+    );
+
+    // 3-D wrapped multi-line + single-line: top-aligned in the grown header row.
+    let r3d = wrapped_data_table_items(
+        ChartGroup::Columns3D {
+            gap: 150,
+            gap_depth: 150,
+            stacking: crate::chart::BarStacking::Clustered,
+            view: ColumnView {
+                tilt: 15,
+                turn: 20,
+                depth: 100,
+                height_percent: None,
+            },
+            walls: Box::new([
+                WallLook::default(),
+                WallLook::default(),
+                WallLook::default(),
+            ]),
+        },
+        vec![
+            "North".into(),
+            "South Central Valley".into(),
+            "Superlongname".into(),
+            "East".into(),
+            "Mid".into(),
+            "West".into(),
+            "Far".into(),
+        ],
+    );
+    let (y_north, y_south, y_central, y_valley) = (
+        y_of(&r3d, "North"),
+        y_of(&r3d, "South"),
+        y_of(&r3d, "Central"),
+        y_of(&r3d, "Valley"),
+    );
+    assert_eq!(
+        (y_north, y_south < y_central, y_central < y_valley),
+        (y_south, true, true)
+    );
+}
+
+#[test]
+fn places_scatter_x_labels_at_zero_crossing_when_y_spans_negative_values() {
+    let mut scatter = five_points(ChartGroup::Scatter {
+        x_values: vec![vec![
+            decimal("1"),
+            decimal("2"),
+            decimal("3"),
+            decimal("4"),
+            decimal("5"),
+        ]],
+        looks: vec![plain_look()],
+        x_scale: SetScale::default(),
+    });
+    scatter.series[0].values = vec![
+        Some(decimal("-2")),
+        Some(decimal("-1")),
+        Some(decimal("0")),
+        Some(decimal("2")),
+        Some(decimal("3")),
+    ];
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let mut out = None;
+    with_layout_on(
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| out = layout.columns(&scatter, frame),
+    );
+    let (items, drawn) = out.unwrap();
+    assert!(drawn.axes_and_legend);
+    let runs = runs_of(&items);
+    let y_of = |needle: &str| {
+        runs.iter()
+            .find(|(t, _, _)| *t == needle)
+            .map(|(_, _, y)| *y)
+            .unwrap()
+    };
+    // X-axis label "5" sits below the y=0 crossing and above the negative y="-3" tick.
+    let (y_zero, y_x5, y_neg) = (y_of("0"), y_of("5"), y_of("-3"));
+    assert_eq!((y_zero < y_x5, y_x5 < y_neg), (true, true));
+}
+
+#[test]
+fn scatter_x_gridlines_suppresses_crossing_only_when_value_axis_drawn() {
+    let red = Rgb::from_hex("C00000").unwrap();
+    let gray = Rgb::from_hex("868686").unwrap();
+    let mut scatter = five_points(ChartGroup::Scatter {
+        x_values: vec![vec![
+            decimal("1"),
+            decimal("2"),
+            decimal("3"),
+            decimal("4"),
+            decimal("5"),
+        ]],
+        looks: vec![plain_look()],
+        x_scale: SetScale::default(),
+    });
+    scatter.x_gridlines = Some(ShapeLook::plain(
+        Geometry::Line,
+        None,
+        Some((red, points(2))),
+    ));
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let count_red_vertical = |chart: &Columns| -> usize {
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| out = layout.columns(chart, frame),
+        );
+        let (items, _) = out.unwrap();
+        items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    Item::Rect(rect) if rect.color == red && rect.height > rect.width
+                )
+            })
+            .count()
+    };
+    // Hidden left value-axis line: draws all x_axis.steps + 1 vertical gridlines including x = 0.
+    let without_val_axis = count_red_vertical(&scatter);
+    // Visible left value-axis line: suppresses x = 0 crossing, drawing one fewer vertical gridline.
+    scatter.value_axis = ShapeLook::plain(Geometry::Line, None, Some((gray, points(1))));
+    let with_val_axis = count_red_vertical(&scatter);
+    assert!(without_val_axis >= 2);
+    assert_eq!(without_val_axis, with_val_axis + 1);
+}
+
+#[test]
+fn horizontal_bars_measure_category_axis_in_its_own_font() {
+    use crate::layout::testing::{Fake, with_layout_of};
+    use f_office_fonts::FontId;
+
+    struct TwoWidth;
+    impl crate::Fonts for TwoWidth {
+        fn face(
+            &self,
+            family: &f_office_fonts::FamilyName,
+            bold: bool,
+            italic: bool,
+        ) -> Option<crate::ChosenFace> {
+            let mut face = Fake.face(family, bold, italic)?;
+            if family.as_str() == "Wide" {
+                face.font = FontId::from_index(99);
+            }
+            Some(face)
+        }
+        fn glyph(&self, font: FontId, ch: char) -> Option<u32> {
+            Fake.glyph(font, ch)
+        }
+        fn advance(&self, font: FontId, glyph: u32) -> Option<u16> {
+            if font == FontId::from_index(99) {
+                Some(900)
+            } else {
+                Fake.advance(font, glyph)
+            }
+        }
+    }
+
+    let mut narrow = three_reds(ChartGroup::Bars {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    });
+    narrow.font = FontRef::Name("Narrow".into());
+    narrow.category_names = Some(vec![
+        "First category label".into(),
+        "Long category label".into(),
+        "Alpha".into(),
+    ]);
+    let mut mixed = narrow.clone();
+    mixed.category_font = Some(FontRef::Name("Wide".into()));
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let cat_start_x = |chart: &Columns| -> Length {
+        let mut out = None;
+        with_layout_of(
+            &TwoWidth,
+            |p| {
+                p.with_variant(ChartPlotArea::FontLines)
+                    .with_variant(crate::quirks::ChartHorizontalBars::Turned)
+            },
+            |layout| out = layout.columns(chart, frame),
+        );
+        let (items, _) = out.unwrap();
+        runs_of(&items)
+            .into_iter()
+            .find(|(text, _, _)| *text == "Alpha")
+            .map(|(_, x, _)| x)
+            .unwrap()
+    };
+    // "Wide" has 900-unit glyphs vs 500-unit for "Narrow", pushing plot.left and right-aligned
+    // "Alpha" further right when category_font is set independently of the value-axis font.
+    assert!(cat_start_x(&mixed) > cat_start_x(&narrow));
+}
+
+#[test]
+fn bold_axis_labels_widen_value_plot_left_and_category_runs() {
+    let mut regular = three_reds(ChartGroup::Columns {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    });
+    regular.category_names = Some(vec!["North".into(), "South".into(), "East".into()]);
+    let mut bold_val = regular.clone();
+    bold_val.axis_styles.value.bold = true;
+    let mut bold_cat = regular.clone();
+    bold_cat.axis_styles.category.bold = true;
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let north_x = |chart: &Columns| -> Length {
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| out = layout.columns(chart, frame),
+        );
+        let (items, _) = out.unwrap();
+        runs_of(&items)
+            .into_iter()
+            .find(|(text, _, _)| *text == "North")
+            .map(|(_, x, _)| x)
+            .unwrap()
+    };
+    // Fake bold glyphs are 600 vs 500 units: bold value labels shift plot.left (and thus centered
+    // "North") right, while bold category labels widen "North" so its centered start shifts left.
+    assert!(north_x(&bold_val) > north_x(&regular));
+    assert!(north_x(&bold_cat) < north_x(&regular));
+}
+
+#[test]
+fn category_major_gridlines_draw_between_mid_cat_and_horizontal_bars() {
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let red = Rgb::from_hex("C00000").unwrap();
+    let gray = Rgb::from_hex("868686").unwrap();
+    let grid = ShapeLook::plain(Geometry::Line, None, Some((red, points(2))));
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let count_red = |chart: &Columns, vertical: bool| -> usize {
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| out = layout.columns(chart, frame),
+        );
+        let (items, _) = out.unwrap();
+        items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    Item::Rect(r) if r.color == red && if vertical { r.height > r.width } else { r.width > r.height }
+                )
+            })
+            .count()
+    };
+
+    let mut cols = three_reds(ChartGroup::Columns {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    });
+    cols.x_gridlines = Some(grid.clone());
+    assert_eq!(count_red(&cols, true), 3);
+    cols.value_axis = ShapeLook::plain(Geometry::Line, None, Some((gray, points(1))));
+    assert_eq!(count_red(&cols, true), 2);
+
+    let mut area = three_reds(ChartGroup::Areas {
+        stacking: crate::chart::BarStacking::Clustered,
+        mid_cat: true,
+        outlines: Vec::new(),
+        drop_lines: None,
+    });
+    area.x_gridlines = Some(grid.clone());
+    assert_eq!(count_red(&area, true), 2);
+
+    let mut bars = three_reds(ChartGroup::Bars {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    });
+    bars.x_gridlines = Some(grid);
+    assert_eq!(count_red(&bars, false), 3);
+}
+
+#[test]
+fn reversed_categories_flip_bars_columns_value_axis_and_clustered_bar_legend() {
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let render = |chart: &Columns| -> Vec<(String, Length, Length)> {
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| out = layout.columns(chart, frame),
+        );
+        runs_of(&out.unwrap().0)
+            .into_iter()
+            .map(|(t, x, y)| (t.to_owned(), x, y))
+            .collect()
+    };
+    let find = |runs: &[(String, Length, Length)], needle: &str| {
+        runs.iter()
+            .find(|(t, _, _)| t == needle)
+            .map(|(_, x, y)| (*x, *y))
+            .unwrap()
+    };
+
+    // Horizontal clustered bars: reversed puts "First" above "Second", moves value labels ("0")
+    // above the plot, and keeps legend order forward ("A" left of "B").
+    let mut bars = three_reds(ChartGroup::Bars {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    });
+    bars.category_names = Some(vec!["First".into(), "Second".into()]);
+    bars.legend = Some(crate::chart::LegendPlace::Bottom);
+    let normal_bars = render(&bars);
+    bars.axis_forms.category_order = crate::chart::CategoryOrder::Reversed;
+    let rev_bars = render(&bars);
+    assert!(find(&rev_bars, "First").1 < find(&rev_bars, "Second").1);
+    assert!(find(&rev_bars, "0").1 < find(&normal_bars, "0").1);
+    assert!(find(&rev_bars, "A").0 < find(&rev_bars, "B").0);
+
+    // Vertical columns: reversed puts "First" right of "Second" and moves value labels ("0") to
+    // the right of the plot area.
+    let mut cols = three_reds(ChartGroup::Columns {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    });
+    cols.category_names = Some(vec!["First".into(), "Second".into()]);
+    let normal_cols = render(&cols);
+    cols.axis_forms.category_order = crate::chart::CategoryOrder::Reversed;
+    let rev_cols = render(&cols);
+    assert!(find(&rev_cols, "First").0 > find(&rev_cols, "Second").0);
+    assert!(find(&rev_cols, "0").0 > find(&normal_cols, "0").0);
+}
+
+#[test]
+fn draws_value_and_scatter_minor_gridlines_auto_and_explicit() {
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let red = Rgb::from_hex("C00000").unwrap();
+    let grid = ShapeLook::plain(Geometry::Line, None, Some((red, points(2))));
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let count_red = |chart: &Columns, horiz: bool| -> usize {
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| out = layout.columns(chart, frame),
+        );
+        out.unwrap()
+            .0
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    Item::Rect(r) if r.color == red && if horiz { r.width > r.height } else { r.height > r.width }
+                )
+            })
+            .count()
+    };
+
+    // Scale 0..=40, major_unit = 10 -> 4 major intervals.
+    // Auto minor_unit = 10/5 = 2 -> 4 minor lines per interval = 16 horizontal minor gridlines.
+    let mut cols = three_reds(ChartGroup::Columns {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    });
+    cols.scale = SetScale {
+        min: Some(decimal("0")),
+        max: Some(decimal("40")),
+        major_unit: Some(decimal("10")),
+        minor_unit: None,
+    };
+    cols.minor_gridlines = Some(grid.clone());
+    assert_eq!(count_red(&cols, true), 16);
+
+    // Explicit minor_unit = 2.5 -> 3 minor lines per interval = 12 horizontal minor gridlines.
+    cols.scale.minor_unit = Some(decimal("2.5"));
+    assert_eq!(count_red(&cols, true), 12);
+
+    // Horizontal bars draw vertical minor gridlines (12 vertical lines at minor_unit = 2.5).
+    let mut bars = three_reds(ChartGroup::Bars {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    });
+    bars.scale = cols.scale;
+    bars.minor_gridlines = Some(grid);
+    assert_eq!(count_red(&bars, false), 12);
+}
+
+#[test]
+fn draws_column_line_and_bar_error_bars_and_extends_auto_scale() {
+    use crate::chart::{ErrorBarType, ErrorBarValue, ErrorBars};
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let green = Rgb::from_hex("008000").unwrap();
+    let look = ShapeLook::plain(Geometry::Line, None, Some((green, points(1))));
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let render_green = |chart: &Columns| -> (Vec<f_office_paint::Rect>, Vec<String>) {
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| out = layout.columns(chart, frame),
+        );
+        let items = out.unwrap().0;
+        let rects = items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Rect(r) if r.color == green => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        let texts = items
+            .into_iter()
+            .filter_map(|it| match it {
+                Item::Glyphs(run) => Some(run.text),
+                _ => None,
+            })
+            .collect();
+        (rects, texts)
+    };
+
+    // Single series [12, 36]: without error bars auto max is 40; with fixedVal=5 tip hits 41 so
+    // auto max expands to 45, and 2 bars * (1 vertical stem + 2 horizontal caps) = 6 green rects.
+    let mut cols = three_reds(ChartGroup::Columns {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    });
+    cols.series = vec![black_series(&["12", "36"])];
+    cols.categories = 2;
+    cols.series_error_bars = vec![Some(ErrorBars {
+        bar_type: ErrorBarType::Both,
+        value: ErrorBarValue::Fixed(decimal("5")),
+        end_cap: true,
+        look: look.clone(),
+    })];
+    let (rects, texts) = render_green(&cols);
+    assert_eq!(rects.len(), 6);
+    assert!(texts.iter().any(|t| t == "45"), "{texts:?}");
+
+    // noEndCap emits only the 2 stems (no caps).
+    cols.series_error_bars[0].as_mut().unwrap().end_cap = false;
+    assert_eq!(render_green(&cols).0.len(), 2);
+
+    // Horizontal bars with stdDev draw identical x-centered stems around the series mean (24).
+    let mut bars = cols;
+    bars.group = ChartGroup::Bars {
+        gap: 150,
+        overlap: 0,
+        stacking: crate::chart::BarStacking::Clustered,
+    };
+    bars.series_error_bars = vec![Some(ErrorBars {
+        bar_type: ErrorBarType::Both,
+        value: ErrorBarValue::StdDev(decimal("1")),
+        end_cap: false,
+        look,
+    })];
+    let (h_rects, _) = render_green(&bars);
+    assert_eq!(h_rects.len(), 2);
+    assert_eq!(h_rects[0].x, h_rects[1].x);
+    assert_eq!(h_rects[0].width, h_rects[1].width);
+}
+
+#[test]
+fn draws_dual_axis_line_charts_with_independent_scales() {
+    use crate::chart::{LabelFormat, SecondaryValueAxis};
+    use f_office_drawingml::shape::{Geometry, ShapeLook};
+
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let mut chart = three_reds(ChartGroup::Lines {
+        looks: vec![plain_look(), plain_look()],
+        stacking: crate::chart::BarStacking::Clustered,
+        extras: None,
+        secondary: Some((1, crate::chart::BarStacking::Clustered)),
+    });
+    chart.series = vec![black_series(&["10", "30"]), black_series(&["100", "300"])];
+    chart.categories = 2;
+    chart.scale = SetScale {
+        min: Some(decimal("0")),
+        max: Some(decimal("40")),
+        major_unit: Some(decimal("20")),
+        minor_unit: None,
+    };
+    chart.secondary_axis = Some(Box::new(SecondaryValueAxis {
+        scale: SetScale {
+            min: Some(decimal("0")),
+            max: Some(decimal("400")),
+            major_unit: Some(decimal("200")),
+            minor_unit: None,
+        },
+        format: LabelFormat::all_digits(),
+        label_size: chart.value_label_size,
+        font: FontRef::MinorLatin,
+        style: crate::chart::AxisTextStyle::default(),
+        label_fill: None,
+        line: ShapeLook::plain(Geometry::Line, None, None),
+        ticks: false,
+        title: None,
+        display_units: None,
+        unit_label: None,
+        labels_hidden: false,
+    }));
+    let mut out = None;
+    with_layout_on(
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| out = layout.columns(&chart, frame),
+    );
+    let items = out.unwrap().0;
+    let texts: Vec<String> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Glyphs(run) => Some(run.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "40"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "400"), "{texts:?}");
+}
+
+#[test]
+fn paints_gradient_pie_slices_3d_pies_and_line_markers() {
+    use crate::chart::{Marker, MarkerSymbol, PieExplosion, PieLabelPlace, PieView, SliceFill};
+    use f_office_drawingml::gradient::LinearGradient;
+
+    let grad_xml = format!(
+        r#"<a:gradFill xmlns:a="{A}"><a:gsLst><a:gs pos="0"><a:srgbClr val="1F4E79"/></a:gs><a:gs pos="100000"><a:srgbClr val="D9E1F2"/></a:gs></a:gsLst><a:lin ang="5400000" scaled="1"/></a:gradFill>"#,
+        A = crate::ns::A
+    );
+    let doc = f_office_xml::Document::parse(grad_xml.as_bytes(), &f_office_xml::Limits::default())
+        .unwrap();
+    let grad = LinearGradient::read(
+        &doc,
+        doc.root().unwrap(),
+        &mut f_office_warnings::Warnings::new(),
+    )
+    .expect("linear gradient parses");
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let render = |chart: &Columns| {
+        let mut out = None;
+        with_layout_on(
+            |p| p.with_variant(ChartPlotArea::FontLines),
+            |layout| out = layout.columns(chart, frame),
+        );
+        out.unwrap().0
+    };
+    let grads = |items: &[Item]| {
+        items
+            .iter()
+            .filter(|it| matches!(it, Item::Gradient(_)))
+            .count()
+    };
+
+    let mut pie2d = three_reds(ChartGroup::Pie {
+        first_angle: 0,
+        view: None,
+        fills: vec![
+            SliceFill::Gradient(grad.clone()),
+            SliceFill::Color(DrawColor::rgb(Rgb::BLACK)),
+        ],
+        outlines: vec![None; 2],
+        labels: PieLabelPlace::Center,
+        explosion: PieExplosion {
+            series: 0,
+            slices: vec![0; 2],
+        },
+    });
+    pie2d.series = vec![black_series(&["40", "60"])];
+    pie2d.categories = 2;
+    pie2d.category_names = Some(vec!["North".into(), "South".into()]);
+    pie2d.legend = Some(LegendPlace::Bottom);
+    assert_eq!(grads(&render(&pie2d)), 2, "1 slice + 1 legend swatch");
+
+    let mut pie3d = pie2d.clone();
+    if let ChartGroup::Pie { view, .. } = &mut pie3d.group {
+        *view = Some(PieView {
+            tilt: 30,
+            field_of_view: 15,
+        });
+    }
+    let items3d = render(&pie3d);
+    assert!(items3d.iter().any(|it| matches!(
+        it,
+        Item::Image(img) if img.image.format == f_office_paint::ImageFormat::EffectPicture
+    )));
+    assert_eq!(grads(&items3d), 1, "1 gradient legend swatch on 3-D pie");
+
+    let mut lines = three_reds(ChartGroup::Lines {
+        looks: vec![LineLook {
+            marker: Some(Marker {
+                symbol: MarkerSymbol::Circle,
+                size: Some(points(10)),
+                fill: None,
+                gradient: Some(grad),
+                outline: None,
+            }),
+            ..plain_look()
+        }],
+        stacking: crate::chart::BarStacking::Clustered,
+        extras: None,
+        secondary: None,
+    });
+    lines.series = vec![black_series(&["10", "20"])];
+    lines.series[0].name = Some("S1".into());
+    lines.categories = 2;
+    lines.legend = Some(LegendPlace::Bottom);
+    assert_eq!(grads(&render(&lines)), 3, "2 points + 1 legend key");
+}
+
+#[test]
+fn connects_line_across_empty_date_slots_and_breaks_on_explicit_blank() {
+    use crate::chart::ChartGroup;
+
+    let red = Rgb::from_hex("FF0000").unwrap();
+    let stroke_paths = |chart: &Columns| {
+        let items = font_line_items(chart).0;
+        items
+            .into_iter()
+            .filter(|it| matches!(it, Item::Path(p) if p.color == red))
+            .count()
+    };
+
+    let make_line = |empty_slots: Vec<bool>| {
+        let mut chart = three_reds(ChartGroup::Lines {
+            looks: vec![plain_look()],
+            stacking: crate::chart::BarStacking::Clustered,
+            extras: None,
+            secondary: None,
+        });
+        chart.categories = 4;
+        chart.series = vec![Series {
+            name: None,
+            fill: SeriesFill::Color(DrawColor::rgb(red)),
+            values: vec![Some(decimal("10")), None, None, Some(decimal("30"))],
+            labels: SeriesLabels::Hidden,
+        }];
+        chart.empty_date_slots = vec![empty_slots];
+        chart
+    };
+
+    // Unpopulated calendar slots connect into a single continuous line segment.
+    assert_eq!(stroke_paths(&make_line(vec![false, true, true, false])), 1);
+    // An explicit blank value in the middle breaks the line (no 2-point run on either side).
+    assert_eq!(stroke_paths(&make_line(vec![false, false, true, false])), 0);
 }

@@ -4,8 +4,9 @@
 use std::fmt::Write as _;
 
 use crate::params::{
-    DAYS_PER_WEEK, FULL_NAME_LETTERS, HOURS_PER_DAY, HOURS_PER_HALF_DAY, LEAP_YEAR_CYCLES, MARCH,
-    MAX_DAY_OF_MONTH, MAX_SECONDS_PER_MINUTE, MAX_XSD_TZ_OFFSET_HOURS, MINUTES_PER_HOUR,
+    DAYS_PER_WEEK, EXCEL_1900_EPOCH_YEAR, EXCEL_1900_LEAP_SERIAL, EXCEL_1904_EPOCH_YEAR,
+    EXCEL_MAX_DATE_SERIAL, FULL_NAME_LETTERS, HOURS_PER_DAY, HOURS_PER_HALF_DAY, LEAP_YEAR_CYCLES,
+    MARCH, MAX_DAY_OF_MONTH, MAX_SECONDS_PER_MINUTE, MAX_XSD_TZ_OFFSET_HOURS, MINUTES_PER_HOUR,
     MONTH_DAYS, MONTHS_PER_YEAR, SHORT_NAME_LETTERS, WEEKDAY_SHIFTS, YEAR_DIGITS,
     YEARS_PER_CENTURY,
 };
@@ -65,18 +66,72 @@ fn month_of(word: &str) -> Option<u8> {
     u8::try_from(index + 1).ok()
 }
 
+/// Whether `year` is a Gregorian leap year.
+const fn is_gregorian_leap(year: i32) -> bool {
+    let (leap, century, cycle) = LEAP_YEAR_CYCLES;
+    year.rem_euclid(leap) == 0 && (year.rem_euclid(century) != 0 || year.rem_euclid(cycle) == 0)
+}
+
+/// The days of the year `year` in the Gregorian calendar.
+fn days_in_year(year: i32) -> i64 {
+    let common: i64 = MONTH_DAYS.iter().map(|&d| i64::from(d)).sum();
+    common + i64::from(is_gregorian_leap(year))
+}
+
 /// The days of the month `month` (1 to 12) of the year `year` in the Gregorian calendar, with
 /// February's leap day; the most a month has for another month number.
-fn days_in_month(year: i32, month: u8) -> u8 {
-    let (leap, century, cycle) = LEAP_YEAR_CYCLES;
-    let is_leap = year.rem_euclid(leap) == 0
-        && (year.rem_euclid(century) != 0 || year.rem_euclid(cycle) == 0);
+pub(crate) fn days_in_month(year: i32, month: u8) -> u8 {
     let days = usize::from(month)
         .checked_sub(1)
         .and_then(|index| MONTH_DAYS.get(index).copied())
         .unwrap_or(MAX_DAY_OF_MONTH);
-    let leap_day = usize::from(month) + 1 == MARCH && is_leap;
+    let leap_day = usize::from(month) + 1 == MARCH && is_gregorian_leap(year);
     days + u8::from(leap_day)
+}
+
+/// Maps an Excel serial day (other than the 1900 leap bug serial) to `(epoch_year, days_offset)`.
+const fn excel_serial_offset(serial: i64, date1904: bool) -> (i32, i64) {
+    if date1904 {
+        (EXCEL_1904_EPOCH_YEAR, serial)
+    } else if serial > EXCEL_1900_LEAP_SERIAL {
+        (EXCEL_1900_EPOCH_YEAR, serial - 2)
+    } else {
+        (EXCEL_1900_EPOCH_YEAR, serial - 1)
+    }
+}
+
+/// Advances `rem` zero-based days from `Jan 1` of `epoch` into `(year, month, day)`.
+fn advance_days_to_ymd(epoch: i32, mut rem: i64) -> Option<(i32, u8, u8)> {
+    let mut year = epoch;
+    while rem >= days_in_year(year) {
+        rem -= days_in_year(year);
+        year = year.checked_add(1)?;
+    }
+    let mut month = 1_u8;
+    while month < MONTHS_PER_YEAR && rem >= i64::from(days_in_month(year, month)) {
+        rem -= i64::from(days_in_month(year, month));
+        month += 1;
+    }
+    Some((year, month, u8::try_from(rem + 1).ok()?))
+}
+
+/// Zero-based day count from `Jan 1` of `epoch` to `(year, month, day)`, or `None` if invalid.
+fn days_since_epoch(epoch: i32, year: i32, month: u8, day: u8) -> Option<i64> {
+    if year < epoch
+        || !(1..=MONTHS_PER_YEAR).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+    {
+        return None;
+    }
+    let mut days = 0_i64;
+    for y in epoch..year {
+        days = days.checked_add(days_in_year(y))?;
+    }
+    for m in 1..month {
+        days = days.checked_add(i64::from(days_in_month(year, m)))?;
+    }
+    days.checked_add(i64::from(day - 1))
 }
 
 /// A day of the month, possibly followed by a comma.
@@ -343,6 +398,83 @@ impl DateTime {
         usize::try_from(day.rem_euclid(i64::from(DAYS_PER_WEEK))).unwrap_or(0)
     }
 
+    /// Converts an Excel serial date day (`serial`) in either the 1900 (`date1904 = false`) or
+    /// 1904 (`date1904 = true`) date base system into a [`DateTime`] at midnight, or `None` when
+    /// `serial` lies outside Excel's valid date range.
+    #[must_use]
+    pub(crate) fn from_excel_serial(serial: i64, date1904: bool) -> Option<Self> {
+        let min = i64::from(!date1904);
+        if serial < min || serial > EXCEL_MAX_DATE_SERIAL {
+            return None;
+        }
+        if !date1904 && serial == EXCEL_1900_LEAP_SERIAL {
+            return Some(Self::midnight(EXCEL_1900_EPOCH_YEAR, 2, MONTH_DAYS[1] + 1));
+        }
+        let (epoch, rem) = excel_serial_offset(serial, date1904);
+        let (year, month, day) = advance_days_to_ymd(epoch, rem)?;
+        Some(Self::midnight(year, month, day))
+    }
+
+    /// Converts this calendar date into an Excel serial date day in the 1900 (`date1904 = false`)
+    /// or 1904 (`date1904 = true`) system, or `None` before the system's epoch.
+    #[must_use]
+    pub(crate) fn to_excel_serial(self, date1904: bool) -> Option<i64> {
+        if !date1904
+            && self.year == EXCEL_1900_EPOCH_YEAR
+            && self.month == 2
+            && self.day == days_in_month(EXCEL_1900_EPOCH_YEAR, 2) + 1
+        {
+            return Some(EXCEL_1900_LEAP_SERIAL);
+        }
+        let epoch = if date1904 {
+            EXCEL_1904_EPOCH_YEAR
+        } else {
+            EXCEL_1900_EPOCH_YEAR
+        };
+        let days = days_since_epoch(epoch, self.year, self.month, self.day)?;
+        Some(if date1904 {
+            days
+        } else {
+            let base = days + 1;
+            base + i64::from(base >= EXCEL_1900_LEAP_SERIAL)
+        })
+    }
+
+    const fn midnight(year: i32, month: u8, day: u8) -> Self {
+        Self {
+            year,
+            month,
+            day,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        }
+    }
+
+    /// The English name of this date's month (`count`: 1 = single letter, 3 = 3-letter
+    /// abbreviation, >= 4 = full name).
+    #[must_use]
+    pub(crate) fn month_name(self, count: usize) -> String {
+        let index = usize::from(self.month.clamp(1, MONTHS_PER_YEAR)) - 1;
+        let full = MONTHS.get(index).copied().unwrap_or("");
+        if count >= FULL_NAME_LETTERS {
+            full.to_owned()
+        } else {
+            full.chars().take(count).collect()
+        }
+    }
+
+    /// The English name of this date's weekday (`count`: 3 = 3-letter abbreviation, >= 4 = full).
+    #[must_use]
+    pub(crate) fn weekday_name(self, count: usize) -> String {
+        let full = DAYS.get(self.weekday()).copied().unwrap_or("");
+        if count >= FULL_NAME_LETTERS {
+            full.to_owned()
+        } else {
+            full.chars().take(count).collect()
+        }
+    }
+
     /// Writes the date and time with a date and time picture: `d`, `dd`, `ddd` and `dddd` for
     /// the day and its name, `M` to `MMMM` for the month, `yy` and `yyyy` for the year, `h`,
     /// `hh`, `H` and `HH` for the hour, `m` and `mm` for the minute, `s` and `ss` for the
@@ -593,5 +725,35 @@ mod tests {
         assert_eq!(day(i32::MAX, 12, 31).write("dddd"), "Tuesday");
         assert_eq!(day(-1, 1, 1).write("dddd"), "Friday");
         assert_eq!(day(-1, 3, 1).write("dddd"), "Monday");
+    }
+
+    #[test]
+    fn converts_excel_1900_serial_dates() {
+        let day = |y, m, d| DateTime::midnight(y, m, d);
+        assert_eq!(DateTime::from_excel_serial(0, false), None);
+        let cases = [
+            (1, day(1900, 1, 1)),
+            (59, day(1900, 2, 28)),
+            (60, day(1900, 2, 29)),
+            (61, day(1900, 3, 1)),
+            (45292, day(2024, 1, 1)),
+            (45351, day(2024, 2, 29)),
+            (45627, day(2024, 12, 1)),
+        ];
+        for (serial, expected) in cases {
+            assert_eq!(DateTime::from_excel_serial(serial, false), Some(expected));
+            assert_eq!(expected.to_excel_serial(false), Some(serial));
+        }
+    }
+
+    #[test]
+    fn converts_excel_1904_serial_dates() {
+        let day = |y, m, d| DateTime::midnight(y, m, d);
+        assert_eq!(DateTime::from_excel_serial(-1, true), None);
+        let cases = [(0, day(1904, 1, 1)), (43830, day(2024, 1, 1))];
+        for (serial, expected) in cases {
+            assert_eq!(DateTime::from_excel_serial(serial, true), Some(expected));
+            assert_eq!(expected.to_excel_serial(true), Some(serial));
+        }
     }
 }

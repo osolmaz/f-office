@@ -293,6 +293,7 @@ impl Layout<'_> {
         let (_, _, _, view, _) = shape;
         let axis = ValueAxis::flush_for_chart(chart, CHART_AXIS_STEPS)?;
         let plot = self.font_line_plot_with(chart, (&axis, None), frame)?;
+        let plot = self.fit_3d_data_table_twin(chart, shape, &axis, plot)?;
         let context = self.context;
         decisions::chart_axis_room(&context.quirks, (axis, plot), |(axis, plot)| {
             let line = self.chart_line(chart, chart.value_label_size)?;
@@ -307,8 +308,46 @@ impl Layout<'_> {
             }
             let axis = ValueAxis::flush_for_chart(chart, most)?;
             let plot = self.font_line_plot_with(chart, (&axis, None), frame)?;
+            let plot = self.fit_3d_data_table_twin(chart, shape, &axis, plot)?;
             Some((axis, plot))
         })
+    }
+
+    /// Shrinks the automatic 2-D twin plot bottom upward by any extra wrapped data-table header
+    /// lines measured against the projected floor front width.
+    fn fit_3d_data_table_twin(
+        &mut self,
+        chart: &Columns,
+        shape: ColumnShape<'_>,
+        axis: &ValueAxis,
+        mut twin: Edges<Length>,
+    ) -> Option<Edges<Length>> {
+        let Some(table) = chart.data_table.as_deref() else {
+            return Some(twin);
+        };
+        if chart.plot_place != PlotPlace::Automatic {
+            return Some(twin);
+        }
+        let (_, _, _, view, _) = shape;
+        let base_bottom = twin.bottom;
+        for _ in 0..2 {
+            let moved = moved(twin);
+            let front_h = front_height(view, moved)?;
+            let front = self
+                .column_picture(chart, shape, (axis, moved))?
+                .front(moved, front_h)?;
+            let metrics = self.data_table_metrics(chart, table, Some((front.left, front.right)))?;
+            let extra = metrics.header_height - metrics.lines.band();
+            let next_bottom = base_bottom - extra;
+            if next_bottom == twin.bottom {
+                break;
+            }
+            if next_bottom <= twin.top {
+                return None;
+            }
+            twin.bottom = next_bottom;
+        }
+        Some(twin)
     }
 
     /// The picture of `chart`'s columns over the plot area `plot` of its 2-D twin, with the

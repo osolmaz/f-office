@@ -82,20 +82,17 @@ fn switched_levels(
     let switches = &toc.switches;
     let mut out = HashMap::new();
     for paragraph in paragraphs {
-        let by_style = paragraph.props.style.as_deref().and_then(|style| {
-            (switches.styles.iter())
-                .find(|(name, _)| styles.id_of(name).eq_ignore_ascii_case(style))
-                .map(|(_, level)| *level)
-        });
-        let by_outline = (switches.outline_levels.as_ref()).and_then(|range| {
-            super::outline_level(paragraph, styles).filter(|level| range.contains(level))
-        });
+        let by_style_or_outline = switches.style_or_outline_level(
+            paragraph.props.style.as_deref(),
+            super::outline_level(paragraph, styles),
+            styles,
+        );
         let by_field = (switches.entry_fields.as_ref()).and_then(|fields| {
             (toc.entry_fields.iter())
                 .find(|field| field.paragraph == paragraph.id && fields.lists(field))
                 .map(|field| field.level)
         });
-        if let Some(level) = by_style.or(by_outline).or(by_field) {
+        if let Some(level) = by_style_or_outline.or(by_field) {
             out.insert(paragraph.id, level);
         }
     }
