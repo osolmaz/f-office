@@ -665,6 +665,7 @@ impl Glyph {
             ea_space_shrink: Length::ZERO,
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
+            fit_difference: Length::ZERO,
             written: None,
             part: false,
             label: false,
@@ -686,8 +687,20 @@ impl Glyph {
             gap_island: GapIsland::None,
             symbol_source: None,
             unsticky_ea_face: None,
+            source: GlyphSource::Text,
         }
     }
+}
+
+/// Where a glyph of a line comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GlyphSource {
+    /// It shows characters of the document's text.
+    #[default]
+    Text,
+    /// It is a tatweel (U+0640) of a kashida, which a justified line adds to lengthen a letter
+    /// joint. Word writes its text in a PDF as a space.
+    Kashida,
 }
 
 /// The faces that a shaper has used so far, read by their face indices.
@@ -695,6 +708,15 @@ impl Glyph {
 pub struct Faces<'s>(pub(super) &'s [Face]);
 
 impl<'s> Faces<'s> {
+    /// An empty face table for callers or tests without face metrics.
+    pub(crate) const EMPTY: Self = Self(&[]);
+
+    /// Wraps a slice of faces for unit tests.
+    #[cfg(test)]
+    pub(crate) const fn from_slice(faces: &'s [Face]) -> Self {
+        Self(faces)
+    }
+
     /// The face at `index`, or none for an index of another shaper beyond its faces.
     #[must_use]
     pub fn get(self, index: FaceIndex) -> Option<&'s Face> {
@@ -859,6 +881,14 @@ pub struct Glyph {
     ///
     /// quirk: `SyntheticBoldWidth::CountsAFontUnit` (src/quirks.rs)
     pub counted: Length,
+    /// What line breaking counts beside `advance` and `counted` when it tests whether the glyph
+    /// fits, at the nominal size, and what the line's alignment does not count: for an other
+    /// character of a missing complex script font that keeps the letters' face, the advance of
+    /// the same character in the face of the missing font's Latin text less its own advance;
+    /// else zero.
+    ///
+    /// quirk: `MissingComplexOthers::LatinFallback` (src/quirks.rs)
+    pub fit_difference: Length,
     /// The width in whole thousandths of an em that the target's PDF writer writes for the
     /// glyph, where the writer does not round its placed advance: the target's rule of written
     /// widths from the glyph's advance in font units where it differs from that rounding of
@@ -924,6 +954,8 @@ pub struct Glyph {
     /// face from the preceding glyph that differs from the top-of-chain fallback; used to reset
     /// sticky fallback at the start of a wrapped line.
     pub(crate) unsticky_ea_face: Option<FaceIndex>,
+    /// Where the glyph comes from: the document's text, or a kashida that a justified line adds.
+    pub(crate) source: GlyphSource,
 }
 
 /// Whether a glyph belongs to an inline East Asian gap-spread island whose outer boundaries

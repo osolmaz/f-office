@@ -582,7 +582,7 @@ fn text_line(
         left: text.left,
         ends: text.end,
         hyphen: text.hyphen,
-        turn: text.turn,
+        turn: text.turn.as_deref().copied(),
     }
 }
 
@@ -591,21 +591,40 @@ fn text_line(
 /// The layout turns the turned cells of a row one after another, after its upright cells, so
 /// the lines of a turned cell read before the first earlier line of their story in a later cell
 /// of the row; with no such line, where the layout placed them.
-pub(crate) fn turned_apart(lines: Vec<PlacedLine>) -> (Vec<PlacedLine>, Vec<(usize, PlacedLine)>) {
-    let mut upright: Vec<PlacedLine> = Vec::with_capacity(lines.len());
-    let mut turned: Vec<(usize, PlacedLine)> = Vec::new();
-    let mut run: Vec<PlacedLine> = Vec::new();
-    for line in lines {
+///
+/// The upright lines stay in the buffer of `lines`, so that a layout of many lines is not held
+/// twice.
+pub(crate) fn turned_apart(
+    mut lines: Vec<PlacedLine>,
+) -> (Vec<PlacedLine>, Vec<(usize, PlacedLine)>) {
+    // For each turned line, how many upright lines the layout placed before it: the turned
+    // lines of one run have the same number, and those of a later run a greater one.
+    let mut uprights = 0;
+    let mut starts = Vec::new();
+    for line in &lines {
         if line.upright() {
-            turned.extend(place_run(&upright, std::mem::take(&mut run)));
-            upright.push(line);
+            uprights += 1;
         } else {
-            run.push(line);
+            starts.push(uprights);
         }
     }
-    turned.extend(place_run(&upright, run));
+    let taken: Vec<PlacedLine> = lines.extract_if(.., |line| !line.upright()).collect();
+    let mut turned: Vec<(usize, PlacedLine)> = Vec::new();
+    let mut run: Vec<PlacedLine> = Vec::new();
+    let mut run_start = None;
+    for (line, start) in taken.into_iter().zip(starts) {
+        if let Some(earlier) = run_start.filter(|&earlier| earlier != start) {
+            let before = lines.get(..earlier).unwrap_or(&[]);
+            turned.extend(place_run(before, std::mem::take(&mut run)));
+        }
+        run_start = Some(start);
+        run.push(line);
+    }
+    if let Some(start) = run_start {
+        turned.extend(place_run(lines.get(..start).unwrap_or(&[]), run));
+    }
     turned.sort_by_key(|&(before, _)| before);
-    (upright, turned)
+    (lines, turned)
 }
 
 /// The lines of `run`, turned lines that the layout placed one after another after the

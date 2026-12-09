@@ -6,14 +6,14 @@
 use f_office_fonts::{FaceClassification, FamilyName};
 
 use crate::params::{
-    PANOSE_FIRST_SANS_SERIF, PANOSE_LAST_SANS_SERIF, PANOSE_LATIN_PICTORIAL, PANOSE_LATIN_TEXT,
-    PANOSE_MONOSPACED,
+    PANOSE_FIRST_SANS_SERIF, PANOSE_FIRST_SERIF_STYLE, PANOSE_LAST_SANS_SERIF,
+    PANOSE_LATIN_PICTORIAL, PANOSE_LATIN_TEXT, PANOSE_MONOSPACED,
 };
 
 /// The class of a face by its PANOSE numbers, by which the table chooses the substitute of
 /// most blocks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PanoseClass {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PanoseClass {
     /// A face whose characters all have one width.
     Monospaced,
     /// A face of Latin text without serifs.
@@ -25,7 +25,7 @@ pub(super) enum PanoseClass {
 
 impl PanoseClass {
     /// The class of a face with the classification `classification`, roman without one.
-    pub(super) fn of(classification: Option<FaceClassification>) -> Self {
+    pub(crate) fn of(classification: Option<FaceClassification>) -> Self {
         let Some(FaceClassification { panose, .. }) = classification else {
             return Self::Roman;
         };
@@ -39,6 +39,14 @@ impl PanoseClass {
         } else {
             Self::Roman
         }
+    }
+
+    /// Whether the PANOSE numbers of a face name its class, rather than leave it roman for
+    /// want of a serif style: a monospaced face, or a Latin text face with a serif style.
+    pub(crate) fn named_by(classification: FaceClassification) -> bool {
+        let [family_kind, serif_style, _, proportion, ..] = classification.panose;
+        proportion == PANOSE_MONOSPACED
+            || (family_kind == PANOSE_LATIN_TEXT && serif_style >= PANOSE_FIRST_SERIF_STYLE)
     }
 }
 
@@ -81,7 +89,7 @@ impl ByClass {
 }
 
 /// The table of substitute faces of the target that chooses them by block.
-const ROWS: [Row; 8] = [
+const ROWS: [Row; 10] = [
     // Hangul syllables, jamo and compatibility jamo.
     Row {
         blocks: &[
@@ -103,6 +111,22 @@ const ROWS: [Row; 8] = [
         blocks: &[('\u{0900}', '\u{097F}')],
         own: &[],
         by_class: ByClass::all("Nirmala UI"),
+    },
+    // Thai, Lao and Khmer.
+    Row {
+        blocks: &[
+            ('\u{0E00}', '\u{0E7F}'),
+            ('\u{0E80}', '\u{0EFF}'),
+            ('\u{1780}', '\u{17FF}'),
+        ],
+        own: &[],
+        by_class: ByClass::all("Leelawadee UI"),
+    },
+    // Myanmar.
+    Row {
+        blocks: &[('\u{1000}', '\u{109F}')],
+        own: &[],
+        by_class: ByClass::all("Myanmar Text"),
     },
     // The circled numbers 1 to 20.
     Row {
@@ -406,7 +430,30 @@ mod tests {
         );
         assert_eq!(take("Georgia", ROMAN, 'क').as_deref(), Some("Nirmala UI"));
         assert_eq!(take("Georgia", ROMAN, '①').as_deref(), Some("Cambria Math"));
-        assert_eq!(take("Georgia", ROMAN, 'ก'), None);
+        assert_eq!(
+            take("Georgia", ROMAN, 'ก').as_deref(),
+            Some("Leelawadee UI")
+        );
+    }
+
+    #[test]
+    fn thai_lao_khmer_and_myanmar_take_their_face_under_every_class() {
+        for panose in [SANS, ROMAN, MONOSPACED] {
+            for (ch, face) in [
+                ('\u{0E01}', "Leelawadee UI"),
+                ('\u{0E81}', "Leelawadee UI"),
+                ('\u{1780}', "Leelawadee UI"),
+                ('\u{1000}', "Myanmar Text"),
+            ] {
+                assert_eq!(steps("Calibri Light", panose, ch), [face]);
+                let complex = substitutes(
+                    ("Calibri Light", Some(classified(panose, false))),
+                    ch,
+                    false,
+                );
+                assert_eq!(complex, [FamilyName::from_static(face)]);
+            }
+        }
     }
 
     #[test]

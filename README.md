@@ -22,6 +22,8 @@
   ·
   <a href="#roadmap-and-status">Roadmap</a>
   ·
+  <a href="BENCHMARKING.md">Benchmarking</a>
+  ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
@@ -109,7 +111,7 @@ Add `f-office` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-f-office = "0.4"
+f-office = "0.6"
 ```
 
 ```rust

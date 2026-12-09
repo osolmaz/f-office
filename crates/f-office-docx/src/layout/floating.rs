@@ -20,6 +20,7 @@ use crate::grid::Rounding;
 use crate::lines::Line;
 use crate::params::NARROWEST_WRAP;
 use crate::props::Align;
+use crate::quirks::Quirks;
 
 use super::output::BodyArea;
 use super::table::{DOWN, TurnedImages, UP, turn_item};
@@ -506,7 +507,8 @@ impl Layout<'_> {
             end_margin: (p.height - section_bottom, p.height),
             ..vertical
         };
-        let (size, inset) = sized(drawing, &horizontal, &size_vertical);
+        let quirks = &self.context.quirks;
+        let (size, inset) = sized(quirks, drawing, &horizontal, &size_vertical);
         let size = self.fitted(drawing, size);
         let Edges {
             left,
@@ -516,6 +518,7 @@ impl Layout<'_> {
         } = self.aligned_effect(drawing, size);
         let (position, across) = self.across(drawing, horizontal, column_shift);
         let x = place(
+            quirks,
             position,
             (size.width, left, right),
             inset.0,
@@ -537,6 +540,7 @@ impl Layout<'_> {
             size.height
         };
         let y = place(
+            quirks,
             place_down,
             (place_height, top, bottom),
             inset.1,
@@ -1146,7 +1150,8 @@ impl Layout<'_> {
         }
         let (p, notes) = self.body_margins(drawing);
         let vertical = areas(p.height, p.top, p.bottom + notes);
-        let (size, inset) = sized(drawing, horizontal, &vertical);
+        let quirks = &self.context.quirks;
+        let (size, inset) = sized(quirks, drawing, horizontal, &vertical);
         let size = self.fitted(drawing, size);
         let Edges {
             left,
@@ -1155,6 +1160,7 @@ impl Layout<'_> {
             bottom,
         } = self.aligned_effect(drawing, size);
         let y = place(
+            quirks,
             drawing.v,
             (size.height, top, bottom),
             inset.1,
@@ -1174,6 +1180,7 @@ impl Layout<'_> {
             return true;
         }
         let x = place(
+            quirks,
             drawing.h,
             (size.width, left, right),
             inset.0,
@@ -2722,9 +2729,11 @@ enum NoLetters {
 
 /// The start of a drawing on one axis, from its `areas`; `paragraph` is where the anchor
 /// paragraph starts. A position by offset or by share places the drawing's box, and the drawing
-/// starts `inset` inside it. When `center_in_twips` is true (legacy VML shapes), centered
-/// alignment floors the half-span offset to whole twips.
+/// starts `inset` inside it; a share takes the part of its area that the target's `quirks` say.
+/// When `center_in_twips` is true (legacy VML shapes), centered alignment floors the half-span
+/// offset to whole twips.
 fn place(
+    quirks: &Quirks,
     position: Position,
     (size, lead, trail): (Length, Length, Length),
     inset: Length,
@@ -2758,10 +2767,9 @@ fn place(
         // fit in a length places the drawing by its offset.
         (None, Some(share)) => {
             (end - start)
-                .checked_mul(share)
-                // The part rounds to the nearest half-EMU, a half up, where the part of a relative
-                // size rounds toward zero (`sized`). The two differ by at most one half-EMU, and no
-                // Word page has shown which rounding Word takes for either.
+                .checked_mul(decisions::area_share(quirks, share))
+                // The place keeps its part of a twip: it rounds to the nearest half-EMU, a half
+                // up.
                 .and_then(|part| part.checked_div_round(DRAWING_WHOLE))
                 .map_or(start + position.offset, |part| start + part)
                 + inset
@@ -2806,8 +2814,14 @@ impl Size {
 /// ends, since the relative size is that of the box with the effect extent around the drawing.
 /// A picture keeps the size of its frame. The second value is how far the drawing starts inside
 /// its box across and down: the effect extent at the left and at the top where the size on that
-/// axis is relative, and zero where it is not.
-fn sized(drawing: &Floating, horizontal: &Areas, vertical: &Areas) -> (Size, (Length, Length)) {
+/// axis is relative, and zero where it is not. The target's `quirks` say what part of its area a
+/// share takes and how that part becomes a size.
+fn sized(
+    quirks: &Quirks,
+    drawing: &Floating,
+    horizontal: &Areas,
+    vertical: &Areas,
+) -> (Size, (Length, Length)) {
     let mut size = Size::of(drawing);
     let mut inset = (Length::ZERO, Length::ZERO);
     if drawing.picture.is_some() {
@@ -2819,11 +2833,8 @@ fn sized(drawing: &Floating, horizontal: &Areas, vertical: &Areas) -> (Size, (Le
     let span = |(from, share): (PageArea, i64), areas: &Areas| {
         let (start, end) = areas.of(from);
         (end - start)
-            .checked_mul(share)
-            // The part rounds toward zero, where the part of a relative position rounds to the
-            // nearest half-EMU, a half up (`place`). The two differ by at most one half-EMU, and
-            // no Word page has shown which rounding Word takes for either.
-            .map(|part| part.div_toward_zero(DRAWING_WHOLE))
+            .checked_mul(decisions::area_share(quirks, share))
+            .map(|part| decisions::share_size(quirks, part.div_toward_zero(DRAWING_WHOLE)))
     };
     if let Some(width) = drawing.relative_width.and_then(|w| span(w, horizontal)) {
         size.width = width - effect.left - effect.right;

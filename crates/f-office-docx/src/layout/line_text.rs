@@ -35,11 +35,22 @@ pub struct LineText {
     pub hyphen: Option<EndHyphen>,
     /// For a line laid out upright in a frame that then turned onto the page, such as a line of
     /// a table cell with a turned text direction, how the frame lies on the page. The line's
-    /// top, left edge and cluster edges are then places of the frame.
-    pub turn: Option<LineTurn>,
+    /// top, left edge and cluster edges are then places of the frame. Boxed, as few lines turn.
+    pub turn: Option<Box<LineTurn>>,
     /// The parts of its text that show the glyphs of one run each, in the order of the text,
     /// which the text map reads to find where a hyperlink's text and a bookmark lie.
     pub(crate) runs: Vec<RunSpan>,
+}
+
+impl LineText {
+    /// Moves its places across the page by `across`: its left edge and the edges of its
+    /// clusters, such as onto the paper of a print that shrinks the page.
+    pub(crate) fn map_across(&mut self, across: impl Fn(Length) -> Length) {
+        self.left = across(self.left);
+        for cluster in &mut self.clusters {
+            (cluster.left, cluster.right) = (across(cluster.left), across(cluster.right));
+        }
+    }
 }
 
 /// A part of a line's text from the first to the last glyph of one run of its paragraph

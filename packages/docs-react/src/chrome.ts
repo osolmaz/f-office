@@ -20,6 +20,8 @@ export type ChromeState = {
   readonly selected: boolean;
   readonly outline: boolean;
   readonly zoom: string;
+  /** Numeric zoom factor matching the active view (`1` = 100%). */
+  readonly zoomFactor: number;
   readonly zoomSteps: readonly number[];
   readonly page: number;
   readonly pageCount: number;
@@ -41,6 +43,8 @@ export type ChromeCalls = {
   readonly run: (id: CommandId) => void;
   readonly setOutline: (open: boolean) => void;
   readonly setZoom: (value: string) => void;
+  /** Scrolls to a 0-based page index. */
+  readonly goToPage: (page: number) => void;
   readonly setTheme: (theme: Theme) => void;
   /** Switches between open fonts and locally installed fonts. */
   readonly setFonts: (mode: FontMode) => void;

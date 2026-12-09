@@ -2,6 +2,7 @@
 //! page, which keep a paragraph whole, with the next one, or without a lone first or last line.
 
 use std::num::NonZeroU32;
+use std::rc::Rc;
 
 use f_office_paint::{Item, Rect, Rgb};
 use f_office_units::scale::LINE;
@@ -12,6 +13,7 @@ use crate::grid::LineRounding;
 use crate::lines::{Frame, Line, LineEnd, Piece, break_lines};
 use crate::props::{
     Border, Borders, Color, DashStyle, FrameMark, HtmlAutoSpacing, LineSpacing, ListRef, ParaProps,
+    RunProps,
 };
 use crate::quirks::Quirks;
 use crate::text::FaceIndex;
@@ -283,7 +285,7 @@ impl Layout<'_> {
     /// Whether a run of a paragraph is hidden, from the paragraph's style, the run's character
     /// style or its own properties.
     fn run_hidden(&self, run: &crate::body::Run, resolved: &Resolved) -> bool {
-        let mut props = resolved.run.clone();
+        let mut props = RunProps::clone(&resolved.run);
         if let Some(style) = &run.style {
             self.styles.apply_character(&mut props, style);
         }
@@ -419,10 +421,10 @@ impl Layout<'_> {
             }
             let lines = resolved.get(first).and_then(|r| r.props.borders());
             for paragraph in resolved.get_mut(first..index).into_iter().flatten() {
-                paragraph.props.drop_borders();
+                Rc::make_mut(&mut paragraph.props).drop_borders();
             }
             if let Some(joined) = resolved.get_mut(index) {
-                joined.props.borders = lines.map(Box::new);
+                Rc::make_mut(&mut joined.props).borders = lines.map(Box::new);
             }
         }
     }
@@ -825,13 +827,15 @@ impl Layout<'_> {
             let next = divs.get(index + 1).copied().flatten();
             let top = self.context.html_divs.entered_top(prev, cur);
             if top > Length::ZERO && top >= item.props.space_before() {
-                item.props.before = Some(top);
-                item.props.before_auto = Some(false);
+                let props = Rc::make_mut(&mut item.props);
+                props.before = Some(top);
+                props.before_auto = Some(false);
             }
             let bottom = self.context.html_divs.exited_bottom(cur, next);
             if bottom > Length::ZERO && bottom >= item.props.space_after() {
-                item.props.after = Some(bottom);
-                item.props.after_auto = Some(false);
+                let props = Rc::make_mut(&mut item.props);
+                props.after = Some(bottom);
+                props.after_auto = Some(false);
             }
         }
     }
@@ -1573,10 +1577,11 @@ impl Layout<'_> {
     }
 
     /// Places the space before of a paragraph that starts here, sets its own space before and
-    /// what that space does at the top of a new page, and gives the place where it starts plus
-    /// the previous paragraph state to preserve on a moved-paragraph mark when a display equation
-    /// keeps its own space before on natural page overflow.
-    fn paragraph_top(&mut self, props: &ParaProps) -> (Length, Option<Previous>) {
+    /// what that space does at the top of a new page, and gives the place where it starts, the
+    /// previous paragraph state to preserve on a moved-paragraph mark when a display equation
+    /// keeps its own space before on natural page overflow, and its own space before: the part
+    /// of its space before that is larger than the space after of the paragraph before it.
+    fn paragraph_top(&mut self, props: &ParaProps) -> (Length, Option<Previous>, Length) {
         let start = self.y;
         // After a continuous section end, the space after of the paragraph before it is
         // placed already, and the rest of this paragraph's space before stays above it at the
@@ -1611,7 +1616,7 @@ impl Layout<'_> {
         } else {
             section_space
         };
-        (start, overflow_previous)
+        (start, overflow_previous, self.own_space_before)
     }
 
     /// Sets the own space before of the paragraph being laid out, `before`, and the space that
@@ -1675,7 +1680,8 @@ impl Layout<'_> {
     }
 
     fn paragraph(&mut self, paragraph: &Paragraph, resolved: &Resolved, group: &Group) {
-        let mut props = resolved.props.clone();
+        self.note_format_changes(paragraph, resolved);
+        let mut props = ParaProps::clone(&resolved.props);
         // A lone page break that draws none of its border lines lays out as a paragraph without
         // borders, so that its shading fills its line as without them.
         if self.drops_lone_break_borders(paragraph, resolved) {
@@ -1744,7 +1750,9 @@ impl Layout<'_> {
         let dropped_end = self.start_trailing_break_end(&props, &lines);
         let mut frame = self.frame_with(resolved, dropped_lead);
         let mut column_width = self.column.width;
-        let (start, mut overflow_previous) = self.paragraph_top(&props);
+        // The paragraph's own space before, which its first line may keep after its leading
+        // page breaks.
+        let (start, mut overflow_previous, own_before) = self.paragraph_top(&props);
         let anchors = anchors_drawings(paragraph, later);
         let mut pages = AnchorPages::default();
         let (top, bottom, between) = self.border_lines(
@@ -1832,6 +1840,7 @@ impl Layout<'_> {
                 ),
                 (&mut pages, &mut widows, &mut overflow_previous),
             );
+            self.space_after_leading_breaks((&lines, index, &frame), page, own_before);
             self.open_box_after_break(
                 (&mut after_break, index),
                 &props,
@@ -2174,6 +2183,30 @@ impl Layout<'_> {
             sides,
             fill,
             framed,
+        }
+    }
+
+    /// Places the space above the paragraph's first line after the page breaks that start the
+    /// paragraph, once the line `index` of `lines`, the last of those breaks, is placed and its
+    /// break started a page after the `page` pages before it. Before compatibility mode 15, the
+    /// line keeps there the part `own` of its space before that the target keeps
+    /// ([`super::decisions::leading_break_space`]); the box of the paragraph starts below it.
+    fn space_after_leading_breaks(
+        &mut self,
+        (lines, index, frame): (&[Line], usize, &Frame),
+        page: usize,
+        own: Length,
+    ) {
+        let last_break = index + 1 == Line::first_index(lines, frame.breaking.leading_breaks);
+        if last_break
+            && self.output.pages.len() > page
+            && self.column.cell.is_none()
+            && !self.drops_leading_break_space()
+        {
+            self.advance_space(super::decisions::leading_break_space(
+                &self.context.quirks,
+                own,
+            ));
         }
     }
 
@@ -3258,12 +3291,11 @@ impl Layout<'_> {
     /// at-least spacing from the rounded text edge below it, in every story
     /// ([`Layout::top_line_from_text_edge`]). Otherwise, above a first line whose at-least
     /// minimum sets its height, the line stands on the text's single line
-    /// ([`Layout::on_ascent_shift`]), and above any other first line of the body and its tables,
-    /// a target can place the line from the content start below it
-    /// ([`Layout::top_line_from_content_start`]). Headers, footers and the other stories keep
-    /// the nearest dot. In the body above a first line without extra room, it returns the
-    /// line's top where a target places the line from the text edge or the content start: the
-    /// side lines of a box start there. It also returns the line's bottom as drawn, where the
+    /// ([`Layout::on_ascent_shift`]), and above any other first line, in every story, a target
+    /// can place the line with the paragraph's start and the border's room rounded apart
+    /// ([`Layout::top_line_rounded_apart`]). In the body above a first line without extra
+    /// room, it returns the line's top where a target places the line from the text edge or
+    /// rounded apart: the side lines of a box start there. It also returns the line's bottom as drawn, where the
     /// paragraph's fill can start ([`Layout::fill_edge`]) and where the corner pieces of the
     /// box's side lines end ([`Layout::side_lines`]).
     fn top_border(
@@ -3292,10 +3324,9 @@ impl Layout<'_> {
             return (self.story.is_none().then_some(top), inner);
         }
         if least.is_none()
-            && self.story.is_none()
-            && let Some((top, inner)) = self.top_line_from_content_start(props, border)
+            && let Some((top, inner)) = self.top_line_rounded_apart(props, border)
         {
-            return (Some(top), inner);
+            return (self.story.is_none().then_some(top), inner);
         }
         let shift = least.map_or(Length::ZERO, |size| self.on_ascent_shift(&size, border));
         self.y += shift;
@@ -3479,20 +3510,23 @@ impl Layout<'_> {
         top
     }
 
-    /// Draws a paragraph's top border line from the start of its content below it, under
-    /// `TopBorderPlace::FromContentStart`: the place after the border's width and space,
-    /// rounded up to a dot, less the border's space and each of its lines and gaps rounded down
-    /// to whole dots, a line or a gap at least one dot
-    /// ([`crate::grid::Device::content_start_top`]). It adds the border's width and space to
-    /// the paragraph and returns the top and the bottom of the line as drawn, and `None` on a
-    /// target that places the line otherwise.
-    fn top_line_from_content_start(
+    /// Draws a paragraph's top border line under `TopBorderPlace::RoundedApart`: the place
+    /// where the paragraph starts, above its own space before, rounded to the nearest dot, plus
+    /// that space before and the border's width and space rounded together to the nearest dot,
+    /// less the border's space and each of its lines and gaps rounded down to whole dots, a line
+    /// or a gap at least one dot ([`crate::grid::Device::rounded_apart_top`]). It adds the
+    /// border's width and space to the paragraph and returns the top and the bottom of the line
+    /// as drawn, and `None` on a target that places the line otherwise.
+    fn top_line_rounded_apart(
         &mut self,
         props: &ParaProps,
         border: Border,
     ) -> Option<(Length, Length)> {
         let parts = self.drawn_parts(border);
-        let top = self.device.content_start_top(self.y, border, &parts)?;
+        let before = self.own_space_before;
+        let top = self
+            .device
+            .rounded_apart_top((self.y - before, before), border, &parts)?;
         let edges = self.border_edges(props);
         let bottom = self.stacked_lines(&parts, edges, top, border);
         self.y += border.total_width() + border.space;

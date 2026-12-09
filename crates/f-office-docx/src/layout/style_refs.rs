@@ -333,7 +333,7 @@ mod tests {
     use super::{Record, Styled, StyledPages};
     use crate::body::Paragraph;
     use crate::layout::testing::{
-        find_all, lay_out_with_header, on_base_with, pass_with, with_layout,
+        find_all, lay_out_with_header, on_base, on_base_with, pass_with, with_layout,
     };
     use crate::ns::W;
     use crate::numbering::Numbering;
@@ -559,6 +559,48 @@ mod tests {
         let styled = super::styled(&paragraph, |_| String::new());
         let runs: Vec<&str> = styled.runs.iter().map(|(_, text)| text.as_str()).collect();
         assert_eq!(runs, ["31", "6.18"]);
+    }
+
+    #[test]
+    fn a_header_page_number_takes_the_chapter_of_its_page_without_a_styleref_field() {
+        // "heading 1" is numbered with list 2, and the page holds chapters 1 and 2. The section
+        // numbers its pages with chapters, and its header holds only a page number, which takes
+        // the first chapter heading of its page from the styled text of the page: "1-1", where
+        // a page number in the body takes the last chapter heading so far.
+        let style = r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr></w:style>"#;
+        let heading = |text: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+            )
+        };
+        let body = format!(
+            r#"{}{}<w:sectPr><w:pgNumType w:chapStyle="1"/></w:sectPr>"#,
+            heading("A"),
+            heading("B")
+        );
+        let header =
+            r#"<w:p><w:fldSimple w:instr=" PAGE "><w:r><w:t>9</w:t></w:r></w:fldSimple></w:p>"#;
+        let numbering = format!(
+            r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#
+        );
+        let doc = Document::parse(numbering.as_bytes(), &Limits::default()).unwrap();
+        let numbering = Numbering::read(
+            &mut PartReader::new(&doc),
+            doc.root().unwrap(),
+            crate::reader::settings::ReaderSettings::base(),
+        );
+        let pass = pass_with(&body, (style, None), Some(header), numbering, on_base());
+        let texts: Vec<String> = pass
+            .list
+            .pages()
+            .iter()
+            .flat_map(f_office_paint::Page::items)
+            .filter_map(|item| match item {
+                f_office_paint::Item::Glyphs(run) => Some(run.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|text| text == "1-1"), "{texts:?}");
     }
 
     #[test]

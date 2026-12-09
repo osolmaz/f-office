@@ -71,6 +71,147 @@ pub enum Markup {
 }
 quirk!(Markup: PrintsMarkupArea, PrintsNoMarkup);
 
+/// Which color an author's markup takes: its tracked changes, its balloons and the highlights
+/// of the words that its comments mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorColors {
+    /// An author's tracked changes take one of five colors, picked by a hash of the author's
+    /// name, and every balloon and highlight takes one blue line and one pale blue fill. These
+    /// are F-Office's colors before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    ByName,
+    /// The target numbers a document's authors in the order in which it meets them: each
+    /// author that the people part names, in its order, also one without a change; then the
+    /// authors of the body's tracked changes, of the headers' and footers', of the comments
+    /// part and of the notes, each in its order. The author numbered n draws its tracked
+    /// changes and the lines of its balloons in the color n of `ORDERED_AUTHOR_COLORS`, and
+    /// fills its balloons and its highlights with the fill n of `ORDERED_AUTHOR_FILLS`, from
+    /// the first again after the last.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    InOrderMet,
+}
+quirk!(AuthorColors: ByName, InOrderMet);
+
+/// How a tracked move marks its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveMarks {
+    /// A move marks its text as an insertion or a deletion does: in its author's color, struck
+    /// through once where the text left and underlined once where it arrived. This is
+    /// F-Office's marking before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AsChanges,
+    /// A move marks its text in `MOVE_COLOR`, whoever moved it: struck through twice where the
+    /// text left and underlined twice where it arrived.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    DoubleLinesInGreen,
+}
+quirk!(MoveMarks: AsChanges, DoubleLinesInGreen);
+
+/// How a print with markup fits a page and its markup area on the paper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkupPaper {
+    /// The paper is the page. The page and the markup area, up to `MARKUP_REACH` right of the
+    /// text column, fit the page's width less `MARKUP_PAPER_MARGIN` at a scale in whole steps of
+    /// 1/`MARKUP_SCALE_STEPS`; the page starts `MARKUP_X_PIVOT` from the paper's left edge, less
+    /// the scale's share of it, and lies `MARKUP_TOP_OFFSET` below the place that centers it on
+    /// the page's height. These are F-Office's fit before the rule of the other variant, and
+    /// its numbers are those parameters.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    PageInSteps,
+    /// The paper is the page's paper form by `PAPER_FORM_CLASS_RULE`. The page and the markup
+    /// area, up to `MARKUP_REACH` right of the text column, fill the form's width at the exact
+    /// scale; the page starts at the paper's left edge and is centered on the form's height,
+    /// and the page keeps its own size, so that it shows the form from its top left corner.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    FormWidth,
+}
+quirk!(MarkupPaper: PageInSteps, FormWidth);
+
+/// Whether a print with all markup shows a tracked change of formatting in a balloon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatBalloons {
+    /// No balloon: a change of formatting shows only in the text's formatting after it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Hidden,
+    /// A balloon in the markup area for each change of a run's, a paragraph mark's or a
+    /// paragraph's properties that changes what the text shows: the label "Formatted:" in the
+    /// bold face of the balloon font and Word's words for the change in its regular face, or
+    /// the bare label "Formatted" where Word has no words for it. Adjacent runs with the same
+    /// change share one balloon; the change of removed text has none. The paragraph's balloon
+    /// stands at its first line, before the runs' balloons of that line, a run's at the line of
+    /// its first character, and the paragraph mark's at the paragraph's last line.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Shown,
+}
+quirk!(FormatBalloons: Hidden, Shown);
+
+/// How a print with markup draws its markup area, its balloons and the lines from their anchors
+/// in the text to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BalloonShape {
+    /// The gray markup area from `MARKUP_GRAY_START` right of the text column; each balloon a
+    /// box from `BALLOON_START` right of the text column, `BALLOON_WIDTH` wide, outlined by
+    /// lines one device dot wide inside its edges; a solid line one dot thick from the text
+    /// column's right edge at the anchor line, stepping down at the gray area's edge to a
+    /// balloon that stands lower. These are F-Office's shapes before the rule of the other
+    /// variant, and their numbers are those parameters.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Square,
+    /// The gray markup area from `ROUND_MARKUP_GRAY_START` right of the text column; each
+    /// balloon a box whose line, `ROUND_BALLOON_LINE` steps of `ROUND_BALLOON_LINE_STEPS_PER_INCH`
+    /// wide on the page and a whole number of them on the paper, runs from
+    /// `ROUND_BALLOON_LEFT` right of the text column, `ROUND_BALLOON_WIDTH` wide, from the
+    /// top of its anchor's line, with corners of radius `ROUND_BALLOON_RADIUS` at the middle of
+    /// the line; a balloon below another starts `ROUND_BALLOON_GAP` below its line. A dotted
+    /// line of squares `CONNECTOR_DOT` wide every `CONNECTOR_STEP` on the paper, in the
+    /// author's color, runs from the balloon's left edge `CONNECTOR_DROP` below its top to
+    /// `CONNECTOR_ELBOW` right of the text column, at the bottom of the anchor's line, and on
+    /// along that bottom to the anchor; for a change of a paragraph's properties, which has no
+    /// place on the line, it ends at the middle of the line.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Round,
+}
+quirk!(BalloonShape: Square, Round);
+
+/// The color of the line along a run's glyphs (`w14:textOutline`) whose solid fill names a color
+/// of the theme (`w14:schemeClr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextOutlineColor {
+    /// Yellow, `OUTLINE_THEME_COLOR`, whatever the color, as Word for Mac draws it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Yellow,
+    /// That color of the document's theme with its modifiers, as a text fill (`w14:textFill`)
+    /// of the same color takes it; the run's text color where F-Office's reading of colors gives
+    /// none.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Theme,
+}
+quirk!(TextOutlineColor: Yellow, Theme);
+
 /// How a glyph advance at a size on the device grid is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridAdvances {
@@ -776,28 +917,32 @@ pub enum EastAsianUnderline {
 quirk!(EastAsianUnderline: PostTable, PixelDescent);
 
 impl AutomaticHyphenation {
-    /// The hyphenation language of a run's language tag (`w:lang w:val`), or `None` where the
-    /// target keeps the words of that language whole.
-    #[must_use]
-    pub fn language(self, tag: &str) -> Option<f_office_hyphenate::Language> {
-        self.language_with_proofing(None, tag)
-    }
-
-    /// The hyphenation language of `tag`, using configured `proofing` languages when present
-    /// instead of the target's default language set.
+    /// The hyphenation language of a run's language tag (`w:lang w:val`), using configured
+    /// `proofing` languages when present instead of the target's default language set, or
+    /// `None` where the target keeps the words of that language whole.
     #[must_use]
     pub(crate) fn language_with_proofing(
         self,
         proofing: Option<&[f_office_hyphenate::Language]>,
         tag: &str,
     ) -> Option<f_office_hyphenate::Language> {
+        f_office_hyphenate::Language::of_tag(tag)
+            .filter(|language| self.languages(proofing).contains(language))
+    }
+
+    /// The languages whose words the target hyphenates: none under `Off`, and under
+    /// `EnglishFrenchSpanish` the configured `proofing` languages when present, and else
+    /// English, French and Spanish.
+    #[must_use]
+    pub(crate) fn languages(
+        self,
+        proofing: Option<&[f_office_hyphenate::Language]>,
+    ) -> &[f_office_hyphenate::Language] {
         use f_office_hyphenate::Language;
+        const DEFAULT: &[Language] = &[Language::English, Language::French, Language::Spanish];
         match self {
-            Self::Off => None,
-            Self::EnglishFrenchSpanish => Language::of_tag(tag).filter(|l| match proofing {
-                Some(installed) => installed.contains(l),
-                None => matches!(l, Language::English | Language::French | Language::Spanish),
-            }),
+            Self::Off => &[],
+            Self::EnglishFrenchSpanish => proofing.unwrap_or(DEFAULT),
         }
     }
 }
@@ -1767,6 +1912,64 @@ impl TableIndent {
     }
 }
 
+/// How much room half the first cell's left line takes left of the indent, where an explicit
+/// indent fixes the first cell's text start before the edge-aligned mode and that half is wider
+/// than the cell's left margin ([`TableIndent`], `layout/table/shape.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndentLineRoom {
+    /// Exactly half the line: the first grid line can lie between two twips.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Exact,
+    /// Half the line rounded up to a whole twip, so that the first grid line lies on a whole
+    /// twip, left of the exact place.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    UpToTwip,
+}
+quirk!(IndentLineRoom: Exact, UpToTwip);
+
+/// How a table of automatic layout that has percent cells (`w:tcW` of type `pct`) and other
+/// columns rounds the widths of its percent columns to whole twips, from their shares of the
+/// table's width (`layout/table/columns.rs`). A table whose every column is a percent rounds
+/// each share alone, and its fit fills it to its width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PercentCellRounding {
+    /// Each share rounded to the nearest twip, a half up.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    EachCell,
+    /// Each share rounded to the nearest twip, a half up, and the rounded total of the shares
+    /// less the sum of the rounded shares given out one twip per percent column from the first.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    SpreadFromFirst,
+}
+quirk!(PercentCellRounding: EachCell, SpreadFromFirst);
+
+/// How far right of its left grid line the upright text of a cell without cell spacing starts
+/// before the edge-aligned mode, where the cell's left margin is less than half its left line
+/// ([`CellTextRoom::CombinedBorderMinimum`], `layout/decisions.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HalfLineText {
+    /// Exactly half the line, which can end in half a twip.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Exact,
+    /// Half the line rounded down to a whole twip, or the margin where it is wider: one twip
+    /// less than half a line of an odd number of whole twips.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    DownToTwip,
+}
+quirk!(HalfLineText: Exact, DownToTwip);
+
 /// How far a right-to-left table (`w:bidiVisual`) at its leading edge, or floating at an offset,
 /// lies from its place before the edge-aligned mode, from that mode on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2105,6 +2308,26 @@ pub enum FloatingTableBreaks {
 }
 quirk!(FloatingTableBreaks: Whole, AcrossPages);
 
+/// Where a floating table of the body placed from the page or from the margin at an offset
+/// down starts on its page, where its rows break across pages
+/// (`FloatingTableBreaks::AcrossPages`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatingBreakTop {
+    /// At the place that its offset gives.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AtOffset,
+    /// At that place or higher: no lower than where the part of the table that its page holds,
+    /// when its rows are laid out from its place in the flow as those of a table in the flow,
+    /// ends at the page's bottom edge.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    FlowPartOnPage,
+}
+quirk!(FloatingBreakTop: AtOffset, FlowPartOnPage);
+
 /// Whether widow and orphan control applies to the paragraphs of a cell in the parts of a row
 /// that splits on the pages after its first, where it applies in the part on the first page
 /// (`layout/table/split.rs`).
@@ -2189,6 +2412,49 @@ pub enum CellBoxLines {
     InnerEdges,
 }
 quirk!(CellBoxLines: Inward, InnerEdges);
+
+/// When a table with cell spacing (`w:tblCellSpacing`) paints its own lines beside each row, or
+/// each part of a row on a page, against the lines of the row's cells (`layout/table/rows.rs`):
+/// the order decides the pixels where the two kinds of lines share them and differ in color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpacedOutlineOrder {
+    /// All of the table's own lines after the lines of the row's cells.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AfterCells,
+    /// The line above the table or its part, and the left and right lines from the row's top
+    /// down to its text top on the nearest dot, before the lines of the row's cells; the rest
+    /// of the side lines and the line below the table after them.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    RowTopFirst,
+}
+quirk!(SpacedOutlineOrder: AfterCells, RowTopFirst);
+
+/// How the own box of a cell in a table with cell spacing (`w:tblCellSpacing`) is painted where
+/// its single solid lines meet (`layout/table/borders.rs`): the pieces decide which line's color
+/// shows at each corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpacedBoxPieces {
+    /// The top and the bottom line across the box, then the left and the right line down it,
+    /// each whole, so that the side lines' color shows at the corners.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    WholeLines,
+    /// The top and then the bottom line with a square at each corner where a side line meets it:
+    /// with lines of one width painted in the side line's color and then the horizontal line's,
+    /// with lines of two widths the left square part of the horizontal line and the right one
+    /// painted once in the horizontal line's color; then the side lines between the horizontal
+    /// lines, so that the horizontal lines' color shows at the corners.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    CornerSquares,
+}
+quirk!(SpacedBoxPieces: WholeLines, CornerSquares);
 
 /// Where the lines of a merged cell (`w:vMerge`) whose content is centered or at the bottom
 /// take their dots, once the merged cell ends in a row of the page where it starts
@@ -2721,6 +2987,45 @@ pub enum BoxLastLine {
 }
 quirk!(BoxLastLine: Spaced, RoomBelow);
 
+/// How a drawing's place or size that a share of an area of the page gives
+/// (`wp14:pctPosHOffset`, `wp14:pctPosVOffset`, `wp14:pctWidth` or `wp14:pctHeight`) takes that
+/// share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaShare {
+    /// The share as written. This is F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AsWritten,
+    /// The share cut toward zero to whole tenths of a percent: a share of 12.628% takes 12.6%
+    /// of its area, and one of -10.257% takes -10.2%.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    WholeTenths,
+}
+quirk!(AreaShare: AsWritten, WholeTenths);
+
+/// The width or the height of a drawing that a share of an area of the page gives
+/// (`wp14:pctWidth` or `wp14:pctHeight`), from the share's part of the area, as [`AreaShare`]
+/// takes the share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareSize {
+    /// The share's part of the area. This is F-Office's layout before the rule of the other
+    /// variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Exact,
+    /// The share's part of the area rounded to the nearest whole twip: 10.7% of a page 12,240
+    /// twips wide, 1,309.68 twips, is 1,310 twips wide.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    NearestTwip,
+}
+quirk!(ShareSize: Exact, NearestTwip);
+
 /// Where the baseline of a line of automatic spacing below single spacing sits in the text of a
 /// SmartArt graphic's shape (its saved drawing's `dsp:txBody`), such as the 90% line spacing of
 /// most SmartArt text. The line's height is the spacing's share of its single line on every
@@ -2975,6 +3280,26 @@ pub enum PageWithoutSection {
     A4,
 }
 quirk!(PageWithoutSection: Letter, A4);
+
+/// The page that the target prints for a section whose page width or height is below its
+/// smallest page side, such as a side of 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmallPageSides {
+    /// Each page side as the section gives it. A side of 0 or less leaves the page with no size,
+    /// and the PDF has no such page. This is F-Office's own layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AsWritten,
+    /// A page side below `SMALLEST_PAGE_SIDE` (0.1 in) is printed and laid out at that side, also
+    /// a side of 0; a side at or above it stays as the section gives it. The margins stay as
+    /// they are, also where they leave the text no room.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Raised,
+}
+quirk!(SmallPageSides: AsWritten, Raised);
 
 /// The Latin fonts of the theme of the target's own default template. A document without a
 /// theme part takes them for its theme font references, among them the minor font that the
@@ -4463,6 +4788,51 @@ pub enum PageBreakBeforeSpace {
 }
 quirk!(PageBreakBeforeSpace: KeepsSpaceBefore, AboveSpaceAfter);
 
+/// How much of its space before a paragraph whose text follows the page breaks that start it
+/// keeps above its first line, at the top of the page where that line starts, in the
+/// compatibility modes before Word 2013, which keep any of it
+/// (`mode::ModeRules::drops_space_after_page_break`). The first line comes after the last of
+/// those breaks there ([`LeadingPageBreak::AfterBreak`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadingBreakSpace {
+    /// None of it: the space stays above the line of the first break, on the page before. This
+    /// is F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AboveBreak,
+    /// The part of it that is larger than the space after of the paragraph before the breaks,
+    /// as a paragraph with `w:pageBreakBefore` keeps ([`PageBreakBeforeSpace::AboveSpaceAfter`]),
+    /// also after two breaks.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    AboveSpaceAfter,
+}
+quirk!(LeadingBreakSpace: AboveBreak, AboveSpaceAfter);
+
+/// The size at which a run or a paragraph mark whose font size reads as 0 (`w:sz`, `w:szCs`)
+/// is laid out and drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZeroFontSize {
+    /// The size of 0 stays, and the run takes the default size of 10 pt, as a run without a
+    /// size in any style does. This keeps F-Office's reading rather than asserting a behavior of
+    /// the targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    DefaultSize,
+    /// The smallest size, half a point (`params::SMALLEST_FONT_SIZE`): the line of a paragraph
+    /// that only such a run or mark holds is as high as at half a point, and its glyphs are
+    /// drawn at that size.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    SmallestSize,
+}
+quirk!(ZeroFontSize: DefaultSize, SmallestSize);
+
 /// What a `SAVEDATE` or `PRINTDATE` field without a date picture shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SavedDateWithoutPicture {
@@ -4978,6 +5348,31 @@ pub enum MissingComplexFont {
     ByFontTable,
 }
 quirk!(MissingComplexFont: Arial, ByFontTable);
+
+/// The face that Word draws the other characters of a run's complex script text with, those
+/// that are not letters of a complex script (such as spaces, punctuation and digits), when the
+/// run's complex script font is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingComplexOthers {
+    /// The face of the run's complex script letters. This keeps F-Office's existing choice
+    /// rather than asserting a behavior of the targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    LettersFace,
+    /// The face of the missing font's Latin text: its font table alternate, the font of an East
+    /// Asian character set that its font table entry names, or the fallback of a missing font
+    /// ([`MissingFontFallback`]), with the target's substitute of the family first. For a name
+    /// too long for its font table entry to count, the fallback of a missing font without an
+    /// entry; in a list label whose font's font table entry has a font signature without the
+    /// code page 1252, Times New Roman; else where the entry's font signature names the code page
+    /// of the script of the run's bidi language, the face of the letters.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    LatinFallback,
+}
+quirk!(MissingComplexOthers: LettersFace, LatinFallback);
 
 /// The face that Word draws a character with when the face of the character's slot lacks it
 /// (its substitute face).
@@ -6024,10 +6419,9 @@ pub enum BorderSpace {
 }
 quirk!(BorderSpace: Outside, Held);
 
-/// Where the top border line of a paragraph of the body, or of a table in it, lies down the page,
-/// on a paragraph whose first line has no extra room from an at-least minimum and whose line
-/// [`BorderTextEdge::Rounded`] does not place. Headers, footers, notes and text boxes keep the
-/// nearest dot.
+/// Where the top border line of a paragraph lies down the page, in every story, on a paragraph
+/// whose first line has no extra room from an at-least minimum and whose line
+/// [`BorderTextEdge::Rounded`] does not place.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TopBorderPlace {
     /// At the place before the border, rounded to the nearest dot, and each further line of a
@@ -6037,16 +6431,18 @@ pub enum TopBorderPlace {
     /// - status: derived
     #[default]
     Nearest,
-    /// From the start of the paragraph's content below it: the place after the border's width
-    /// and space, rounded up to a dot, less the border's space and each of its lines and gaps
-    /// rounded down to whole dots, a line or a gap at least one dot. The side lines of a box
-    /// start at the top line's top.
+    /// With the place before the paragraph and the border's room rounded apart: the place
+    /// before the paragraph's own space before, rounded to the nearest dot, plus that space
+    /// before and the border's width and space rounded together to the nearest dot, less the
+    /// border's space and each of its lines and gaps rounded down to whole dots, a line or a gap
+    /// at least one dot. A half dot rounds up. In the body, the side lines of a box start at the
+    /// top line's top.
     ///
     /// - class: undocumented
     /// - status: measured
-    FromContentStart,
+    RoundedApart,
 }
-quirk!(TopBorderPlace: Nearest, FromContentStart);
+quirk!(TopBorderPlace: Nearest, RoundedApart);
 
 /// Where the top and bottom border lines of a paragraph of single or at-least spacing lie down
 /// the page, in every story.
@@ -6702,6 +7098,32 @@ pub enum LastPageBalance {
 }
 quirk!(LastPageBalance: OnePage, LastPage);
 
+/// How the columns of a section share its lines where they are balanced, in a document of a
+/// compatibility mode before 15 or one that names no mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnBalanceBefore15 {
+    /// As from mode 15: the limit grows by the smallest height of the section, a line or a
+    /// space before, rounded up to whole points, and the last column holds the space after
+    /// of its last paragraph below the limit. This is F-Office's layout before the rule of the
+    /// other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    SmallestStep,
+    /// The limit grows by the mean height of a line: the height of the section's lines with
+    /// their spaces before and of the line of the empty paragraph that ends the section,
+    /// divided by their number. The first column takes its first line even when that is
+    /// taller than the limit; a later column takes no line that ends below the limit, so that
+    /// a trial in which it cannot take its first line fails. The last column need not hold
+    /// the space after of its last paragraph below the limit, and that space takes the next
+    /// section no lower than the limit.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    MeanLine,
+}
+quirk!(ColumnBalanceBefore15: SmallestStep, MeanLine);
+
 /// What the own space before of a paragraph that goes on at the top of the next column does
 /// there, when the top of that column is the top of its page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7142,6 +7564,51 @@ pub enum LeftStopPastEnd {
 }
 quirk!(LeftStopPastEnd: ToStop, ToLineEnd);
 
+/// What a line does, in a document of a compatibility mode before 15 or one that names no mode,
+/// after a tab to a stop past the line's end, and where a tab after aligned text goes whose next
+/// stop lies past the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabPastEndBefore15 {
+    /// The line runs on only up to the stop: a word after it that ends past the stop starts the
+    /// next line with the tab, and a tab to a default stop past the end starts the next line
+    /// wherever it stands. This is F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    EndsAtStop,
+    /// The line runs on past its end with all the text after the tab, up to a line break or
+    /// the paragraph's end, as far as `PAST_END_LINE_LIMIT` from the column edge, where a word
+    /// that would end past it starts the next line. A tab right after text that a right or a
+    /// decimal stop places goes to its next stop on its line also when that is a default stop
+    /// past the end.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    RunsOn,
+}
+quirk!(TabPastEndBefore15: EndsAtStop, RunsOn);
+
+/// What a line does, from compatibility mode 15, with the text after a tab to a right, center or
+/// decimal stop at or past the line's end that would end past the line's end, when a tab follows
+/// the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignedTextPastEnd {
+    /// F-Office's layout before the rule of the other variant: nothing breaks in such text.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    StaysWhole,
+    /// Word for Windows ends the line at the last space of such text and moves the text's last
+    /// word, with the tab after it, to the next line; one word moves there whole, with the tab
+    /// before it. Header, footer and footnote paragraphs outside tables count text that ends
+    /// exactly at the line's end as past it.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Breaks,
+}
+quirk!(AlignedTextPastEnd: StaysWhole, Breaks);
+
 /// The step of a tab leader's grid: what the device takes of the leader's character
 /// (`layout::line`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7374,6 +7841,12 @@ pub struct Quirks {
     pub(crate) page_border_lines: PageBorderLines,
     /// See [`TableIndent`].
     pub(crate) table_indent: TableIndent,
+    /// See [`IndentLineRoom`].
+    pub(crate) indent_line_room: IndentLineRoom,
+    /// See [`PercentCellRounding`].
+    pub(crate) percent_cell_rounding: PercentCellRounding,
+    /// See [`HalfLineText`].
+    pub(crate) half_line_text: HalfLineText,
     /// See [`RightToLeftEdge`].
     pub(crate) right_to_left_edge: RightToLeftEdge,
     /// See [`CellTextRoom`].
@@ -7414,6 +7887,10 @@ pub struct Quirks {
     pub(crate) page_part_junctions: PagePartJunctions,
     /// See [`CellBoxLines`].
     pub(crate) cell_box_lines: CellBoxLines,
+    /// See [`SpacedOutlineOrder`].
+    pub(crate) spaced_outline_order: SpacedOutlineOrder,
+    /// See [`SpacedBoxPieces`].
+    pub(crate) spaced_box_pieces: SpacedBoxPieces,
     /// See [`MergedCellLines`].
     pub(crate) merged_cell_lines: MergedCellLines,
     /// See [`HiddenLastMark`].
@@ -7464,6 +7941,10 @@ pub struct Quirks {
     pub(crate) box_text_top: BoxTextTop,
     /// See [`BoxLastLine`].
     pub(crate) box_last_line: BoxLastLine,
+    /// See [`AreaShare`].
+    pub(crate) area_share: AreaShare,
+    /// See [`ShareSize`].
+    pub(crate) share_size: ShareSize,
     /// See [`SmartArtLowSpacing`].
     pub(crate) smartart_low_spacing: SmartArtLowSpacing,
     /// See [`VmlBoxOutline`].
@@ -7510,6 +7991,10 @@ pub struct Quirks {
     pub(crate) continuous_section_end: ContinuousSectionEnd,
     /// See [`PageBreakBeforeSpace`].
     pub(crate) page_break_before_space: PageBreakBeforeSpace,
+    /// See [`LeadingBreakSpace`].
+    pub(crate) leading_break_space: LeadingBreakSpace,
+    /// See [`ZeroFontSize`].
+    pub(crate) zero_font_size: ZeroFontSize,
     /// See [`SavedDateWithoutPicture`].
     pub(crate) saved_date_without_picture: SavedDateWithoutPicture,
     /// See [`SymbolText`].
@@ -7586,6 +8071,8 @@ pub struct Quirks {
     pub(crate) writer_adjustments: WriterAdjustments,
     /// See [`PageWithoutSection`].
     pub(crate) page_without_section: PageWithoutSection,
+    /// See [`SmallPageSides`].
+    pub(crate) small_page_sides: SmallPageSides,
     /// See [`TemplateFonts`].
     pub(crate) template_fonts: TemplateFonts,
     /// See [`LinkedStyles`].
@@ -7766,6 +8253,8 @@ pub struct Quirks {
     pub(crate) widow_forecast: WidowForecast,
     /// See [`LastPageBalance`].
     pub(crate) last_page_balance: LastPageBalance,
+    /// See [`ColumnBalanceBefore15`].
+    pub(crate) column_balance_before_15: ColumnBalanceBefore15,
     /// See [`ColumnTopSpace`].
     pub(crate) column_top_space: ColumnTopSpace,
     /// See [`DeletedTableTop`].
@@ -7800,6 +8289,8 @@ pub struct Quirks {
     pub(crate) complex_italic_face: ComplexItalicFace,
     /// See [`MissingComplexFont`].
     pub(crate) missing_complex_font: MissingComplexFont,
+    /// See [`MissingComplexOthers`].
+    pub(crate) missing_complex_others: MissingComplexOthers,
     /// See [`SubstituteFaces`].
     pub(crate) substitute_faces: SubstituteFaces,
     /// See [`ChartAxisRoom`].
@@ -7894,6 +8385,10 @@ pub struct Quirks {
     pub(crate) style_ref_trailing_spaces: StyleRefTrailingSpaces,
     /// See [`LeftStopPastEnd`].
     pub(crate) left_stop_past_end: LeftStopPastEnd,
+    /// See [`TabPastEndBefore15`].
+    pub(crate) tab_past_end_before_15: TabPastEndBefore15,
+    /// See [`AlignedTextPastEnd`].
+    pub(crate) aligned_text_past_end: AlignedTextPastEnd,
     /// See [`LeaderSteps`].
     pub(crate) leader_steps: LeaderSteps,
     /// See [`LeaderEnds`].
@@ -7932,10 +8427,24 @@ pub struct Quirks {
     pub(crate) paragraph_border_dashes: ParagraphBorderDashes,
     /// See [`ParagraphPartFrames`].
     pub(crate) paragraph_part_frames: ParagraphPartFrames,
+    /// See [`AuthorColors`].
+    pub(crate) author_colors: AuthorColors,
+    /// See [`MoveMarks`].
+    pub(crate) move_marks: MoveMarks,
+    /// See [`MarkupPaper`].
+    pub(crate) markup_paper: MarkupPaper,
+    /// See [`FormatBalloons`].
+    pub(crate) format_balloons: FormatBalloons,
+    /// See [`BalloonShape`].
+    pub(crate) balloon_shape: BalloonShape,
+    /// See [`TextOutlineColor`].
+    pub(crate) text_outline_color: TextOutlineColor,
+    /// See [`FloatingBreakTop`].
+    pub(crate) floating_break_top: FloatingBreakTop,
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 311] = [
+pub const NAMES: [&str; 332] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -7986,8 +8495,13 @@ pub const NAMES: [&str; 311] = [
     SplitRowFills::NAME,
     PagePartJunctions::NAME,
     CellBoxLines::NAME,
+    SpacedOutlineOrder::NAME,
+    SpacedBoxPieces::NAME,
     MergedCellLines::NAME,
     TableIndent::NAME,
+    IndentLineRoom::NAME,
+    PercentCellRounding::NAME,
+    HalfLineText::NAME,
     RightToLeftEdge::NAME,
     HiddenLastMark::NAME,
     HiddenHeaderFooterEnd::NAME,
@@ -8013,6 +8527,8 @@ pub const NAMES: [&str; 311] = [
     BoxOutlineLeft::NAME,
     BoxTextTop::NAME,
     BoxLastLine::NAME,
+    AreaShare::NAME,
+    ShareSize::NAME,
     SmartArtLowSpacing::NAME,
     VmlBoxOutline::NAME,
     FrameFittedWidth::NAME,
@@ -8036,6 +8552,8 @@ pub const NAMES: [&str; 311] = [
     StyleRegionBorders::NAME,
     ContinuousSectionEnd::NAME,
     PageBreakBeforeSpace::NAME,
+    LeadingBreakSpace::NAME,
+    ZeroFontSize::NAME,
     SavedDateWithoutPicture::NAME,
     SymbolText::NAME,
     MirroredBracketText::NAME,
@@ -8049,6 +8567,7 @@ pub const NAMES: [&str; 311] = [
     HelveticaLine::NAME,
     OffPageObjects::NAME,
     PageWithoutSection::NAME,
+    SmallPageSides::NAME,
     GlyphSegments::NAME,
     DeviceAdvance::NAME,
     ComputedFieldFormat::NAME,
@@ -8164,6 +8683,7 @@ pub const NAMES: [&str; 311] = [
     OwnSeparatorSpacing::NAME,
     WidowForecast::NAME,
     LastPageBalance::NAME,
+    ColumnBalanceBefore15::NAME,
     ColumnTopSpace::NAME,
     DeletedTableTop::NAME,
     FootBorderRoom::NAME,
@@ -8226,6 +8746,8 @@ pub const NAMES: [&str; 311] = [
     StyleRefNoBreakSpace::NAME,
     StyleRefTrailingSpaces::NAME,
     LeftStopPastEnd::NAME,
+    TabPastEndBefore15::NAME,
+    AlignedTextPastEnd::NAME,
     LeaderSteps::NAME,
     LeaderEnds::NAME,
     LeadingPageBreak::NAME,
@@ -8234,6 +8756,7 @@ pub const NAMES: [&str; 311] = [
     KashidaJustification::NAME,
     SeenKashidas::NAME,
     MissingComplexFont::NAME,
+    MissingComplexOthers::NAME,
     SubstituteFaces::NAME,
     AutomaticHyphenation::NAME,
     ScaledSteps::NAME,
@@ -8247,6 +8770,13 @@ pub const NAMES: [&str; 311] = [
     PageBorderGaps::NAME,
     ParagraphBorderDashes::NAME,
     ParagraphPartFrames::NAME,
+    AuthorColors::NAME,
+    MoveMarks::NAME,
+    MarkupPaper::NAME,
+    FormatBalloons::NAME,
+    BalloonShape::NAME,
+    TextOutlineColor::NAME,
+    FloatingBreakTop::NAME,
 ];
 
 /// A quirk that a profile does not name, or names with a variant that the registry lacks. It
@@ -8342,8 +8872,13 @@ impl Quirks {
             split_row_fills: one(variant)?,
             page_part_junctions: one(variant)?,
             cell_box_lines: one(variant)?,
+            spaced_outline_order: one(variant)?,
+            spaced_box_pieces: one(variant)?,
             merged_cell_lines: one(variant)?,
             table_indent: one(variant)?,
+            indent_line_room: one(variant)?,
+            percent_cell_rounding: one(variant)?,
+            half_line_text: one(variant)?,
             right_to_left_edge: one(variant)?,
             hidden_last_mark: one(variant)?,
             hidden_header_footer_end: one(variant)?,
@@ -8369,6 +8904,8 @@ impl Quirks {
             box_outline_left: one(variant)?,
             box_text_top: one(variant)?,
             box_last_line: one(variant)?,
+            area_share: one(variant)?,
+            share_size: one(variant)?,
             smartart_low_spacing: one(variant)?,
             vml_box_outline: one(variant)?,
             frame_fitted_width: one(variant)?,
@@ -8392,6 +8929,8 @@ impl Quirks {
             style_region_borders: one(variant)?,
             continuous_section_end: one(variant)?,
             page_break_before_space: one(variant)?,
+            leading_break_space: one(variant)?,
+            zero_font_size: one(variant)?,
             saved_date_without_picture: one(variant)?,
             symbol_text: one(variant)?,
             mirrored_bracket_text: one(variant)?,
@@ -8405,6 +8944,7 @@ impl Quirks {
             helvetica_line: one(variant)?,
             off_page_objects: one(variant)?,
             page_without_section: one(variant)?,
+            small_page_sides: one(variant)?,
             glyph_segments: one(variant)?,
             device_advance: one(variant)?,
             computed_field_format: one(variant)?,
@@ -8520,6 +9060,7 @@ impl Quirks {
             own_separator_spacing: one(variant)?,
             widow_forecast: one(variant)?,
             last_page_balance: one(variant)?,
+            column_balance_before_15: one(variant)?,
             column_top_space: one(variant)?,
             deleted_table_top: one(variant)?,
             foot_border_room: one(variant)?,
@@ -8582,6 +9123,8 @@ impl Quirks {
             style_ref_no_break_space: one(variant)?,
             style_ref_trailing_spaces: one(variant)?,
             left_stop_past_end: one(variant)?,
+            tab_past_end_before_15: one(variant)?,
+            aligned_text_past_end: one(variant)?,
             leader_steps: one(variant)?,
             leader_ends: one(variant)?,
             leading_page_break: one(variant)?,
@@ -8590,6 +9133,7 @@ impl Quirks {
             kashida_justification: one(variant)?,
             seen_kashidas: one(variant)?,
             missing_complex_font: one(variant)?,
+            missing_complex_others: one(variant)?,
             substitute_faces: one(variant)?,
             automatic_hyphenation: one(variant)?,
             scaled_steps: one(variant)?,
@@ -8603,6 +9147,13 @@ impl Quirks {
             page_border_gaps: one(variant)?,
             paragraph_border_dashes: one(variant)?,
             paragraph_part_frames: one(variant)?,
+            author_colors: one(variant)?,
+            move_marks: one(variant)?,
+            markup_paper: one(variant)?,
+            format_balloons: one(variant)?,
+            balloon_shape: one(variant)?,
+            text_outline_color: one(variant)?,
+            floating_break_top: one(variant)?,
         })
     }
 }
@@ -8666,8 +9217,13 @@ impl Quirks {
             chosen(self.split_row_fills),
             chosen(self.page_part_junctions),
             chosen(self.cell_box_lines),
+            chosen(self.spaced_outline_order),
+            chosen(self.spaced_box_pieces),
             chosen(self.merged_cell_lines),
             chosen(self.table_indent),
+            chosen(self.indent_line_room),
+            chosen(self.percent_cell_rounding),
+            chosen(self.half_line_text),
             chosen(self.right_to_left_edge),
             chosen(self.hidden_last_mark),
             chosen(self.hidden_header_footer_end),
@@ -8693,6 +9249,8 @@ impl Quirks {
             chosen(self.box_outline_left),
             chosen(self.box_text_top),
             chosen(self.box_last_line),
+            chosen(self.area_share),
+            chosen(self.share_size),
             chosen(self.smartart_low_spacing),
             chosen(self.vml_box_outline),
             chosen(self.frame_fitted_width),
@@ -8716,6 +9274,8 @@ impl Quirks {
             chosen(self.style_region_borders),
             chosen(self.continuous_section_end),
             chosen(self.page_break_before_space),
+            chosen(self.leading_break_space),
+            chosen(self.zero_font_size),
             chosen(self.saved_date_without_picture),
             chosen(self.symbol_text),
             chosen(self.mirrored_bracket_text),
@@ -8729,6 +9289,7 @@ impl Quirks {
             chosen(self.helvetica_line),
             chosen(self.off_page_objects),
             chosen(self.page_without_section),
+            chosen(self.small_page_sides),
             chosen(self.glyph_segments),
             chosen(self.device_advance),
             chosen(self.computed_field_format),
@@ -8844,6 +9405,7 @@ impl Quirks {
             chosen(self.own_separator_spacing),
             chosen(self.widow_forecast),
             chosen(self.last_page_balance),
+            chosen(self.column_balance_before_15),
             chosen(self.column_top_space),
             chosen(self.deleted_table_top),
             chosen(self.foot_border_room),
@@ -8906,6 +9468,8 @@ impl Quirks {
             chosen(self.style_ref_no_break_space),
             chosen(self.style_ref_trailing_spaces),
             chosen(self.left_stop_past_end),
+            chosen(self.tab_past_end_before_15),
+            chosen(self.aligned_text_past_end),
             chosen(self.leader_steps),
             chosen(self.leader_ends),
             chosen(self.leading_page_break),
@@ -8914,6 +9478,7 @@ impl Quirks {
             chosen(self.kashida_justification),
             chosen(self.seen_kashidas),
             chosen(self.missing_complex_font),
+            chosen(self.missing_complex_others),
             chosen(self.substitute_faces),
             chosen(self.automatic_hyphenation),
             chosen(self.scaled_steps),
@@ -8927,6 +9492,13 @@ impl Quirks {
             chosen(self.page_border_gaps),
             chosen(self.paragraph_border_dashes),
             chosen(self.paragraph_part_frames),
+            chosen(self.author_colors),
+            chosen(self.move_marks),
+            chosen(self.markup_paper),
+            chosen(self.format_balloons),
+            chosen(self.balloon_shape),
+            chosen(self.text_outline_color),
+            chosen(self.floating_break_top),
         ]
     }
 }

@@ -389,19 +389,23 @@ impl DocPool {
             .find_map(|candidate| self.security.validate_existing_docx(candidate).ok())
     }
 
-    /// Returns `(doc_id, canonical_path, rev)` for every currently open document.
+    /// Returns `(doc_id, canonical_path, write_lock)` for every currently open document, with
+    /// the write lock that an undo, a redo, a restore and an agent's edit hold while they write
+    /// the document's file and reload it.
     #[must_use]
-    pub(crate) fn tracked_open_docs(&self) -> Vec<(String, PathBuf, String)> {
+    pub(crate) fn tracked_open_docs(&self) -> Vec<(String, PathBuf, Arc<AsyncMutex<()>>)> {
         // The state's lock is free before the entries are locked, so the two are never held
         // together.
-        let revs: Vec<(String, String)> = self.store.read(|state| {
-            (state.docs.iter())
-                .map(|(id, doc)| (id.clone(), doc.rev.clone()))
-                .collect()
-        });
+        let ids: Vec<String> = self
+            .store
+            .read(|state| state.docs.keys().cloned().collect());
         let entries = lock_or_recover(&self.entries);
-        revs.into_iter()
-            .filter_map(|(id, rev)| entries.get(&id).map(|e| (id, e.path.clone(), rev)))
+        ids.into_iter()
+            .filter_map(|id| {
+                entries
+                    .get(&id)
+                    .map(|e| (id, e.path.clone(), e.write_lock.clone()))
+            })
             .collect()
     }
 

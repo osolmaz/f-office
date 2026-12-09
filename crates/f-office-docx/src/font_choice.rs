@@ -6,6 +6,7 @@
 //! that Word gives the family where the font environment records one. A symbol font that the
 //! database lacks takes a symbol stand-in face (`symbols`).
 
+mod file_metrics;
 mod symbols;
 
 use std::cell::RefCell;
@@ -22,11 +23,13 @@ use f_office_fonts::{
 use f_office_units::scale::THOUSANDTHS;
 use sha2::{Digest, Sha256};
 
+use crate::character_class::CharacterClass;
 use crate::params::{STRIKEOUT_WITHOUT_OS2, UNDERLINE_WITHOUT_POST};
 use crate::profile::Profile;
-use crate::text::StandInLines;
+use crate::text::{PanoseClass, StandInLines};
 use crate::{ChosenFace, FaceMetrics, Fonts, KerningTable, OutlineCommand, SubstituteLayout};
 use f_office_warnings::Name;
+pub(crate) use file_metrics::TargetFileMetrics;
 use symbols::SymbolDrawing;
 pub(crate) use symbols::SymbolFonts;
 
@@ -91,6 +94,9 @@ pub struct FontChoice<'a> {
     /// The face of the database that draws the symbol stand-in faces, without which a symbol
     /// font that the database lacks has none.
     symbol_drawing: Option<SymbolDrawing>,
+    /// The metrics of the target's own files of the families that Word draws characters with
+    /// when the run's face lacks them, with which their glyph stand-ins lay out.
+    file_metrics: Arc<TargetFileMetrics>,
     /// The answers of [`FontChoice::choose`], by family and request. The answer depends on
     /// nothing else: `choose` reads its arguments, the three fields above, which do not change
     /// while the font choice lives, and the fixed table of stand-ins, and of the font
@@ -110,9 +116,18 @@ pub struct FontChoice<'a> {
     /// The font files that did not load when the font choice chose one of their faces, for
     /// the layout's warnings.
     not_read: RefCell<BTreeSet<FileNotRead>>,
+    /// The answers of [`Fonts::glyph_stand_in`], by character, the PANOSE class asked for and
+    /// the style. The answer depends on nothing else for families that the target has and the
+    /// caller lacks: the caller's faces and their files do not change while the font choice
+    /// lives.
+    glyph_stand_ins: RefCell<HashMap<GlyphStandInKey, Option<ChosenFace>>>,
     /// Whether `db` contains any document-embedded faces ([`FaceOrigin::Embedded`]).
     has_embedded: bool,
 }
+
+/// What a glyph stand-in is chosen by: the character, the PANOSE class of the face that lacks
+/// it, whether a face made for East Asian text is asked for, and whether bold and italic are.
+type GlyphStandInKey = (char, PanoseClass, bool, bool, bool);
 
 /// What its description says of a face's layout against the target's own face of a family that
 /// the face can replace.
@@ -196,6 +211,31 @@ impl Fonts for FontChoice<'_> {
         self.environment
             .metafile_face(family.as_str(), charset, pitch_and_family)
             .map(FamilyName::new)
+    }
+
+    fn glyph_stand_in(
+        &self,
+        family: &FamilyName,
+        ch: char,
+        (like, east_asian): (Option<f_office_fonts::FaceClassification>, bool),
+        (bold, italic): (bool, bool),
+    ) -> Option<ChosenFace> {
+        // Where the target lacks the family too, its text shows the missing glyph there.
+        if self.environment.lacks(family.as_str())
+            || self.choose(family, bold, italic, false).is_some()
+        {
+            return None;
+        }
+        let class = PanoseClass::of(like);
+        let east_asian = east_asian || CharacterClass::EastAsianFont.contains(ch);
+        let key = (ch, class, east_asian, bold, italic);
+        let known = self.glyph_stand_ins.borrow().get(&key).copied();
+        let found = known.unwrap_or_else(|| {
+            let found = self.find_glyph_stand_in(ch, (class, east_asian), (bold, italic));
+            self.glyph_stand_ins.borrow_mut().insert(key, found);
+            found
+        })?;
+        Some(self.laid_out_as_target(family, (bold, italic), found))
     }
 
     fn glyph(&self, font: FontId, ch: char) -> Option<u32> {
@@ -576,9 +616,11 @@ impl<'a> FontChoice<'a> {
             stand_in_lines: profile.stand_in_lines(),
             symbols: profile.symbol_fonts(),
             symbol_drawing: SymbolDrawing::of(db),
+            file_metrics: profile.file_metrics(),
             chosen: RefCell::default(),
             kerning_sources: RefCell::default(),
             described: RefCell::default(),
+            glyph_stand_ins: RefCell::default(),
             not_read: RefCell::default(),
             has_embedded: db
                 .faces()
@@ -692,6 +734,49 @@ impl<'a> FontChoice<'a> {
                 return self.chosen_own(font, family, (bold, italic), false);
             }
             self.draw_face_name(family, (bold, italic), not_loaded, false)
+        })
+    }
+
+    /// The first face of the caller's fonts that has a glyph for `ch`: a face of the PANOSE
+    /// class `class` before the others, a face whose PANOSE numbers name its class before one
+    /// that is roman for want of them, then by family name without case, then the face nearest
+    /// the style asked for. With `east_asian`, only a face whose code pages name an
+    /// East Asian one counts. A symbol font, whose codes are not the characters that it draws,
+    /// takes no part.
+    fn find_glyph_stand_in(
+        &self,
+        ch: char,
+        (class, east_asian): (PanoseClass, bool),
+        (bold, italic): (bool, bool),
+    ) -> Option<ChosenFace> {
+        let mut candidates: Vec<(FontId, &FaceInfo)> = self
+            .db
+            .faces()
+            .filter(|(_, info)| {
+                f_office_fonts::SymbolFont::of(&info.family).is_none()
+                    && (!east_asian || info.classification.east_asian)
+            })
+            .collect();
+        candidates.sort_by_cached_key(|(_, info)| {
+            (
+                PanoseClass::of(Some(info.classification)) != class,
+                !PanoseClass::named_by(info.classification),
+                FamilyName::new(info.family.clone()),
+                info.light() == bold,
+                info.italic != italic,
+            )
+        });
+        candidates.into_iter().find_map(|(font, info)| {
+            if !self.db.maps_character(font, ch) || !self.loads(font) {
+                return None;
+            }
+            Some(ChosenFace {
+                font,
+                metrics: self.metrics(font)?,
+                synthetic_bold: bold && info.light(),
+                synthetic_italic: italic && !info.italic,
+                stands_in: true,
+            })
         })
     }
 

@@ -384,8 +384,9 @@ pub(super) fn resolve_fields(reader: &mut PartReader, blocks: &mut [Block], upda
         // A paragraph mark that falls inside an open field's code (between `begin` and `separate`
         // or `end`) is hidden with the field code.
         if fields.in_code() {
-            paragraph.props.mark.hidden = Some(true);
-            paragraph.props.internal.set_field_code_mark();
+            let props = std::rc::Rc::make_mut(&mut paragraph.props);
+            props.mark.hidden = Some(true);
+            props.internal.set_field_code_mark();
         }
     }
     // The run that shows a check box keeps the format of the field's code run too, which is

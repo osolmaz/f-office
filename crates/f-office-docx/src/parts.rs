@@ -9,13 +9,17 @@
 //! Word answers a broken part with a repair dialog and no page, so no page of Word decides this:
 //! it is F-Office's policy, not a rule of Word.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use f_office_opc::{Package, Relationship};
 use f_office_warnings::Name;
 use f_office_xml::{Document, NodeId};
 
 use crate::body::ParagraphIds;
-use crate::reader::PartReader;
+use crate::props::ParaProps;
 use crate::reader::settings::ReaderSettings;
+use crate::reader::{LastShared, PartReader};
 use crate::styles::Styles;
 use crate::warnings::{Reason, Warning, Warnings};
 use crate::{Error, ns};
@@ -93,11 +97,94 @@ pub(crate) fn xml(
     (name, bytes): (&str, &[u8]),
     warnings: &mut Warnings,
 ) -> Result<(Document, NodeId), f_office_xml::Error> {
+    let read = tree(package, bytes)?;
+    undeclared_prefixes(name, read.0.undeclared_prefixes(), warnings);
+    Ok(read)
+}
+
+/// Parses the bytes of an XML part of `package` as [`xml`] does, without its warnings: within
+/// the package's limits, with the strict namespaces read as the transitional ones and F-Office's
+/// own attributes taken out, with its root element.
+fn tree(package: &Package, bytes: &[u8]) -> Result<(Document, NodeId), f_office_xml::Error> {
     let mut doc = Document::parse_with_aliases(bytes, &package.limits().xml, ns::STRICT_ALIASES)?;
     doc.strip_namespace_attributes(ns::NOTE);
     let root = doc.root()?;
-    undeclared_prefixes(name, doc.undeclared_prefixes(), warnings);
     Ok((doc, root))
+}
+
+/// The part `name` of `package`, parsed as [`tree`] parses it, or the error of its parse: none
+/// when the package has no such part or its bytes do not inflate.
+pub(crate) fn part_tree(
+    package: &Package,
+    name: &str,
+) -> Option<Result<(Document, NodeId), f_office_xml::Error>> {
+    let bytes = package.read_part(name).ok().flatten()?;
+    Some(tree(package, &bytes))
+}
+
+/// The XML trees of a document's text parts that a pass before the part readers parsed (**Part
+/// trees**): each part's tree, or the error of its parse, kept until the reader of the part takes
+/// it, so that the reader does not parse the part again. The warnings of a parse come when the
+/// reader takes the tree, in the order of the readers.
+#[derive(Debug, Default)]
+pub(crate) struct PartTrees {
+    /// The tree of each part, or the error of its parse, by the part's name.
+    trees: HashMap<String, Result<(Document, NodeId), f_office_xml::Error>>,
+}
+
+impl PartTrees {
+    /// The tree of the part `name` of `package`, parsed on the first ask and kept for the reader
+    /// of the part: none when the package has no such part or the part does not read.
+    pub(crate) fn tree(&mut self, package: &Package, name: &str) -> Option<&(Document, NodeId)> {
+        let parsed = match self.trees.entry(name.to_owned()) {
+            Entry::Occupied(kept) => kept.into_mut(),
+            Entry::Vacant(vacant) => vacant.insert(part_tree(package, name)?),
+        };
+        parsed.as_ref().ok()
+    }
+
+    /// The kept tree of the part `name`, when an earlier ask parsed it and it reads, which stays
+    /// kept for the reader of the part.
+    pub(crate) fn kept(&self, name: &str) -> Option<&(Document, NodeId)> {
+        self.trees.get(name)?.as_ref().ok()
+    }
+
+    /// Takes the tree of the part `name`, or the error of its parse, when an earlier ask parsed
+    /// it.
+    pub(crate) fn take(
+        &mut self,
+        name: &str,
+    ) -> Option<Result<(Document, NodeId), f_office_xml::Error>> {
+        self.trees.remove(name)
+    }
+}
+
+/// The parse `parsed` of the part `name`, whose role is `role`, as the reader takes it: the tree,
+/// with a warning of each namespace prefix that the part uses without a declaration; `None`, with
+/// a warning, when the part does not read and its role skips it.
+///
+/// # Errors
+///
+/// When the part does not read and its role stops the document.
+fn judged(
+    parsed: Result<(Document, NodeId), f_office_xml::Error>,
+    (role, name): (Role, &str),
+    warnings: &mut Warnings,
+) -> Result<Option<(Document, NodeId)>, Error> {
+    match (parsed, role.when_bad()) {
+        (Ok(read), _) => {
+            undeclared_prefixes(name, read.0.undeclared_prefixes(), warnings);
+            Ok(Some(read))
+        }
+        (Err(error), WhenBad::Stops) => Err(Error::Xml(error)),
+        (Err(_), WhenBad::Skipped) => {
+            warnings.push(Warning::PartSkipped {
+                part: Name::new(name),
+                reason: Reason::NotXml,
+            });
+            Ok(None)
+        }
+    }
 }
 
 /// Warns of each namespace prefix that the part `name` uses without a declaration.
@@ -110,26 +197,21 @@ pub(crate) fn undeclared_prefixes(name: &str, prefixes: &[String], warnings: &mu
     }
 }
 
-/// Parses already-read `bytes` of a part that holds text, collecting raw tracked revisions
-/// before accepting revisions according to `settings`.
+/// Parses already-read `bytes` of a part that holds text, or takes the tree that the reading's
+/// part trees keep of it, collecting raw tracked revisions before accepting revisions according
+/// to `settings`.
 pub(crate) fn parse_text_bytes_with_revisions(
     package: &Package,
     (role, name): (Role, &str),
     bytes: &[u8],
     settings: ReaderSettings,
-    warnings: &mut Warnings,
+    reading: &mut Reading<'_>,
 ) -> Result<Option<(Document, NodeId, Vec<crate::revisions::RawRevision>)>, Error> {
-    let mut read = match (xml(package, (name, bytes), warnings), role.when_bad()) {
-        (Ok(read), _) => Some(read),
-        (Err(error), WhenBad::Stops) => return Err(Error::Xml(error)),
-        (Err(_), WhenBad::Skipped) => {
-            warnings.push(Warning::PartSkipped {
-                part: Name::new(name),
-                reason: Reason::NotXml,
-            });
-            None
-        }
-    };
+    let parsed = reading
+        .trees
+        .take(name)
+        .unwrap_or_else(|| tree(package, bytes));
+    let mut read = judged(parsed, (role, name), reading.warnings)?;
     let Some((doc, root)) = &mut read else {
         return Ok(None);
     };
@@ -138,8 +220,9 @@ pub(crate) fn parse_text_bytes_with_revisions(
     Ok(read.map(|(doc, root)| (doc, root, raw_revisions)))
 }
 
-/// The part `name` of the package, parsed, with its root element: `None` when the package has
-/// no such part, or when the part does not read and its role skips it, with a warning.
+/// The part `name` of the package, parsed, with its root element, or the tree that the
+/// reading's part trees keep of it: `None` when the package has no such part, or when the part
+/// does not read and its role skips it, with a warning.
 ///
 /// # Errors
 ///
@@ -148,36 +231,29 @@ pub(crate) fn parse(
     package: &Package,
     role: Role,
     name: &str,
-    warnings: &mut Warnings,
+    reading: &mut Reading<'_>,
 ) -> Result<Option<(Document, NodeId)>, Error> {
-    let Some(bytes) = package.read_part(name).ok().flatten() else {
+    let Some(parsed) = reading
+        .trees
+        .take(name)
+        .or_else(|| part_tree(package, name))
+    else {
         return Ok(None);
     };
-    match (xml(package, (name, &bytes), warnings), role.when_bad()) {
-        (Ok(read), _) => Ok(Some(read)),
-        (Err(error), WhenBad::Stops) => Err(Error::Xml(error)),
-        (Err(_), WhenBad::Skipped) => {
-            warnings.push(Warning::PartSkipped {
-                part: Name::new(name),
-                reason: Reason::NotXml,
-            });
-            Ok(None)
-        }
-    }
+    judged(parsed, (role, name), reading.warnings)
 }
 
 /// Parses a part that holds text, as [`parse`] does: the main document, a header, a footer or
-/// the notes, with the tracked changes that the reader's `settings` accept
+/// the notes, with the tracked changes that the reading's settings accept
 /// (`ReaderSettings::accept_revisions`).
 pub(crate) fn parse_text(
     package: &Package,
     (role, name): (Role, &str),
-    settings: ReaderSettings,
-    warnings: &mut Warnings,
+    reading: &mut Reading<'_>,
 ) -> Result<Option<(Document, NodeId)>, Error> {
-    let mut read = parse(package, role, name, warnings)?;
+    let mut read = parse(package, role, name, reading)?;
     if let Some((doc, _)) = &mut read {
-        settings.accept_revisions(doc);
+        reading.settings.accept_revisions(doc);
     }
     Ok(read)
 }
@@ -204,6 +280,38 @@ pub(crate) struct Reading<'a> {
     pub(crate) styles: Option<&'a Styles>,
     /// Whether display fractions step down in size (`m:mathPr/m:smallFrac`).
     pub(crate) small_frac: crate::props::SmallFractions,
+    /// The direct properties of the last paragraph read, which an equal next set shares.
+    pub(crate) paragraph_properties: LastShared<ParaProps>,
+    /// The markup colors of the document's authors, which the readers of its parts give the
+    /// runs of tracked changes.
+    pub(crate) authors: Option<&'a crate::authors::AuthorPalette>,
+    /// The trees of the text parts that a pass before the readers parsed, which the readers of
+    /// those parts take in place of parsing them again.
+    pub(crate) trees: PartTrees,
+}
+
+impl<'a> Reading<'a> {
+    /// The reading of a document's first part, with the document's `warnings`, its source of
+    /// paragraph IDs `ids` and the reader's settings `settings`, before any part has given the
+    /// notes, the theme's colors, the styles or the step of display fractions.
+    pub(crate) fn new(
+        warnings: &'a mut Warnings,
+        ids: &'a ParagraphIds,
+        settings: ReaderSettings,
+    ) -> Self {
+        Self {
+            warnings,
+            ids,
+            settings,
+            notes: None,
+            colors: f_office_drawingml::color::SchemeColors::default(),
+            styles: None,
+            small_frac: crate::props::SmallFractions::Off,
+            paragraph_properties: LastShared::default(),
+            authors: None,
+            trees: PartTrees::default(),
+        }
+    }
 }
 
 /// Reads the part `name` with `read`, or gives `T::default()` when there is no name, when the
@@ -223,7 +331,7 @@ pub(crate) fn read<T: Default>(
     let Some(name) = name else {
         return Ok(T::default());
     };
-    let Some((doc, root)) = parse(package, role, &name, reading.warnings)? else {
+    let Some((doc, root)) = parse(package, role, &name, reading)? else {
         return Ok(T::default());
     };
     Ok(read_with(&doc, (&name, root), reading, read))
@@ -242,6 +350,7 @@ pub(crate) fn read_with<T>(
         .with_list_levels(reading.settings.list_levels())
         .with_number_formats(reading.settings.number_formats())
         .with_vml_sizes(reading.settings.vml_sizes())
+        .with_font_sizes(reading.settings.font_sizes())
         .with_border_styles(reading.settings.border_styles())
         .with_turned_pictures(reading.settings.turned_pictures())
         .with_saved_date_picture(reading.settings.saved_date_picture())
@@ -249,8 +358,11 @@ pub(crate) fn read_with<T>(
         .with_note_ids(reading.notes.as_ref())
         .with_scheme(reading.colors)
         .with_small_frac(reading.small_frac)
-        .with_styles(reading.styles);
+        .with_styles(reading.styles)
+        .with_paragraph_properties(std::mem::take(&mut reading.paragraph_properties))
+        .with_authors(reading.authors);
     let value = read(&mut reader, root);
+    reading.paragraph_properties = reader.take_paragraph_properties();
     reader.finish(reading.warnings);
     value
 }
@@ -271,9 +383,7 @@ pub(crate) fn read_text<T: Default>(
     let Some(name) = name else {
         return Ok(T::default());
     };
-    let Some((mut doc, root)) =
-        parse_text(package, (role, &name), reading.settings, reading.warnings)?
-    else {
+    let Some((mut doc, root)) = parse_text(package, (role, &name), reading)? else {
         return Ok(T::default());
     };
     reading
@@ -308,3 +418,6 @@ pub(crate) fn relationships<'p>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

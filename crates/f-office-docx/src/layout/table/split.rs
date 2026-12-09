@@ -16,7 +16,7 @@ use std::ops::Range;
 use f_office_paint::Item;
 use f_office_units::Length;
 
-use super::borders::{OutlineEnd, RowTop};
+use super::borders::{OutlineEnd, OutlinePart, RowTop};
 use super::merges::{Carried, Merges, Open};
 use super::rows::{cell_fills, stays_here};
 use super::shape::{Above, PageEdges};
@@ -367,12 +367,11 @@ impl Layout<'_> {
         else {
             return false;
         };
-        let limit = row_limits.limit;
         let next = row_limits.next_top;
         let end = {
             let here = shape.part_slots(index, above);
             let slots = &*here;
-            let min_end = (top + Self::minimum(shape, index)).min(limit);
+            let min_end = (top + Self::minimum(shape, index)).min(row_limits.limit);
             let end = cells
                 .iter()
                 .map(|cell| cell.end)
@@ -389,27 +388,26 @@ impl Layout<'_> {
             }
             // The row above's vertical lines run on into the part on this page.
             let part = &shape.grid.table.part;
+            let foot = (above, PartEnd::PageFoot);
+            let (head, rest) = OutlinePart::around_cells(&self.context.quirks);
+            if let Some(head) = head {
+                self.part_outline(shape, (index, slots), (top, end), foot, head);
+            }
             self.part_borders(slots, ((row_top, end), true), &merges.lines, part);
             // The lines that go on lie on this page until their part is placed.
             self.fill_part(slots, fills, (top, end), (mark.lines, stays_here));
-            self.part_outline(
-                shape,
-                (index, slots),
-                (top, end),
-                (above, PartEnd::PageFoot),
-            );
+            self.part_outline(shape, (index, slots), (top, end), foot, rest);
             end
         };
-        // The records of the lines that go on on the next column or page get its index there.
-        // The records that the page's end adds, such as those of its footnotes, stay on the page.
-        let rows = mark.lines..self.output.placed.len();
-        self.end_turned_regions(shape, merges, end);
-        self.move_to(end);
-        self.next_column();
-        self.realign_and_clear_continuation(shape, cont_height);
-        let dx = self.device.snap(shape.grid.left_edge() - start_left);
-        move_items_by(&mut carried, dx, Length::ZERO);
-        self.place_split_records(rows, &cells, dx);
+        let Some(dx) = self.split_part_to_next_column(
+            shape,
+            merges,
+            (index, end, cont_height),
+            (start_left, mark.lines),
+            (&cells, &mut carried),
+        ) else {
+            return true;
+        };
         let (top, end, fills) = {
             let here = shape.part_slots(index, above);
             let slots = &*here;
@@ -446,6 +444,36 @@ impl Layout<'_> {
             (mark.lines, merges),
         );
         true
+    }
+
+    /// Ends the column at `end`, below the part of row `index` on it, and starts the next
+    /// column, which the table there fills `cont_height` down; the records of the lines that go
+    /// on, placed since `lines` by the split `cells`, and the `carried` items follow the table's
+    /// left edge from `start_left`. Returns how far that edge moved across, or none where a trial
+    /// that measures the table's part where it starts stops at the column's end, below the part
+    /// of the row with the line that closes it there.
+    fn split_part_to_next_column(
+        &mut self,
+        shape: &mut Shape,
+        merges: &mut Merges,
+        (index, end, cont_height): (usize, Length, Length),
+        (start_left, lines): (Length, usize),
+        (cells, carried): (&[SplitCell], &mut [Item]),
+    ) -> Option<Length> {
+        if merges.first_part.ends_at(end + shape.foot_border(index)) {
+            return None;
+        }
+        // The records of the lines that go on on the next column or page get its index there.
+        // The records that the page's end adds, such as those of its footnotes, stay on the page.
+        let rows = lines..self.output.placed.len();
+        self.end_turned_regions(shape, merges, end);
+        self.move_to(end);
+        self.next_column();
+        self.realign_and_clear_continuation(shape, cont_height);
+        let dx = self.device.snap(shape.grid.left_edge() - start_left);
+        move_items_by(carried, dx, Length::ZERO);
+        self.place_split_records(rows, cells, dx);
+        Some(dx)
     }
 
     /// Runs [`Self::split_cells`] for row `index`, retrying with tighter per-part line caps when
@@ -588,6 +616,11 @@ impl Layout<'_> {
         // The row's last part starts a page: no vertical line runs on into it, and the row
         // below meets its vertical lines.
         let span = ((RowTop::without_rest(top), end), last);
+        let part = (next_above, PartEnd::RowEnd);
+        let (head, rest) = OutlinePart::around_cells(&self.context.quirks);
+        if let Some(head) = head {
+            self.part_outline(shape, (index, &next_slots), (top, end), part, head);
+        }
         if let Some(lines) = self.part_borders(&next_slots, span, &[], &shape.grid.table.part) {
             merges.lines = lines;
         }
@@ -597,8 +630,7 @@ impl Layout<'_> {
             (top, end),
             (from, |_, _: &PlacedLine| true),
         );
-        let part = (next_above, PartEnd::RowEnd);
-        let end = self.part_outline(shape, (index, &next_slots), (top, end), part);
+        let end = self.part_outline(shape, (index, &next_slots), (top, end), part, rest);
         self.move_to(end);
     }
 
@@ -687,6 +719,7 @@ impl Layout<'_> {
         (index, slots): (usize, &[Slot]),
         (top, end): (Length, Length),
         (above, part_end): (Above, PartEnd),
+        part: OutlinePart,
     ) -> Length {
         let Some((_, foot)) = shape.grid.page_part_lines(index) else {
             return end;
@@ -697,7 +730,7 @@ impl Layout<'_> {
             PartEnd::RowEnd => OutlineEnd::of_row(shape, index),
         };
         let opening = shape.grid.opening_line(index, above);
-        self.table_outline(shape, (index, slots), (top, bottom), (opening, close));
+        self.table_outline(shape, (index, slots), (top, bottom), (opening, close), part);
         bottom
     }
 
@@ -929,6 +962,11 @@ impl Layout<'_> {
             {
                 let slots = Self::next_page_slots(shape, index, later_above);
                 let span = ((RowTop::without_rest(top), end), true);
+                let foot = (above, PartEnd::PageFoot);
+                let (head, rest) = OutlinePart::around_cells(&self.context.quirks);
+                if let Some(head) = head {
+                    self.part_outline(shape, (index, &slots), (top, end), foot, head);
+                }
                 self.part_borders(&slots, span, &[], &shape.grid.table.part);
                 // The records of the parts not yet placed keep the page of the part before.
                 let placed = |record: usize, _: &PlacedLine| {
@@ -937,12 +975,7 @@ impl Layout<'_> {
                     })
                 };
                 self.fill_part(&slots, fills, (top, end), (from, placed));
-                self.part_outline(
-                    shape,
-                    (index, &slots),
-                    (top, end),
-                    (above, PartEnd::PageFoot),
-                );
+                self.part_outline(shape, (index, &slots), (top, end), foot, rest);
             }
             self.move_to(end);
             self.next_column();

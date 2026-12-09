@@ -113,10 +113,14 @@ impl Solid {
             _ => None,
         };
         let stacking = raw_stacking.and_then(|s| rules.bar_stacking(Some(s)).ok());
-        let drawn = rules.draws_columns_3d() && direction == BarDirection::Vertical && self.boxes;
+        let horizontal = direction == BarDirection::Horizontal;
+        let drawn = rules.draws_columns_3d()
+            && self.boxes
+            && (!horizontal || rules.draws_horizontal_bars());
         // quirk: ChartColumns3D::Picture (src/quirks.rs)
         match (self.view, stacking, &self.walls) {
             (Some(view), Some(stacking), Some(walls)) if drawn => Ok(ChartGroup::Columns3D {
+                horizontal,
                 gap,
                 gap_depth: self.gap_depth,
                 stacking,

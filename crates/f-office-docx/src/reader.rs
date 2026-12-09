@@ -15,6 +15,7 @@
 pub(crate) mod settings;
 
 use std::cell::OnceCell;
+use std::rc::Rc;
 
 use f_office_drawingml::color::SchemeColors;
 use f_office_drawingml::shape::picture_fill;
@@ -22,11 +23,14 @@ use f_office_units::Length;
 use f_office_warnings::{Name, Warnings};
 use f_office_xml::{Document, NodeId};
 
+use crate::authors::{AuthorPalette, ChangeLine, ChangeMark, InlineChange};
 use crate::body::{NoteId, NoteIds, ParagraphId, ParagraphIds};
 use crate::chart::MissingFlags;
 use crate::ns::{V, W};
 use crate::props::{ListRef, ParaProps};
-use crate::reader::settings::{BorderStyles, ListLevels, NumberFormats, TurnedPictures, VmlSizes};
+use crate::reader::settings::{
+    BorderStyles, FontSizes, ListLevels, NumberFormats, TurnedPictures, VmlSizes,
+};
 use crate::styles::Styles;
 use crate::warnings::{
     Drawing, DrawingMlFeature, DrawingMlWarning, Feature, Limit, NoteKind, ReadAs, Reason,
@@ -133,6 +137,9 @@ pub(crate) struct PartReader<'d> {
     /// How the part sizes an inline VML shape: as the document's target does, for a part of a
     /// document ([`crate::parts::read_with`]), and as written for other readers.
     vml_sizes: VmlSizes,
+    /// How the part reads a run's font size: as the document's target reads it, for a part of
+    /// a document ([`crate::parts::read_with`]), and as written for other readers.
+    font_sizes: FontSizes,
     /// How the part reads the line style of a border side: as the document's target draws it,
     /// for a part of a document ([`crate::parts::read_with`]), and with a large gap style as
     /// one line for other readers.
@@ -165,6 +172,37 @@ pub(crate) struct PartReader<'d> {
     small_frac: crate::props::SmallFractions,
     /// Inherited `xml:space="preserve"` state for text runs inside the current ancestor chain.
     preserve_space: bool,
+    /// The direct properties of the last paragraph read, which the next paragraph shares when
+    /// its own are equal ([`PartReader::shared_paragraph_properties`]); the reading lends them
+    /// to the reader of each part ([`crate::parts::read_with`]).
+    paragraph_properties: LastShared<ParaProps>,
+    /// The markup colors of the document's authors, for a part of a document
+    /// ([`crate::parts::read_with`]); `None` for other readers, which mark a tracked change in
+    /// black.
+    authors: Option<&'d AuthorPalette>,
+}
+
+/// The last value that the readers made, which an equal next value shares: a run of paragraphs
+/// with equal properties, such as a body of many empty paragraphs, keeps them once.
+#[derive(Debug)]
+pub(crate) struct LastShared<T> {
+    last: Option<Rc<T>>,
+}
+
+impl<T> Default for LastShared<T> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+
+impl<T: PartialEq> LastShared<T> {
+    /// `value`, shared with the last value when the two are equal.
+    fn share(&mut self, value: T) -> Rc<T> {
+        match &self.last {
+            Some(last) if **last == value => Rc::clone(last),
+            _ => Rc::clone(self.last.insert(Rc::new(value))),
+        }
+    }
 }
 
 impl<'d> PartReader<'d> {
@@ -193,6 +231,7 @@ impl<'d> PartReader<'d> {
             list_levels: ListLevels::default(),
             number_formats: NumberFormats::default(),
             vml_sizes: VmlSizes::default(),
+            font_sizes: FontSizes::default(),
             border_styles: BorderStyles::default(),
             turned_pictures: TurnedPictures::default(),
             saved_date_picture: None,
@@ -203,7 +242,50 @@ impl<'d> PartReader<'d> {
             styles: None,
             small_frac: crate::props::SmallFractions::Off,
             preserve_space,
+            paragraph_properties: LastShared::default(),
+            authors: None,
         }
+    }
+
+    /// The direct properties `props` of a paragraph, shared with those of the paragraph read
+    /// before it when the two are equal.
+    pub(crate) fn shared_paragraph_properties(&mut self, props: ParaProps) -> Rc<ParaProps> {
+        self.paragraph_properties.share(props)
+    }
+
+    /// The reader with the shared paragraph properties `kept`, which the readers of earlier
+    /// parts made.
+    pub(crate) fn with_paragraph_properties(mut self, kept: LastShared<ParaProps>) -> Self {
+        self.paragraph_properties = kept;
+        self
+    }
+
+    /// The shared paragraph properties that the reader holds, for the reader of the next part.
+    pub(crate) fn take_paragraph_properties(&mut self) -> LastShared<ParaProps> {
+        std::mem::take(&mut self.paragraph_properties)
+    }
+
+    /// Sets the markup colors of the document's authors.
+    pub(crate) const fn with_authors(mut self, authors: Option<&'d AuthorPalette>) -> Self {
+        self.authors = authors;
+        self
+    }
+
+    /// The color and the line of the runs of the tracked change `change` by `author`: as the
+    /// document's author palette gives them, and in black, through removed text and under
+    /// added text, for a reader without one.
+    pub(crate) fn change_mark(&self, change: InlineChange, author: &str) -> ChangeMark {
+        self.authors.map_or(
+            ChangeMark {
+                color: [0, 0, 0],
+                line: if change.removed() {
+                    ChangeLine::Through
+                } else {
+                    ChangeLine::Under
+                },
+            },
+            |authors| authors.change_mark(change, author),
+        )
     }
 
     /// Whether `xml:space="preserve"` is currently inherited by descendant text runs.
@@ -289,6 +371,7 @@ impl<'d> PartReader<'d> {
             .with_scheme(self.scheme)
             .with_number_formats(self.number_formats)
             .with_vml_sizes(self.vml_sizes)
+            .with_font_sizes(self.font_sizes)
             .with_border_styles(self.border_styles)
             .with_turned_pictures(self.turned_pictures)
             .with_saved_date_picture(self.saved_date_picture)
@@ -441,6 +524,13 @@ impl<'d> PartReader<'d> {
         self
     }
 
+    /// The reader, which reads a run's font size as `sizes` says.
+    #[must_use]
+    pub(crate) const fn with_font_sizes(mut self, sizes: FontSizes) -> Self {
+        self.font_sizes = sizes;
+        self
+    }
+
     /// The reader, which reads the line style of a border side as `styles` says.
     #[must_use]
     pub(crate) const fn with_border_styles(mut self, styles: BorderStyles) -> Self {
@@ -495,6 +585,11 @@ impl<'d> PartReader<'d> {
     /// How the part sizes an inline VML shape.
     pub(crate) const fn vml_sizes(&self) -> VmlSizes {
         self.vml_sizes
+    }
+
+    /// How the part reads a run's font size.
+    pub(crate) const fn font_sizes(&self) -> FontSizes {
+        self.font_sizes
     }
 
     /// How the part writes numbers in the formats of `ST_NumberFormat`.

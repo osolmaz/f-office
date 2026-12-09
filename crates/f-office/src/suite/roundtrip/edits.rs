@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use f_office_opc::{Limits, Package, relationships_part};
+use f_office_opc::{CONTENT_TYPES_PART, Limits, Package, relationships_part};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder as _};
 
@@ -35,9 +35,6 @@ const IMAGE_PIXELS: (u32, u32) = (2_400, 1_200);
 
 /// The gray of every pixel of the picture of [`Case::InlineAfter`].
 const IMAGE_GRAY: u8 = 0xc0;
-
-/// The name of the content types part (ECMA-376 Part 2, 10.1.2.1).
-const CONTENT_TYPES: &str = "[Content_Types].xml";
 
 /// The fewest characters of the word that [`Case::ReplaceText`] replaces.
 const MIN_WORD_CHARS: usize = 4;
@@ -464,7 +461,7 @@ fn other_parts_kept(case: Case, before: &[u8], after: &[u8], track_changes: bool
     }
     if touches_rels_and_ct {
         added += usize::from(before.part(&relationships).is_none());
-        changed.extend([relationships, CONTENT_TYPES.to_owned()]);
+        changed.extend([relationships, CONTENT_TYPES_PART.to_owned()]);
     }
     let is_changed = |name: &str| changed.iter().any(|part| part.eq_ignore_ascii_case(name));
     after.part_names().count() <= before.part_names().count() + added

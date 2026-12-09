@@ -83,3 +83,29 @@ fn fails_on_a_file_that_is_not_a_docx_package_or_cannot_be_read() {
     has(&ran.stderr, "error[not-docx]: ");
     has(&ran.stderr, "foffice reads DOCX only");
 }
+
+#[test]
+fn gives_an_encrypted_file_and_a_word_97_file_their_fix_in_word() {
+    use f_office::{CompoundFile, Error, PackageError};
+    let file = std::path::Path::new("locked.docx");
+    let failure = |kind| {
+        crate::failure::Failure::of_package(file, &Error::Package(PackageError::CompoundFile(kind)))
+    };
+    let encrypted = failure(CompoundFile::Encrypted).to_string();
+    has(
+        &encrypted,
+        "locked.docx: the package could not be read: the document is encrypted with a password",
+    );
+    has(
+        &encrypted,
+        ": remove its password in Word (File, Info, Protect Document, Encrypt with Password)",
+    );
+    has(
+        &failure(CompoundFile::WordBinary).to_string(),
+        "save it in Word as a Word Document (.docx)",
+    );
+    has(
+        &failure(CompoundFile::Corrupt).to_string(),
+        "foffice reads DOCX only",
+    );
+}

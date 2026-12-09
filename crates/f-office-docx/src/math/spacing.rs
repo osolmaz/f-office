@@ -477,7 +477,7 @@ fn apply_change_spans(
             continue;
         };
         for run in runs.get_mut(run_start..run_end).unwrap_or_default() {
-            mark_change(&mut run.props, &span.author, span.removed);
+            mark_change(&mut run.props, span.mark);
         }
     }
 }

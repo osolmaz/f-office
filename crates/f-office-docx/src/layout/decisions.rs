@@ -6,7 +6,7 @@ use f_office_drawingml::color::on_white;
 use f_office_drawingml::shape::CompoundLine;
 use f_office_drawingml::theme::ShapeTheme;
 use f_office_paint::Rgb;
-use f_office_units::{Edges, Length};
+use f_office_units::{Edges, Length, div_round};
 
 use std::borrow::Cow;
 
@@ -25,17 +25,22 @@ use crate::quirks::CellShadingOverride;
 use crate::quirks::ClosingDashStart;
 use crate::quirks::EndnoteSeparatorKeep;
 use crate::quirks::GridSingleLine;
+use crate::quirks::MarkupPaper;
 use crate::quirks::NestedPartFoot;
 use crate::quirks::NestedPartTop;
 use crate::quirks::PropertyDateZone;
 use crate::quirks::SmallGapBorders;
 use crate::quirks::StoryMarginArea;
+use crate::quirks::{BalloonShape, FormatBalloons};
 
 use super::output::BodyArea;
 use crate::quirks::CellBoxLines;
 use crate::quirks::InlinePictureClip;
 use crate::quirks::MarkShrinkBefore15;
 use crate::quirks::OverfullLineSide;
+use crate::quirks::PercentCellRounding;
+use crate::quirks::SpacedBoxPieces;
+use crate::quirks::SpacedOutlineOrder;
 use crate::quirks::{
     AlignedTabOverrun, AlignmentWithNotes, AutomaticHyphenation, BookmarkText, BorderDashes,
     BorderWidthUnit, CarriedMergeMove, CellBreak, CellClip, CellDrawingBounds, CellEndListSpace,
@@ -44,28 +49,30 @@ use crate::quirks::{
     ChartDisplayUnits, ChartLabelWrap, ChartLineClip, ChartSliceOutline, ChartUnitLabel,
     CheckBoxSide, ColumnEdgeHalves, ComputedFieldDecorations, ComputedFieldFormat, ControlObjects,
     EastAsianUnderline, EdgeShares, EmfFrameSpan, ExactRowMargin, FaceRoomSpacing,
-    FixedAutoSpacing, FloatingTableBreaks, FloatingTableLeft, FloatingTableTop, GrownDelimiters,
-    HorizontalRuleRoom, HyperlinkObjects, LabelAloneRise, LaterPartWidows, LeaderEnds, LeaderSteps,
-    LeadingPageBreak, LeftStopPastEnd, ListLabelDescent, MarkFace, MergedCellFill, MergedCellLines,
-    MergedTopRoom, MetafileTopAscent, MixedRunNumbers, NestedRowMinimum, NoBreakSpaceShare,
-    NoteReferenceBreak, ObjectAscent, ObjectLineMultiple, PageBorderCorners, PageBorderGaps,
-    PagePartJunctions, ParagraphBorderDashes, ParagraphPartFrames, PictureLinePlace,
-    PictureShadows, Quirks, RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders,
-    RowLineRoom, ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks, SplitMergeAlign,
-    SplitRowFills, StretchedSpaceShare, StyleRegionBorders, TurnedLineRoom, TurnedPicture,
-    UnderlinedObjectRoom, VmlObjectSize, VmlPictureRoom, WrapEdgeDot, ZeroRevision,
+    FixedAutoSpacing, FloatingBreakTop, FloatingTableBreaks, FloatingTableLeft, FloatingTableTop,
+    GrownDelimiters, HalfLineText, HorizontalRuleRoom, HyperlinkObjects, IndentLineRoom,
+    LabelAloneRise, LaterPartWidows, LeaderEnds, LeaderSteps, LeadingPageBreak, LeftStopPastEnd,
+    ListLabelDescent, MarkFace, MergedCellFill, MergedCellLines, MergedTopRoom, MetafileTopAscent,
+    MixedRunNumbers, NestedRowMinimum, NoBreakSpaceShare, NoteReferenceBreak, ObjectAscent,
+    ObjectLineMultiple, PageBorderCorners, PageBorderGaps, PagePartJunctions,
+    ParagraphBorderDashes, ParagraphPartFrames, PictureLinePlace, PictureShadows, Quirks,
+    RaisedRunSpacing, RemovedTextObjects, RowBelowHeaders, RowEndBorders, RowLineRoom,
+    ShapeShadows, SoftBreakLine, SpacedColumns, SpacedTableBreaks, SplitMergeAlign, SplitRowFills,
+    StretchedSpaceShare, StyleRegionBorders, TurnedLineRoom, TurnedPicture, UnderlinedObjectRoom,
+    VmlObjectSize, VmlPictureRoom, WrapEdgeDot, ZeroRevision,
 };
 use crate::quirks::{
-    BandHeight, BetweenBorders, BlockedLines, BorderSides, BottomBorderSpaceAfter, BoxCorners,
-    BoxLastLine, BoxOutlineLeft, BoxTextTop, CellLineTies, ColumnSeparator, ColumnTopSpace,
-    ColumnWidths, ContinuousSectionEnd, DeletedTableTop, FootBorderRoom, FrameFittedWidth,
-    FrameLeft, FromLine, HiddenHeaderFooterEnd, HiddenMarkBorders, KashidaJustification,
-    LastPageBalance, LeadingBreakBorders, LineWrapBand, LonePageBreakBorders, MovedBoxTop,
-    MultipleBottomBorder, MultipleTopBorder, PageBreakBeforeSpace, PageBreakEnd, PolygonPlace,
-    PolygonWrap, RestartSide, RightToLeftEdge, RightToLeftEndSpace, RightToLeftSectionColumns,
-    SeenKashidas, SeparatorSpaceAfter, SmartArtLowSpacing, StepEnd, StyleRefNoBreakSpace,
-    StyleRefTrailingSpaces, TableJoints, TextBoxClip, TextBoxColumns, TurnedAcrossDots,
-    UnsetCellMargins, VmlBoxOutline, WidowForecast, WordPerfectJustification,
+    AlignedTextPastEnd, AreaShare, BandHeight, BetweenBorders, BlockedLines, BorderSides,
+    BottomBorderSpaceAfter, BoxCorners, BoxLastLine, BoxOutlineLeft, BoxTextTop, CellLineTies,
+    ColumnBalanceBefore15, ColumnSeparator, ColumnTopSpace, ColumnWidths, ContinuousSectionEnd,
+    DeletedTableTop, FootBorderRoom, FrameFittedWidth, FrameLeft, FromLine, HiddenHeaderFooterEnd,
+    HiddenMarkBorders, KashidaJustification, LastPageBalance, LeadingBreakBorders,
+    LeadingBreakSpace, LineWrapBand, LonePageBreakBorders, MovedBoxTop, MultipleBottomBorder,
+    MultipleTopBorder, PageBreakBeforeSpace, PageBreakEnd, PolygonPlace, PolygonWrap, RestartSide,
+    RightToLeftEdge, RightToLeftEndSpace, RightToLeftSectionColumns, SeenKashidas,
+    SeparatorSpaceAfter, ShareSize, SmartArtLowSpacing, StepEnd, StyleRefNoBreakSpace,
+    StyleRefTrailingSpaces, TabPastEndBefore15, TableJoints, TextBoxClip, TextBoxColumns,
+    TurnedAcrossDots, UnsetCellMargins, VmlBoxOutline, WidowForecast, WordPerfectJustification,
 };
 use crate::reader::settings::PlotRules;
 use crate::styles::{Justification, Settings, SoftBreakLines};
@@ -93,6 +100,8 @@ pub(in crate::layout) struct CellParts {
     pub(in crate::layout) upright: bool,
     /// What the cell's upright text start loses to the half twip of the table's place.
     pub(in crate::layout) text_rest: Length,
+    /// Whether the cell's table lays out in the edge-aligned mode, from mode 15.
+    pub(in crate::layout) edge_aligned: bool,
 }
 
 /// In a table with cell spacing, the gaps from the grid lines on the left and the right of a
@@ -122,9 +131,10 @@ pub(in crate::layout) struct CellRoom {
 /// the target gives an unset side margin its default (`UnsetCellMargins::DefaultSides`). Under
 /// `CellTextRoom::CombinedBorderMinimum`, a collapsed cell whose left margin is set has separate
 /// border minima for its left start and its line width, and a margin less than half the left
-/// line leaves the text half the line right of the exact grid line. Only upright text starts
-/// from the table's place on a whole twip; turned text keeps the exact place, and so does the
-/// text that starts half the left line right of it.
+/// line leaves the text half the line right of the exact grid line; before the edge-aligned mode,
+/// upright text takes that half rounded down to a whole twip under `HalfLineText::DownToTwip`.
+/// Only upright text starts from the table's place on a whole twip; turned text keeps the exact
+/// place, and so does the text that starts half the left line right of it.
 pub(in crate::layout) fn cell_text_room(quirks: &Quirks, cell: &CellParts) -> CellRoom {
     let (left_margin, right_margin) = cell.margins;
     let (left_line, right_line) = cell.lines;
@@ -147,7 +157,14 @@ pub(in crate::layout) fn cell_text_room(quirks: &Quirks, cell: &CellParts) -> Ce
         && cell.left_margin_set
         && quirks.cell_text_room == CellTextRoom::CombinedBorderMinimum;
     let half_left = left_line.div_toward_zero(2);
-    let gap = if minimum { gap.max(half_left) } else { gap };
+    let half_room = match quirks.half_line_text {
+        // quirk: HalfLineText::DownToTwip (src/quirks.rs)
+        HalfLineText::DownToTwip if cell.upright && !cell.edge_aligned => {
+            half_left.toward_zero_whole(Length::UNITS_PER_TWIP)
+        }
+        HalfLineText::Exact | HalfLineText::DownToTwip => half_left,
+    };
+    let gap = if minimum { gap.max(half_room) } else { gap };
     let on_half_line = minimum && left_margin < half_left;
     let width = if minimum {
         let margins = left_margin + right_margin;
@@ -469,7 +486,9 @@ pub(in crate::layout) fn shrinks_marks_of_every_line(quirks: &Quirks, rules: Mod
 /// its limit ends there (`AlignedTabOverrun::EndsAtAreaEnd`), a footnote reference's mark is
 /// text of its word (`NoteReferenceBreak::AsText`), and a tab to a custom left stop past the
 /// line's end goes to that end (`LeftStopPastEnd::ToLineEnd`) from the mode of Word 2013 only,
-/// and to its stop in an older mode on every target. A paragraph that starts with page breaks
+/// and to its stop in an older mode on every target. In an older mode, a line runs on past its
+/// end after a tab to a stop past it, and a tab after text at a right or decimal stop keeps its
+/// next stop past the end (`TabPastEndBefore15::RunsOn`). A paragraph that starts with page breaks
 /// and holds text after them starts its first line after them (`LeadingPageBreak::AfterBreak`):
 /// after the first of them from the mode of Word 2013, after all of them in an older mode.
 pub(in crate::layout) fn line_breaking(
@@ -505,16 +524,52 @@ pub(in crate::layout) fn line_breaking(
         },
         page_break_mark: crate::lines::PageBreakMark::Dropped,
         dash_break: crate::lines::DashBreak::All,
-        overflow_object_spaces: if past_end_mode {
-            crate::lines::OverflowObjectSpaces::Keep
-        } else {
-            crate::lines::OverflowObjectSpaces::Wrap
+        overflow_object_spaces: overflow_object_spaces(past_end_mode),
+        trail_spaces: trail_spaces(past_end_mode, wrap_trail_spaces),
+        // quirk: TabPastEndBefore15::RunsOn (src/quirks.rs)
+        past_end_tabs: match quirks.tab_past_end_before_15 {
+            TabPastEndBefore15::RunsOn if !past_end_mode => crate::lines::PastEndTabs::RunOn,
+            TabPastEndBefore15::RunsOn | TabPastEndBefore15::EndsAtStop => {
+                crate::lines::PastEndTabs::EndAtStop
+            }
         },
-        trail_spaces: if !past_end_mode && wrap_trail_spaces == crate::styles::CompatFlag::On {
-            crate::lines::TrailSpaces::Wrap
-        } else {
-            crate::lines::TrailSpaces::Hang
-        },
+        past_end_text: past_end_text(quirks, past_end_mode),
+    }
+}
+
+/// What a line does with text at an aligned stop at or past its end that would end past it,
+/// when a tab follows the text: from mode 15, the line breaks in the text where the target's
+/// quirk says so.
+fn past_end_text(quirks: &Quirks, past_end_mode: bool) -> crate::lines::PastEndText {
+    // quirk: AlignedTextPastEnd::Breaks (src/quirks.rs)
+    match quirks.aligned_text_past_end {
+        AlignedTextPastEnd::Breaks if past_end_mode => crate::lines::PastEndText::Breaks,
+        AlignedTextPastEnd::Breaks | AlignedTextPastEnd::StaysWhole => {
+            crate::lines::PastEndText::StaysWhole
+        }
+    }
+}
+
+/// What a line does with the spaces after an object that overflows it: from the mode of Word 2013
+/// (`past_end_mode`) they stay on the line, and in an older mode they wrap.
+fn overflow_object_spaces(past_end_mode: bool) -> crate::lines::OverflowObjectSpaces {
+    if past_end_mode {
+        crate::lines::OverflowObjectSpaces::Keep
+    } else {
+        crate::lines::OverflowObjectSpaces::Wrap
+    }
+}
+
+/// What a line does with its trailing spaces: they wrap in an older mode when the document's
+/// compatibility flag `wrap_trail_spaces` is on, and hang past the line's end otherwise.
+fn trail_spaces(
+    past_end_mode: bool,
+    wrap_trail_spaces: crate::styles::CompatFlag,
+) -> crate::lines::TrailSpaces {
+    if !past_end_mode && wrap_trail_spaces == crate::styles::CompatFlag::On {
+        crate::lines::TrailSpaces::Wrap
+    } else {
+        crate::lines::TrailSpaces::Hang
     }
 }
 
@@ -1005,6 +1060,46 @@ impl TableRules {
         self.0.table_indent.fixes_text_start(spaced).then_some(cell)
     }
 
+    /// Half the first cell's left line in whole twips, `whole`, where an explicit indent fixes
+    /// the first cell's text start and the target rounds that half up to a whole twip
+    /// (`IndentLineRoom::UpToTwip`). `None` where it takes exactly half the line.
+    pub(in crate::layout) fn whole_twip_line_half<T>(self, whole: impl FnOnce() -> T) -> Option<T> {
+        match self.0.indent_line_room {
+            IndentLineRoom::Exact => None,
+            // quirk: IndentLineRoom::UpToTwip (src/quirks.rs)
+            IndentLineRoom::UpToTwip => Some(whole()),
+        }
+    }
+
+    /// The widths in whole twips of the percent columns of a table of automatic layout that also
+    /// has other columns, in their order, whose preferred widths take `fiftieths` of a whole of
+    /// `whole` each of the table's `table_twips`: each share rounded to the nearest twip, a half
+    /// up, and where the target keeps the rounded total of the shares
+    /// (`PercentCellRounding::SpreadFromFirst`), that total less the sum of the rounded shares
+    /// given out one twip per column from the first.
+    pub(in crate::layout) fn percent_twips(
+        self,
+        table_twips: i64,
+        fiftieths: &[i64],
+        whole: i64,
+    ) -> Vec<i64> {
+        let share = |part: i64| div_round(table_twips.saturating_mul(part), whole);
+        let each: Vec<i64> = fiftieths.iter().map(|&part| share(part)).collect();
+        match self.0.percent_cell_rounding {
+            PercentCellRounding::EachCell => each,
+            // quirk: PercentCellRounding::SpreadFromFirst (src/quirks.rs)
+            PercentCellRounding::SpreadFromFirst => {
+                let residual = share(fiftieths.iter().sum()) - each.iter().sum::<i64>();
+                let count = i64::try_from(each.len()).unwrap_or(i64::MAX).max(1);
+                let (rounds, rest) = (residual.abs() / count, residual.abs() % count);
+                each.into_iter()
+                    .zip(0_i64..)
+                    .map(|(width, j)| width + residual.signum() * (rounds + i64::from(j < rest)))
+                    .collect()
+            }
+        }
+    }
+
     /// What `lines` gives from the cells of a right-to-left table, how far it lies from its place
     /// from the edge-aligned mode on, where the target places it by the lines of its first and
     /// last cell (`RightToLeftEdge::LeadingAndInside`): in the text at its leading edge, in by
@@ -1325,6 +1420,23 @@ pub(in crate::layout) fn floating_breaks<T>(
     }
 }
 
+/// The top of a floating table of the body placed from the page or the margin at `top`, whose
+/// rows break across pages: on a target that keeps on the page the part of the table that its
+/// page holds when its rows are laid out from its place in the flow
+/// (`FloatingBreakTop::FlowPartOnPage`), the higher of `top` and `kept`, which gives where that
+/// part ends at the page's bottom edge; else `top`.
+pub(in crate::layout) fn floating_break_top(
+    quirks: &Quirks,
+    top: Length,
+    kept: impl FnOnce() -> Length,
+) -> Length {
+    match quirks.floating_break_top {
+        FloatingBreakTop::AtOffset => top,
+        // quirk: FloatingBreakTop::FlowPartOnPage (src/quirks.rs)
+        FloatingBreakTop::FlowPartOnPage => top.min(kept()),
+    }
+}
+
 /// The left edge of a floating drawing anchored in a table cell, `width` wide, that its place
 /// puts at `x`: where the target keeps a drawing that wraps text inside its cell
 /// (`CellDrawingBounds::InsideCell`) and the drawing `wraps`, moved inside the cell's `sides`,
@@ -1516,6 +1628,30 @@ pub(in crate::layout) fn cell_box_inner_edges(quirks: &Quirks) -> bool {
         CellBoxLines::Inward => false,
         // quirk: CellBoxLines::InnerEdges (src/quirks.rs)
         CellBoxLines::InnerEdges => true,
+    }
+}
+
+/// Whether a table with cell spacing paints, beside each row, the line above the table or its
+/// part and its left and right lines from the row's top down to the row's text top before the
+/// lines of the row's cells, and the rest of its own lines after them
+/// (`SpacedOutlineOrder::RowTopFirst`); else all of its own lines come after the cells' lines.
+pub(in crate::layout) fn spaced_outline_top_first(quirks: &Quirks) -> bool {
+    match quirks.spaced_outline_order {
+        SpacedOutlineOrder::AfterCells => false,
+        // quirk: SpacedOutlineOrder::RowTopFirst (src/quirks.rs)
+        SpacedOutlineOrder::RowTopFirst => true,
+    }
+}
+
+/// Whether the own box of a cell in a table with cell spacing is painted in pieces with a square
+/// at each corner, so that the top and bottom lines' color shows there
+/// (`SpacedBoxPieces::CornerSquares`); else each of its lines is painted whole, the side lines
+/// last.
+pub(in crate::layout) fn spaced_box_corner_squares(quirks: &Quirks) -> bool {
+    match quirks.spaced_box_pieces {
+        SpacedBoxPieces::WholeLines => false,
+        // quirk: SpacedBoxPieces::CornerSquares (src/quirks.rs)
+        SpacedBoxPieces::CornerSquares => true,
     }
 }
 
@@ -2094,6 +2230,29 @@ pub(in crate::layout) fn box_outline_left(quirks: &Quirks, half_outline: Length)
     }
 }
 
+/// The share of an area of the page, in thousandths of a percent, that a drawing's place or
+/// size takes from the share `share` that its file gives: the share as written under
+/// `AreaShare::AsWritten`, or that share cut toward zero to whole tenths of a percent under
+/// `AreaShare::WholeTenths`.
+pub(in crate::layout) fn area_share(quirks: &Quirks, share: i64) -> i64 {
+    match quirks.area_share {
+        AreaShare::AsWritten => share,
+        // quirk: AreaShare::WholeTenths (src/quirks.rs)
+        AreaShare::WholeTenths => share - share % params::AREA_SHARE_STEP,
+    }
+}
+
+/// The width or the height of a drawing from `part`, the part of an area of the page that its
+/// share takes: that part under `ShareSize::Exact`, or the nearest whole twip to it under
+/// `ShareSize::NearestTwip`.
+pub(in crate::layout) fn share_size(quirks: &Quirks, part: Length) -> Length {
+    match quirks.share_size {
+        ShareSize::Exact => part,
+        // quirk: ShareSize::NearestTwip (src/quirks.rs)
+        ShareSize::NearestTwip => part.nearest_whole(Length::UNITS_PER_TWIP),
+    }
+}
+
 /// The top that the text of a DrawingML text box counts its top inset from, from the box's
 /// exact top `box_top`: that top rounded to the nearest whole twip under
 /// `BoxTextTop::NearestTwipTop`.
@@ -2351,6 +2510,20 @@ pub(in crate::layout) fn space_above_after<T>(quirks: &Quirks, space: T) -> Opti
     }
 }
 
+/// The space that the first line of a paragraph keeps above it after the page breaks that
+/// start the paragraph, at the top of the page where the line starts, in the compatibility
+/// modes before Word 2013, from `own`, the part of the paragraph's space before that is larger
+/// than the space after of the paragraph before the breaks: all of `own`
+/// (`LeadingBreakSpace::AboveSpaceAfter`), or none where the space stays above the line of the
+/// first break (`LeadingBreakSpace::AboveBreak`).
+pub(in crate::layout) fn leading_break_space(quirks: &Quirks, own: Length) -> Length {
+    match quirks.leading_break_space {
+        LeadingBreakSpace::AboveBreak => Length::ZERO,
+        // quirk: LeadingBreakSpace::AboveSpaceAfter (src/quirks.rs)
+        LeadingBreakSpace::AboveSpaceAfter => own,
+    }
+}
+
 /// The first paragraph of the first endnote, `start`, that the endnotes' separator keeps with
 /// it at the foot of a page, where the target moves the separator to the next page when the
 /// lines of that paragraph that may stand at a page's foot do not fit below it
@@ -2398,6 +2571,35 @@ pub(in crate::layout) fn property_date(
             date.local_date(zone_minutes)
                 .write(picture.unwrap_or(PROPERTY_DATE_PICTURE)),
         ),
+    }
+}
+
+/// How the columns of a section share its lines where they are balanced, in a document of the
+/// compatibility mode whose `rules` are given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layout) enum ColumnBalance {
+    /// The limit grows by the smallest height of the section, a line or a space before,
+    /// rounded up to whole points, and the last column holds the space after of its last
+    /// paragraph below the limit.
+    SmallestStep,
+    /// The limit grows by the mean height of a line. The first column takes its first line in
+    /// any case, a later column takes no line that ends below the limit, and the last column's
+    /// space after reaches no lower than the limit.
+    MeanLine,
+}
+
+/// How the target balances columns in a document of the compatibility mode whose `rules` are
+/// given: by the mean height of a line before the mode of Word 2013
+/// (`ColumnBalanceBefore15::MeanLine`), and by the smallest height from it on every target.
+pub(in crate::layout) fn column_balance(quirks: &Quirks, rules: ModeRules) -> ColumnBalance {
+    match quirks.column_balance_before_15 {
+        // quirk: ColumnBalanceBefore15::MeanLine (src/quirks.rs)
+        ColumnBalanceBefore15::MeanLine if !rules.balances_by_smallest_step() => {
+            ColumnBalance::MeanLine
+        }
+        ColumnBalanceBefore15::MeanLine | ColumnBalanceBefore15::SmallestStep => {
+            ColumnBalance::SmallestStep
+        }
     }
 }
 
@@ -2719,5 +2921,76 @@ pub(in crate::layout) const fn mixed_run_units(quirks: &Quirks) -> bool {
         MixedRunNumbers::LeftToRight => false,
         // quirk: MixedRunNumbers::UnitOrder (src/quirks.rs)
         MixedRunNumbers::UnitOrder => true,
+    }
+}
+
+/// How a print with markup fits a page on its paper (`MarkupPaper`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layout) enum MarkupFit {
+    /// On the page itself, at a scale in whole steps within a margin.
+    PageInSteps,
+    /// Filling the width of the paper `form` (its width and height), at the exact scale,
+    /// centered on its height.
+    FormWidth { form: (Length, Length) },
+}
+
+/// How a print with markup fits a page `size` of a section of `orientation` on its paper:
+/// the page itself, or under `MarkupPaper::FormWidth` the paper form that the class rule
+/// (`params::PAPER_FORM_CLASS_RULE`) gives the page, whose sides count in the device's dots of
+/// `dots_per_inch`.
+pub(in crate::layout) fn markup_fit(
+    quirks: &Quirks,
+    size: (Length, Length),
+    orientation: f_office_paint::Orientation,
+    dots_per_inch: i64,
+) -> MarkupFit {
+    match quirks.markup_paper {
+        MarkupPaper::PageInSteps => MarkupFit::PageInSteps,
+        // quirk: MarkupPaper::FormWidth (src/quirks.rs)
+        MarkupPaper::FormWidth => MarkupFit::FormWidth {
+            form: params::PAPER_FORM_CLASS_RULE.paper(size, orientation, dots_per_inch),
+        },
+    }
+}
+
+/// Where a print with markup places its round balloons, right of the right edge of the text
+/// column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::layout) struct RoundPlaces {
+    /// The start of the gray markup area.
+    pub(in crate::layout) gray_start: Length,
+    /// The left of a balloon's line, at its middle.
+    pub(in crate::layout) left: Length,
+    /// The width of a balloon from the middle of its left line to the middle of its right one.
+    pub(in crate::layout) width: Length,
+    /// The distance from the middle of a balloon's bottom line to the middle of the top line of
+    /// the balloon stacked below it.
+    pub(in crate::layout) gap: Length,
+}
+
+/// The places of the round balloons, joined to their anchors by dotted connectors, of a print
+/// with markup, or none where the target draws square balloons of one-dot lines with solid
+/// connectors (`BalloonShape`).
+pub(in crate::layout) const fn round_balloons(quirks: &Quirks) -> Option<RoundPlaces> {
+    match quirks.balloon_shape {
+        BalloonShape::Square => None,
+        // quirk: BalloonShape::Round (src/quirks.rs)
+        BalloonShape::Round => Some(RoundPlaces {
+            gray_start: params::ROUND_MARKUP_GRAY_START,
+            left: params::ROUND_BALLOON_LEFT,
+            width: params::ROUND_BALLOON_WIDTH,
+            gap: params::ROUND_BALLOON_GAP,
+        }),
+    }
+}
+
+/// The family of the text of a tracked change of formatting's balloon in a print with all
+/// markup, where the document has no balloon text style, or none where the target shows no such
+/// balloon (`FormatBalloons`).
+pub(in crate::layout) const fn format_balloon_font(quirks: &Quirks) -> Option<&'static str> {
+    match quirks.format_balloons {
+        FormatBalloons::Hidden => None,
+        // quirk: FormatBalloons::Shown (src/quirks.rs)
+        FormatBalloons::Shown => Some("Segoe UI"),
     }
 }

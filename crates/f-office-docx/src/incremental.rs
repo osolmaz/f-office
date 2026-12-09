@@ -526,10 +526,12 @@ impl IncrementalLayout {
             properties: std::sync::Arc::clone(&parsed.properties),
             zone_minutes: parsed.zone_minutes,
             earlier: std::mem::take(&mut self.earlier),
-            deleted_cell_label: parsed.deleted_cell_label,
+            balloon_label: parsed.balloon_label,
             art,
             markup_mode: parsed.reader.effective_markup_mode(),
+            authors: &parsed.authors,
             proofing_languages: parsed.proofing_languages.as_deref(),
+            hyphenation_patterns: &parsed.hyphenation_patterns,
         };
         let stories = context.for_stories();
         let shaper_settings =
@@ -720,7 +722,7 @@ impl IncrementalLayout {
                 taken,
                 (&parsed.body, &parsed.styles, paragraphs),
                 (html_divs, &font_choice, self.prepared.profile.writer()),
-                (raw_revisions, raw_comments, markup_mode),
+                (raw_revisions, raw_comments, markup_mode, &parsed.authors),
                 warnings,
             )?;
             laid_out.map(|lo| LaidOut {

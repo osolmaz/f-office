@@ -1114,7 +1114,7 @@ pub(super) fn multi_level_bottom_extra(
     inner_room: Length,
     lines: LabelLines,
 ) -> Option<Length> {
-    if matches!(chart.group, ChartGroup::Bars { .. }) {
+    if chart.group.is_horizontal_bars() {
         return Some(inner_room);
     }
     let Some(levels) = &chart.category_levels else {

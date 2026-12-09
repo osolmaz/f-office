@@ -16,7 +16,7 @@ workspace = true
 default = ["extended-languages"]
 # Embed the extended European, Nordic, Cyrillic, Turkish, and Greek hyph-utf8 pattern tables.
 # When disabled (e.g. for lean WASM bundles), English, French, and Spanish remain
-# embedded, and extended languages can be loaded on demand with `load_patterns`.
+# embedded, and the caller can load extended languages with `HyphenationPatterns::load`.
 extended-languages = []
 
 [dependencies]

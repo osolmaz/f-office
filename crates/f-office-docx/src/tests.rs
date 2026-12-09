@@ -118,15 +118,7 @@ fn resolves_vml_shapetype_across_paragraphs_in_plain_document() {
     let relationships = &package.relationships(&main).unwrap().relationships;
     let (_, _, reader, _) = quirks_and_device(&Options::default().profile().unwrap()).unwrap();
     let mut warnings = Warnings::new();
-    let mut reading = crate::Reading {
-        warnings: &mut warnings,
-        ids: &crate::body::TEST_PARAGRAPH_IDS,
-        settings: reader,
-        notes: None,
-        colors: f_office_drawingml::color::SchemeColors::default(),
-        styles: None,
-        small_frac: crate::props::SmallFractions::Off,
-    };
+    let mut reading = crate::Reading::new(&mut warnings, &crate::body::TEST_PARAGRAPH_IDS, reader);
     let image_loader = std::sync::Arc::new(crate::image_loader::PackageImageLoader::new(&package));
     let related = |kind: &str| {
         relationships

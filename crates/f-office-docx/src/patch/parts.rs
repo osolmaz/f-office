@@ -10,22 +10,17 @@
 //! 8.1).
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 
-use f_office_opc::{Package, Relationship, relationships_part};
-use f_office_xml::{Document, Limits as XmlLimits, NodeId};
+use f_office_opc::{
+    CONTENT_TYPES_PART, Package, RELATIONSHIPS_NAMESPACE, Relationship, relationships_part,
+};
+use f_office_xml::{Document, Limits as XmlLimits, NodeId, empty_element, qualified};
 
-use super::build::{escaped, insert_last, start_tag_end, wrap_empty};
+use super::build::{insert_last, start_tag_end, wrap_empty};
 use super::comments_ops::{self, CommentExSpec};
 use super::kinds::Kind;
 use super::{Comment, ImageFile, NewRelationship, PatchError, PatchFault, Splice, WholePartFault};
 use crate::ns::{self, MC, W, W14, W15, WP};
-
-/// The relationships namespace of the Open Packaging Conventions (ECMA-376 Part 2, 9.3).
-const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-
-/// The name of the content types part (ECMA-376 Part 2, 10.1.2).
-const CONTENT_TYPES: &str = "[Content_Types].xml";
 
 /// The content type of a relationships part (ECMA-376 Part 2, 9.3).
 const RELATIONSHIPS_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
@@ -730,7 +725,7 @@ impl<'a> Additions<'a> {
         if self.held_defaults.is_none() {
             let found = self
                 .package
-                .part(CONTENT_TYPES)
+                .part(CONTENT_TYPES_PART)
                 .and_then(|bytes| Document::parse(bytes, self.limits).ok())
                 .map_or_default(|doc| {
                     let Ok(root) = doc.root() else {
@@ -832,7 +827,7 @@ impl<'a> Additions<'a> {
     /// Takes the content type override of the part `name` and the relationships to it out of
     /// the package, for the operation `edit` that removes it.
     pub(super) fn remove_part(&mut self, edit: usize, name: &str) -> Result<(), PatchFault> {
-        if let Some(types) = self.package.part_name(CONTENT_TYPES) {
+        if let Some(types) = self.package.part_name(CONTENT_TYPES_PART) {
             let bytes = self.package.part(types).unwrap_or_default();
             let doc = self.parse(types, bytes)?;
             let (root, _) = root_and_prefix(&doc, types)?;
@@ -1240,15 +1235,16 @@ impl<'a> Additions<'a> {
             let element = |prefix: &Option<String>, rel: &Added| {
                 let name = qualified(prefix.as_deref(), "Relationship");
                 let rel_type = if rel.kind.contains("://") {
-                    escaped(rel.kind)
+                    rel.kind.to_owned()
                 } else {
-                    format!("{}{}", escaped(&self.types), rel.kind)
+                    format!("{}{}", self.types, rel.kind)
                 };
-                format!(
-                    r#"<{name} Id="{}" Type="{rel_type}" Target="{}"/>"#,
-                    escaped(&rel.id),
-                    escaped(&rel.target)
-                )
+                let attributes = [
+                    ("Id", rel.id.as_str()),
+                    ("Type", rel_type.as_str()),
+                    ("Target", rel.target.as_str()),
+                ];
+                empty_element(&name, &attributes)
             };
             if held.is_empty() {
                 let xml: String = added.iter().map(|rel| element(&None, rel)).collect();
@@ -1256,7 +1252,7 @@ impl<'a> Additions<'a> {
                     edit: first,
                     name: relationships_part(source),
                     data: format!(
-                        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{}<Relationships xmlns="{RELATIONSHIPS}">{xml}</Relationships>"#,
+                        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{}<Relationships xmlns="{RELATIONSHIPS_NAMESPACE}">{xml}</Relationships>"#,
                         "\r\n"
                     )
                     .into_bytes(),
@@ -1303,10 +1299,10 @@ impl<'a> Additions<'a> {
         let at = super::at_edit(first);
         let name = self
             .package
-            .part_name(CONTENT_TYPES)
+            .part_name(CONTENT_TYPES_PART)
             .ok_or_else(|| {
                 at(PatchFault::Part {
-                    part: CONTENT_TYPES.to_owned(),
+                    part: CONTENT_TYPES_PART.to_owned(),
                     why: "the package does not hold it".to_owned(),
                 })
             })?
@@ -1338,19 +1334,17 @@ impl<'a> Additions<'a> {
                 continue;
             }
             written.push(extension);
-            let _ = write!(
-                xml,
-                r#"<{default} Extension="{}" ContentType="{kind}"/>"#,
-                escaped(extension)
-            );
+            xml.push_str(&empty_element(
+                &default,
+                &[("Extension", extension), ("ContentType", kind)],
+            ));
         }
         let overriding = qualified(prefix.as_deref(), "Override");
         for (_, part, kind) in &self.overrides {
-            let _ = write!(
-                xml,
-                r#"<{overriding} PartName="{}" ContentType="{kind}"/>"#,
-                escaped(part)
-            );
+            xml.push_str(&empty_element(
+                &overriding,
+                &[("PartName", part), ("ContentType", kind)],
+            ));
         }
         if xml.is_empty() {
             return Ok(());
@@ -1382,11 +1376,6 @@ fn part_fault(name: &str, error: &f_office_xml::Error) -> PatchFault {
         part: name.to_owned(),
         why: error.to_string(),
     }
-}
-
-/// The name `local` with `prefix`, if any.
-fn qualified(prefix: Option<&str>, local: &str) -> String {
-    prefix.map_or_else(|| local.to_owned(), |prefix| format!("{prefix}:{local}"))
 }
 
 /// Whether the part `name` is an XML part by its extension.

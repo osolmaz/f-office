@@ -2,12 +2,12 @@
 //! may end a line with a hyphen under the document's automatic hyphenation.
 //!
 //! A word is a row of letters of one language with no letter, digit, apostrophe or hyphen
-//! that does not break right before or after it. Its points come from the hyphenation data of
-//! its language, less those that leave too few letters before or after them and those inside a
+//! that does not break right before or after it. Its points come from the hyphenation patterns
+//! of its language that the options hold, less those that leave too few letters before or after them and those inside a
 //! ligature. Each point becomes a piece of its own, a glyph of [`AUTOMATIC_HYPHEN`] with the
 //! hyphen of its run, which takes no room unless a line ends there.
 
-use f_office_hyphenate::Language;
+use f_office_hyphenate::{HyphenationPatterns, Language};
 
 use crate::lines::Piece;
 use crate::styles::Capitals;
@@ -41,7 +41,7 @@ pub(in crate::layout) struct WordRules {
 pub(in crate::layout) fn with_points(
     pieces: Vec<Piece>,
     offset: usize,
-    runs: &[HyphenRun],
+    (runs, patterns): (&[HyphenRun], &HyphenationPatterns),
     rules: WordRules,
 ) -> Vec<Piece> {
     if runs.is_empty() {
@@ -67,7 +67,7 @@ pub(in crate::layout) fn with_points(
         }
         let word = pieces.get(i..end).unwrap_or_default();
         let points = if stands_alone(before) && stands_alone(pieces.get(end)) {
-            word_points(word, run.language, rules)
+            word_points(word, (patterns, run.language), rules)
         } else {
             Vec::new()
         };
@@ -89,9 +89,13 @@ pub(in crate::layout) fn with_points(
     out
 }
 
-/// The points of a word of letter glyphs in `language` that `rules` keep, as the numbers of
-/// letters before them.
-fn word_points(word: &[Piece], language: Language, rules: WordRules) -> Vec<usize> {
+/// The points of a word of letter glyphs in `language` that `patterns` give and `rules` keep,
+/// as the numbers of letters before them.
+fn word_points(
+    word: &[Piece],
+    (patterns, language): (&HyphenationPatterns, Language),
+    rules: WordRules,
+) -> Vec<usize> {
     let letters: Vec<&Glyph> = word
         .iter()
         .filter_map(|piece| match piece {
@@ -105,7 +109,8 @@ fn word_points(word: &[Piece], language: Language, rules: WordRules) -> Vec<usiz
     }
     let (before, after) = rules.least;
     let count = letters.len();
-    f_office_hyphenate::points(language, &text)
+    patterns
+        .points(language, &text)
         .into_iter()
         .filter(|&point| point >= before && point + after <= count)
         .filter(|&point| letters.get(point).is_some_and(|glyph| !glyph.part))
@@ -130,6 +135,7 @@ mod tests {
     use crate::lines::Piece;
     use crate::styles::Capitals;
     use crate::text::{AUTOMATIC_HYPHEN, FaceIndex, Glyph};
+    use f_office_hyphenate::HyphenationPatterns;
     use f_office_hyphenate::Language;
 
     fn glyph(ch: char) -> Glyph {
@@ -168,11 +174,13 @@ mod tests {
     #[test]
     fn puts_a_point_where_the_data_and_the_least_letters_allow() {
         let text = "the representatives";
-        let points: Vec<usize> = f_office_hyphenate::points(Language::English, "representatives")
+        let patterns = HyphenationPatterns::embedded();
+        let points: Vec<usize> = patterns
+            .points(Language::English, "representatives")
             .into_iter()
             .filter(|&p| p >= 2 && p + 3 <= 15)
             .collect();
-        let out = with_points(pieces(text), 0, &[run(0, 19)], MODE_15);
+        let out = with_points(pieces(text), 0, (&[run(0, 19)], &patterns), MODE_15);
         assert!(out.len() > 19);
         assert_eq!(out.len(), 19 + points.len());
         assert_eq!(shown(&out).replace('=', ""), text);
@@ -181,23 +189,29 @@ mod tests {
             capitals: Capitals::Kept,
             ..MODE_15
         };
-        let out = with_points(pieces("REPRESENTATIVES"), 0, &[run(0, 15)], caps);
+        let out = with_points(
+            pieces("REPRESENTATIVES"),
+            0,
+            (&[run(0, 15)], &patterns),
+            caps,
+        );
         assert_eq!(out.len(), 15);
     }
 
     #[test]
     fn leaves_words_outside_the_runs_and_words_joined_to_other_text_whole() {
+        let patterns = HyphenationPatterns::embedded();
         let text = "representatives representatives";
         // Only the second word lies in a run, which starts after the offset of a label.
         let mut all = pieces("1.");
         all.extend(pieces(text));
-        let out = with_points(all, 2, &[run(16, 31)], MODE_15);
+        let out = with_points(all, 2, (&[run(16, 31)], &patterns), MODE_15);
         let shown = shown(&out);
         assert!(!shown.get(..18).unwrap().contains('='), "{shown}");
         assert!(shown.get(18..).unwrap().contains('='), "{shown}");
         // A digit or an apostrophe next to a word keeps it whole.
         for text in ["representatives1", "representatives'"] {
-            let out = with_points(pieces(text), 0, &[run(0, 16)], MODE_15);
+            let out = with_points(pieces(text), 0, (&[run(0, 16)], &patterns), MODE_15);
             assert_eq!(out.len(), 16, "{text}");
         }
     }

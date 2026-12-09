@@ -2058,6 +2058,106 @@ fn fitted_cells_emit_no_unsupported_warning() {
     assert_eq!(run_feature_warnings(&unfitted, "", ""), vec![]);
 }
 
+/// The warnings of missing hyphenation patterns of a document with the settings `settings`,
+/// laid out with `options`.
+fn pattern_warnings(settings: &str, options: &Options) -> Vec<(Warning, u32)> {
+    let body = format!("<w:p><w:r><w:t>{TEXT}</w:t></w:r></w:p>");
+    let bytes = testing::docx(&body)
+        .plain_styles()
+        .word_part("s1", "settings", "settings.xml", "settings", settings)
+        .zip()
+        .unwrap();
+    let package = Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    crate::layout(
+        &package,
+        (&Named(&["Times New Roman"]), &crate::ArtPictures::new()),
+        options,
+    )
+    .unwrap()
+    .warnings
+    .into_iter()
+    .filter(|(warning, _)| matches!(warning, Warning::HyphenationPatternsMissing { .. }))
+    .collect()
+}
+
+#[test]
+fn warns_of_each_language_that_the_target_hyphenates_without_its_patterns() {
+    use crate::quirks::AutomaticHyphenation;
+    use f_office_hyphenate::{HyphenationPatterns, Language};
+    let mut german = HyphenationPatterns::empty();
+    assert_eq!(
+        german.load(Language::German, "\\patterns{\n1ge\n}\n"),
+        Ok(true)
+    );
+    let mut seen = Vec::new();
+    for target in crate::Target::all() {
+        let options = |proofing: Option<&str>, patterns: &HyphenationPatterns| {
+            let mut configuration = crate::Configuration::of(target);
+            configuration.proofing_languages = proofing.map(|tag| [tag.to_owned()].into());
+            Options {
+                configuration,
+                hyphenation_patterns: patterns.clone(),
+                ..Options::base()
+            }
+        };
+        let empty = HyphenationPatterns::empty();
+        let profile = options(None, &empty).profile().unwrap();
+        let (quirks, _, _, _) = crate::quirks_and_device(&profile).unwrap();
+        seen.push(quirks.automatic_hyphenation);
+        // One warning in the settings part for each language that the target hyphenates.
+        let missing = |languages: &[Language]| -> Vec<(Warning, u32)> {
+            match quirks.automatic_hyphenation {
+                AutomaticHyphenation::Off => vec![],
+                AutomaticHyphenation::EnglishFrenchSpanish => languages
+                    .iter()
+                    .map(|&language| {
+                        let part = Name::new("word/settings.xml");
+                        (Warning::HyphenationPatternsMissing { part, language }, 1)
+                    })
+                    .collect(),
+            }
+        };
+        let asked = "<w:autoHyphenation/>";
+        let cases = [
+            (
+                asked,
+                options(None, &empty),
+                missing(&[Language::English, Language::French, Language::Spanish]),
+            ),
+            (
+                asked,
+                options(Some("de-DE"), &empty),
+                missing(&[Language::German]),
+            ),
+            (asked, options(Some("de-DE"), &german), vec![]),
+            (
+                asked,
+                options(None, &HyphenationPatterns::embedded()),
+                vec![],
+            ),
+            (
+                r#"<w:autoHyphenation w:val="0"/>"#,
+                options(None, &empty),
+                vec![],
+            ),
+        ];
+        for (settings, options, expected) in cases {
+            assert_eq!(
+                pattern_warnings(settings, &options),
+                expected,
+                "{target:?} {settings} {:?}",
+                options.configuration.proofing_languages
+            );
+        }
+    }
+    // Both kinds of target are among the targets.
+    assert!(seen.contains(&AutomaticHyphenation::Off), "{seen:?}");
+    assert!(
+        seen.contains(&AutomaticHyphenation::EnglishFrenchSpanish),
+        "{seen:?}"
+    );
+}
+
 /// The warnings of features that F-Office does not draw, of a document with the settings
 /// `settings` laid out for `target`.
 fn feature_warnings_with_settings(target: crate::Target, settings: &str) -> Vec<(Warning, u32)> {

@@ -23,11 +23,11 @@ preview-targets = ["f-office/preview-targets"]
 woff2 = ["f-office-fonts/woff2"]
 
 [dependencies]
-f-office = { version = "0.5.2", path = "../f-office", default-features = false, features = ["json"] }
-f-office-fonts = { version = "0.5.2", path = "../f-office-fonts" }
-f-office-paint = { version = "0.5.2", path = "../f-office-paint" }
-f-office-raster = { version = "0.5.2", path = "../f-office-raster" }
-f-office-docs = { version = "0.5.2", path = "../f-office-docs", default-features = false }
+f-office = { version = "0.6.0", path = "../f-office", default-features = false, features = ["json"] }
+f-office-fonts = { version = "0.6.0", path = "../f-office-fonts" }
+f-office-paint = { version = "0.6.0", path = "../f-office-paint" }
+f-office-raster = { version = "0.6.0", path = "../f-office-raster" }
+f-office-docs = { version = "0.6.0", path = "../f-office-docs", default-features = false }
 js-sys = { version = "0.3.107", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

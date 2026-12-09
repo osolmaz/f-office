@@ -233,6 +233,39 @@ enum Script {
     Complex,
     /// East Asian text.
     EastAsian,
+    /// The characters of complex script text that are not letters of a complex script, where
+    /// the face of the letters stands in for a missing font: they take the faces of Latin text,
+    /// with the target's substitute of the family before the font of an East Asian character
+    /// set, as complex script text has it.
+    ComplexOthers,
+}
+
+/// The family of the other characters of the complex script text of a run whose complex script
+/// font is missing, those that are not letters of a complex script, where the letters' face
+/// stands in for that font.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OthersFamily {
+    /// The face of the font's Latin text.
+    Latin,
+    /// A family of its own: for a name of more than `LONGEST_READ_FONT_NAME` UTF-16 code units,
+    /// whose entry Word does not read, the fallback of a missing font without an entry; in a list
+    /// label whose font's entry has a font signature without the code page 1252, Times New Roman.
+    Named(FamilyName),
+    /// The letters' face, where the font's entry has a font signature that names the code page of
+    /// the script of the run's bidi language, outside a list label whose entry lacks the code page
+    /// 1252. The line's fit still counts them with the face of the font's Latin text.
+    Letters,
+}
+
+/// The face of the other characters of the complex script text of a run whose complex script
+/// font is missing, those that are not letters of a complex script, where it differs from the
+/// letters' face ([`Shaper::complex_others_face`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OthersFace {
+    /// They take this face.
+    Drawn(FaceIndex),
+    /// They keep the letters' face, and the line's fit counts their advances in this face.
+    Fitted(FaceIndex),
 }
 
 /// The Arabic tatweel, the joining stroke that a kashida draws.
@@ -346,10 +379,11 @@ use decisions::Invisible;
 pub(crate) use decisions::StandInLines;
 pub use decisions::{ShaperSettings, SingleLine};
 pub(crate) use face::{
-    BackgroundSource, BalanceWidth, ColorEmojiMode, GapIsland, NoBreakSpaceWidth, RunBorder,
-    RunBorderIndex, SeaLineBreak, ShapedBreak, TrailingItalic,
+    BackgroundSource, BalanceWidth, ColorEmojiMode, GapIsland, GlyphSource, NoBreakSpaceWidth,
+    RunBorder, RunBorderIndex, SeaLineBreak, ShapedBreak, TrailingItalic,
 };
 pub(crate) use script::complex_script as is_complex_script;
+pub(crate) use substitute::PanoseClass;
 
 /// Whether `glyph` is a variation selector's, which the shaper writes only for one that opens
 /// its run where the target joins a selector to the character before it: the face's missing
@@ -391,6 +425,11 @@ struct RunFaces {
     small_other: Option<FaceIndex>,
     /// The complex script face.
     complex: Option<FaceIndex>,
+    /// The face of the characters of the complex script slot that are not letters of a complex
+    /// script, where the target draws them, or fits them on their line, in another face than the
+    /// letters because the run's complex script font is missing
+    /// ([`Shaper::complex_others_face`]); `None` when they take the complex script face for both.
+    complex_others: Option<OthersFace>,
     /// The East Asian face.
     east_asian: Option<FaceIndex>,
     /// The face of the digits of a run with `w:rtl`: the ASCII font with the complex script
@@ -441,6 +480,19 @@ impl RunFaces {
             FaceSlot::SmallOther => self.small_other,
             FaceSlot::Complex => self.complex,
             FaceSlot::EastAsian => self.east_asian,
+        }
+    }
+
+    /// The face of the character `ch` of a slot: the slot's face, or for a character of the
+    /// complex script slot that is not a letter of a complex script, the face of those
+    /// characters where it differs.
+    fn of(&self, slot: FaceSlot, ch: char) -> Option<FaceIndex> {
+        match slot {
+            FaceSlot::Complex if !complex_script(ch) => match self.complex_others {
+                Some(OthersFace::Drawn(face)) => Some(face),
+                Some(OthersFace::Fitted(_)) | None => self.complex,
+            },
+            _ => self.get(slot),
         }
     }
 }
@@ -709,13 +761,19 @@ const fn cluster_break_role(index: usize, has_break: bool) -> ShapedBreak {
     }
 }
 
-/// Sorted inner byte offsets where a Southeast Asian stretch may break across lines, using the
-/// ICU4X LSTM line segmenter exclusively when `script.needs_dictionary_breaks()` is enabled.
-#[cfg(feature = "sea-line-break")]
+/// Sorted inner byte offsets where a Southeast Asian stretch of `script` may break across lines:
+/// the word ends of [`dictionary_breaks`] when the script needs them and `enabled` allows it,
+/// and none otherwise.
 fn sea_line_breaks(script: ShapedScript, enabled: SeaLineBreak, text: &str) -> Vec<usize> {
     if !script.needs_dictionary_breaks() || !enabled.allows(script) {
         return Vec::new();
     }
+    dictionary_breaks(text)
+}
+
+/// Sorted inner byte offsets of the word ends that the ICU4X LSTM line segmenter finds in `text`.
+#[cfg(feature = "sea-line-break")]
+fn dictionary_breaks(text: &str) -> Vec<usize> {
     let segmenter =
         icu_segmenter::LineSegmenter::new_lstm(icu_segmenter::options::LineBreakOptions::default());
     segmenter
@@ -724,9 +782,9 @@ fn sea_line_breaks(script: ShapedScript, enabled: SeaLineBreak, text: &str) -> V
         .collect()
 }
 
-/// Stub returning no dictionary breaks when built without the `sea-line-break` feature.
+/// No word ends: a build without the `sea-line-break` feature has no segmenter.
 #[cfg(not(feature = "sea-line-break"))]
-const fn sea_line_breaks(_script: ShapedScript, _enabled: SeaLineBreak, _text: &str) -> Vec<usize> {
+const fn dictionary_breaks(_text: &str) -> Vec<usize> {
     Vec::new()
 }
 
@@ -1390,7 +1448,7 @@ impl<'a> Shaper<'a> {
     pub(crate) fn draws_text_effects(&self, props: &RunProps) -> (bool, bool, bool, bool) {
         let effects = self.settings.drawn_text_effects(
             props,
-            outline(props),
+            outline(props, &self.settings),
             Length::ZERO,
             (Length::ZERO, Length::ZERO, Length::ZERO),
         );
@@ -1673,6 +1731,90 @@ impl<'a> Shaper<'a> {
         Some(face)
     }
 
+    /// The face of the other characters of the complex script text of a run whose complex script
+    /// face is `letters`, those that are not letters of a complex script, where that face stands
+    /// in for the run's complex script font, which is missing; `None` where they keep the
+    /// letters' face for both their drawing and the line's fit. They take the face of the
+    /// missing font's Latin text, its font table alternate, the font of an East Asian character
+    /// set that its entry names or the fallback of a missing font, with the target's substitute
+    /// of the family first, and with three exceptions ([`OthersFamily`]); where they keep the
+    /// letters' face by the third, the line's fit counts them in that face of the Latin text.
+    fn complex_others_face(&mut self, props: &RunProps, letters: FaceIndex) -> Option<OthersFace> {
+        if !self.faces().get(letters).is_some_and(|f| f.standing.font) {
+            return None;
+        }
+        let complex = props.complex_script();
+        let family = self.complex_others_family(&complex);
+        let face = match &family {
+            OthersFamily::Named(family) => {
+                let font = Some(FontRef::Name(family.as_str().to_owned()));
+                let props = RunProps {
+                    font_ascii: font.clone(),
+                    font_hansi: font,
+                    ..complex
+                };
+                self.face_at(&props, true, false, Script::ComplexOthers)?
+            }
+            OthersFamily::Latin | OthersFamily::Letters => {
+                self.face_at(&complex, true, false, Script::ComplexOthers)?
+            }
+        };
+        let font = |face: FaceIndex| self.faces().get(face).map(|f| f.font);
+        (font(face) != font(letters)).then_some(if family == OthersFamily::Letters {
+            OthersFace::Fitted(face)
+        } else {
+            OthersFace::Drawn(face)
+        })
+    }
+
+    /// Gives each glyph of `glyphs`, the glyphs of a run whose faces are `faces`, that is an other
+    /// character of its complex script text and keeps the letters' face where the line's fit
+    /// counts it in another face ([`OthersFace::Fitted`]), the difference of its advance in that
+    /// face and in its own ([`Glyph::fit_difference`]). `all_complex` says whether every
+    /// character of the run takes the complex script slot.
+    fn count_fit_differences(&self, faces: &RunFaces, all_complex: bool, glyphs: &mut [Glyph]) {
+        let (Some(OthersFace::Fitted(fitted)), Some(letters)) =
+            (faces.complex_others, faces.complex)
+        else {
+            return;
+        };
+        for glyph in glyphs.iter_mut().filter(|g| {
+            !g.part
+                && g.face == letters
+                && !complex_script(g.ch)
+                && face_slot(g.ch, false, (all_complex, faces.hinted)) == FaceSlot::Complex
+        }) {
+            if let (Some(fit), Some(own)) =
+                (self.glyph(fitted, glyph.ch), self.glyph(letters, glyph.ch))
+            {
+                glyph.fit_difference = fit.advance - own.advance;
+            }
+        }
+    }
+
+    /// The family of the other characters of the complex script text of a run whose complex
+    /// script properties are `complex`, and whose font is missing.
+    fn complex_others_family(&self, complex: &RunProps) -> OthersFamily {
+        let Some(name) = self.asked_family(font_slot(complex, true), complex) else {
+            return OthersFamily::Latin;
+        };
+        let family = FamilyName::new(name);
+        if family.as_str().encode_utf16().count() > crate::params::LONGEST_READ_FONT_NAME {
+            let themed = self.theme.latin.minor.is_some();
+            let unread = || (FontEntry::Absent, None, None);
+            OthersFamily::Named(self.settings.missing_font_fallback(themed, &family, unread))
+        } else if self.label && self.table.names_no_latin_code_page(&family) {
+            OthersFamily::Named(LAST_RESORT)
+        } else if complex
+            .bidi_code_page_bit()
+            .is_some_and(|bit| self.table.names_code_page(&family, bit))
+        {
+            OthersFamily::Letters
+        } else {
+            OthersFamily::Latin
+        }
+    }
+
     /// The face `face` as an upright face that stands in for an italic one, which the target
     /// slants as it slants the face of a family without an italic face.
     fn slanted(&mut self, face: FaceIndex) -> FaceIndex {
@@ -1756,7 +1898,20 @@ impl<'a> Shaper<'a> {
         script: Script,
     ) -> Option<FaceIndex> {
         let slot = font_slot(props, ascii);
-        let (mut chosen, origin) = self.find_noted(slot, props, script)?;
+        let found = self.find_noted(slot, props, script)?;
+        Some(self.face_of_chosen(props, (ascii, small), script, found))
+    }
+
+    /// Returns the face of a run for text of `script` with the caller's face `chosen`, which
+    /// came from `origin`, at 4/5 of its size for small capitals.
+    fn face_of_chosen(
+        &mut self,
+        props: &RunProps,
+        (ascii, small): (bool, bool),
+        script: Script,
+        (mut chosen, origin): (ChosenFace, FaceOrigin),
+    ) -> FaceIndex {
+        let slot = font_slot(props, ascii);
         self.note_face(slot, props, (&chosen, origin));
         // A font made for East Asian text gives the lines of its East Asian and Latin text
         // more room, and not those of its complex script text.
@@ -1851,7 +2006,7 @@ impl<'a> Shaper<'a> {
             },
         };
         self.apply_face_effects(&mut face, props);
-        Some(self.intern(&face))
+        self.intern(&face)
     }
 
     /// Resolves and interns the inline character border state of `props` for a [`Face`].
@@ -1875,7 +2030,7 @@ impl<'a> Shaper<'a> {
     fn apply_face_effects(&mut self, face: &mut Face, props: &RunProps) {
         let line_metrics = (face.ascent(), face.descent(), face.line_size);
         let (color, mut text_fill) = self.resolve_text_fill(props);
-        let mut drawn_outline = outline(props);
+        let mut drawn_outline = outline(props, &self.settings);
         let effects =
             self.settings
                 .drawn_text_effects(props, drawn_outline, face.size, line_metrics);
@@ -1992,12 +2147,20 @@ impl<'a> Shaper<'a> {
                 || !self.is_math_font_slot(font_slot(props, false), props)))
         .then(|| self.face(&Self::math_font_props(props), true))
         .flatten();
+        let complex_face = complex.then(|| self.complex_face(props)).flatten();
+        let complex_others = complex_face
+            .filter(|_| text.chars().any(|ch| !complex_script(ch)))
+            .and_then(|letters| {
+                let settings = self.settings;
+                settings.missing_complex_others(|| self.complex_others_face(props, letters))
+            });
         RunFaces {
             ascii: self.face(props, true),
             other: self.face(props, false),
             small_ascii: small(self, true),
             small_other: small(self, false),
-            complex: complex.then(|| self.complex_face(props)).flatten(),
+            complex: complex_face,
+            complex_others,
             east_asian: east_asian
                 .then(|| self.face_at(&props.east_asian(), true, false, Script::EastAsian))
                 .flatten(),
@@ -2149,6 +2312,11 @@ impl<'a> Shaper<'a> {
             }
         }
         format_characters.mark(out);
+        self.count_fit_differences(
+            &faces,
+            all_complex,
+            out.get_mut(start..).unwrap_or_default(),
+        );
         self.finish_run(props, out.get_mut(start..).unwrap_or_default());
     }
 
@@ -2442,7 +2610,7 @@ impl<'a> Shaper<'a> {
             return;
         };
         let slot = face_slot(lead, false, (props.uses_complex_formatting(), faces.hinted));
-        let Some(face) = faces.get(slot) else {
+        let Some(face) = faces.of(slot, lead) else {
             self.note_not_drawn(props, slot);
             return;
         };
@@ -2699,6 +2867,7 @@ impl<'a> Shaper<'a> {
             ea_space_shrink: Length::ZERO,
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
+            fit_difference: Length::ZERO,
             written: self.written_width(f, shaped.glyph),
             part: false,
             label: false,
@@ -2720,6 +2889,7 @@ impl<'a> Shaper<'a> {
             gap_island: face::GapIsland::None,
             symbol_source: None,
             unsticky_ea_face: None,
+            source: face::GlyphSource::Text,
         };
         let glyph_units = self.fonts.advance(f.font, shaped.glyph).unwrap_or(0);
         let advance =
@@ -3371,7 +3541,7 @@ impl<'a> Shaper<'a> {
     /// its slot, without a substitute face, with that glyph's advance.
     fn selector_glyph(&mut self, faces: &RunFaces, ch: char, props: &RunProps) -> Option<Glyph> {
         let slot = face_slot(ch, false, (props.uses_complex_formatting(), faces.hinted));
-        let Some(face) = faces.get(slot) else {
+        let Some(face) = faces.of(slot, ch) else {
             self.note_not_drawn(props, slot);
             return None;
         };
@@ -3405,7 +3575,7 @@ impl<'a> Shaper<'a> {
             }
         };
         let slot = face_slot(ch, small, (all_complex, faces.hinted));
-        let Some(face) = faces.get(slot) else {
+        let Some(face) = faces.of(slot, ch) else {
             clear_sticky(self);
             self.note_not_drawn(props, slot);
             return (None, None);
@@ -3442,13 +3612,15 @@ impl<'a> Shaper<'a> {
                 (!self.keeps_east_asian(face))
                     .then(|| {
                         let mut missed = Vec::new();
-                        let found = self.substitute_face(
-                            &substitute::EAST_ASIAN_SUBSTITUTE,
-                            slot,
-                            props,
-                            ch,
-                            &mut missed,
-                        );
+                        let found = self
+                            .substitute_face(
+                                &substitute::EAST_ASIAN_SUBSTITUTE,
+                                slot,
+                                props,
+                                ch,
+                                &mut missed,
+                            )
+                            .or_else(|| self.glyph_stand_in_face(&missed, face, slot, props, ch));
                         if found.is_none() {
                             self.record_faceless(missed);
                         }
@@ -3458,7 +3630,10 @@ impl<'a> Shaper<'a> {
             })
         {
             clear_sticky(self);
-            return (Some(substitute), None);
+            return (
+                Some(self.with_primary_script_rise(face, substitute, props)),
+                None,
+            );
         }
         if self.has_glyph(face, ch) {
             clear_sticky(self);
@@ -3468,14 +3643,54 @@ impl<'a> Shaper<'a> {
             settings.block_substitute(|| self.block_substitute(face, slot, props, ch))
         {
             clear_sticky(self);
-            return (Some(substitute), None);
+            return (
+                Some(self.with_primary_script_rise(face, substitute, props)),
+                None,
+            );
         }
         if slot == FaceSlot::EastAsian {
             let (fallback, unsticky) = self.east_asian_fallback(face, props, ch, update_sticky);
-            return (fallback.or(Some(face)), unsticky);
+            let chosen = fallback
+                .map(|sub| self.with_primary_script_rise(face, sub, props))
+                .or(Some(face));
+            let unsticky = unsticky.map(|sub| self.with_primary_script_rise(face, sub, props));
+            return (chosen, unsticky);
         }
         clear_sticky(self);
         (Some(face), None)
+    }
+
+    /// Applies the primary slot face's superscript or subscript vertical shift (`rise`) to a
+    /// fallback or substitute face while keeping the substitute face's own script font size.
+    fn with_primary_script_rise(
+        &mut self,
+        primary: FaceIndex,
+        substitute: FaceIndex,
+        props: &RunProps,
+    ) -> FaceIndex {
+        if props.math_script.is_some()
+            || props.math == Some(true)
+            || !matches!(
+                props.vertical,
+                Some(
+                    crate::props::VerticalAlign::Superscript
+                        | crate::props::VerticalAlign::Subscript
+                )
+            )
+        {
+            return substitute;
+        }
+        let Some(rise) = self.faces().get(primary).map(|f| f.rise) else {
+            return substitute;
+        };
+        let Some(mut face) = self.faces().get(substitute).copied() else {
+            return substitute;
+        };
+        if face.rise == rise {
+            return substitute;
+        }
+        face.rise = rise;
+        self.intern(&face)
     }
 
     /// Whether the glyph of `ch` that the face `drawn` draws sizes its line: an en or em space
@@ -3490,7 +3705,7 @@ impl<'a> Shaper<'a> {
             return LineSizing::ByFace;
         }
         let substituted = faces
-            .get(face_slot(ch, small, (all_complex, faces.hinted)))
+            .of(face_slot(ch, small, (all_complex, faces.hinted)), ch)
             .is_some_and(|own| own != drawn && !self.has_glyph(own, ch));
         if substituted {
             LineSizing::Nothing
@@ -3544,8 +3759,59 @@ impl<'a> Shaper<'a> {
                 return Some(found);
             }
         }
+        if let Some(found) = self.glyph_stand_in_face(&missed, face, slot, props, ch) {
+            return Some(found);
+        }
         self.record_faceless(missed);
         None
+    }
+
+    /// The face of the caller's fonts that draws `ch` of `slot` for the first family of
+    /// `missed`, the target's substitutes for it that the caller has no face of, that the
+    /// target has ([`Fonts::glyph_stand_in`]), with the run's properties of that slot and the
+    /// family's name, so that the warnings name the family that it stands in for. `face` is the
+    /// face that lacks the character, whose PANOSE class the stand-in takes first.
+    fn glyph_stand_in_face(
+        &mut self,
+        missed: &[String],
+        face: FaceIndex,
+        slot: FaceSlot,
+        props: &RunProps,
+        ch: char,
+    ) -> Option<FaceIndex> {
+        let like = self
+            .faces()
+            .get(face)
+            .and_then(|f| self.fonts.classification(f.font));
+        let (base, script) = match slot {
+            FaceSlot::Complex => (props.complex_script(), Script::Complex),
+            FaceSlot::EastAsian => (props.east_asian(), Script::Latin),
+            _ => (props.clone(), Script::Latin),
+        };
+        let style = (base.bold.unwrap_or(false), base.italic.unwrap_or(false));
+        let (family, chosen) = missed.iter().find_map(|name| {
+            let chosen = self.fonts.glyph_stand_in(
+                &FamilyName::new(name),
+                ch,
+                (like, slot == FaceSlot::EastAsian),
+                style,
+            )?;
+            Some((name.clone(), chosen))
+        })?;
+        let named = Some(FontRef::Name(family));
+        let other = RunProps {
+            font_ascii: named.clone(),
+            font_hansi: named,
+            font_cs: None,
+            ..base
+        };
+        let small = matches!(slot, FaceSlot::SmallAscii | FaceSlot::SmallOther);
+        Some(self.face_of_chosen(
+            &other,
+            (true, small),
+            script,
+            (chosen, FaceOrigin::Fallback),
+        ))
     }
 
     /// The face of the family `family` for `ch` of `slot`, with the run's properties of that
@@ -3691,6 +3957,11 @@ impl<'a> Shaper<'a> {
             if update_sticky {
                 self.sticky_ea_fallback = None;
             }
+            if let Some(found) =
+                self.glyph_stand_in_face(&missed, primary, FaceSlot::EastAsian, props, ch)
+            {
+                return (Some(found), None);
+            }
             self.record_faceless(missed);
             return (None, None);
         };
@@ -3744,6 +4015,7 @@ impl<'a> Shaper<'a> {
             ea_space_shrink: Length::ZERO,
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
+            fit_difference: Length::ZERO,
             written,
             part: false,
             label: false,
@@ -3765,6 +4037,7 @@ impl<'a> Shaper<'a> {
             gap_island: face::GapIsland::None,
             symbol_source: None,
             unsticky_ea_face: None,
+            source: face::GlyphSource::Text,
         })
     }
 
@@ -4293,6 +4566,70 @@ impl<'a> Shaper<'a> {
             .then(|| ea.metrics.layout_units_per_em().max(1))
     }
 
+    /// Scaled character-em width of `props` for `<w:ind>` `*Chars` attributes: scales `font_size`
+    /// by `w:w` through `average_width_scale` on the resolved East Asian ideograph
+    /// face (falling back when the named `w:eastAsia` font lacks CJK ideographs), then adds one
+    /// unscaled font unit (`font_size / units_per_em`) under `SyntheticBoldWidth::CountsAFontUnit`
+    /// whenever that face is synthetically bolded.
+    pub(crate) fn char_indent_face_width(&self, props: &RunProps, font_size: Length) -> Length {
+        const CJK_SAMPLE: char = '\u{4E00}';
+        let bold = props.bold.unwrap_or(false);
+        let italic = props.italic.unwrap_or(false);
+        let chosen = self
+            .find(props.font_east_asia.as_deref(), props, Script::EastAsian)
+            .map(|(face, _)| face)
+            .filter(|face| self.fonts.glyph(face.font, CJK_SAMPLE).is_some())
+            .or_else(|| {
+                EAST_ASIAN_GLYPH_FALLBACK.iter().find_map(|name| {
+                    let face = self.fonts.face(&FamilyName::new(*name), bold, italic)?;
+                    self.fonts
+                        .glyph(face.font, CJK_SAMPLE)
+                        .is_some()
+                        .then_some(face)
+                })
+            });
+        let scaled = match props
+            .scale
+            .filter(|&percent| percent > 0 && percent != f_office_units::scale::PERCENT)
+        {
+            Some(percent) => {
+                if let Some((n_des, avg)) = chosen.and_then(|face| {
+                    self.settings
+                        .average_width_scale(Some(percent), i64::from(face.metrics.average_width))
+                }) {
+                    let units = f_office_units::div_round_i128(
+                        i128::from(font_size.units()) * i128::from(n_des),
+                        i128::from(avg),
+                    );
+                    Length::from_units(i64::try_from(units).unwrap_or(i64::MAX))
+                } else {
+                    let units = f_office_units::div_round_i128(
+                        i128::from(font_size.units()) * i128::from(percent),
+                        i128::from(f_office_units::scale::PERCENT),
+                    );
+                    Length::from_units(i64::try_from(units).unwrap_or(i64::MAX))
+                }
+            }
+            None => font_size,
+        };
+        let bold_extra = if bold
+            && self
+                .settings
+                .bold_counted_unit(font_size.units(), 1)
+                .is_some()
+        {
+            chosen
+                .filter(|face| face.synthetic_bold)
+                .map_or(Length::ZERO, |face| {
+                    let upm = i64::from(face.metrics.layout_units_per_em().max(1));
+                    Length::from_units(f_office_units::div_round(font_size.units(), upm))
+                })
+        } else {
+            Length::ZERO
+        };
+        scaled + bold_extra
+    }
+
     /// Whether a run's resolved `w:eastAsia` / `w:eastAsiaTheme` font is a concrete East Asian
     /// font (not unset, not an East Asian theme slot without a configured East Asian language,
     /// and not a non-East-Asian family).
@@ -4478,7 +4815,7 @@ impl<'a> Shaper<'a> {
         let of_script = match script {
             Script::EastAsian => [charset, Some(MISSING_EAST_ASIAN)],
             Script::Complex => [family.map(complex), None],
-            Script::Latin => [charset, None],
+            Script::Latin | Script::ComplexOthers => [charset, None],
         };
         // Where the target draws a suffixed font name, such as Times New Roman CYR, with the
         // family before the suffix, that family stands for it.
@@ -4487,11 +4824,12 @@ impl<'a> Shaper<'a> {
             .map(|(base, _)| FamilyName::new(base));
         let own = family.map(|f| FaceSource::Own(Cow::Borrowed(f)));
         // The target's substitute of a family comes before the fallback of complex script
-        // text, which it overrides whatever the font table says, and after the fallbacks of
-        // the other scripts.
+        // text, which it overrides whatever the font table says, and before the font of an
+        // East Asian character set for the other characters of that text; it comes after the
+        // fallbacks of the other scripts.
         let substitute = family.map(|f| FaceSource::FamilySubstitute(Cow::Borrowed(f)));
         let (substitute_first, substitute_last) = match script {
-            Script::Complex => (substitute, None),
+            Script::Complex | Script::ComplexOthers => (substitute, None),
             Script::EastAsian | Script::Latin => (None, substitute),
         };
         own.into_iter()

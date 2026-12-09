@@ -179,7 +179,7 @@ impl Session {
     }
 
     fn session_options(&self, target: Option<&str>) -> Result<f_office::Options, Error> {
-        let mut opts = options(target)?;
+        let mut opts = self.renderer.with_patterns(&options(target)?);
         opts.markup_mode = self.markup_mode;
         Ok(opts)
     }

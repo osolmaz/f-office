@@ -384,8 +384,11 @@ pub struct ColumnChart {
     pub room: PixelLength,
     /// The floor, left side wall, and back wall surfaces (`[floor, side_wall, back_wall]`).
     pub walls: [WallSurface; 3],
-    /// The gridlines on the walls.
+    /// The horizontal value gridlines on the left side wall and back wall.
     pub gridlines: Vec<WallLine>,
+    /// The vertical value gridlines on the floor and back wall (for horizontal 3-D bars), where
+    /// each [`WallLine::height`] holds the distance across the floor from the left edge.
+    pub vertical_gridlines: Vec<WallLine>,
     /// The columns, in the order in which they are drawn, each over those before it.
     pub columns: Vec<Column>,
 }
@@ -429,6 +432,7 @@ impl ColumnChart {
             room,
             walls: [WallSurface::new(None, None); 3],
             gridlines: Vec::new(),
+            vertical_gridlines: Vec::new(),
             columns: Vec::new(),
         }
     }

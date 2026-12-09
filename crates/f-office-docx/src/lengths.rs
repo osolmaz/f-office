@@ -43,13 +43,14 @@ impl PartReader<'_> {
     }
 
     /// A run's font size of `half_points`, at most [`MAX_FONT_SIZE`]: a larger size reads as
-    /// the limit, with the warning `limit-reached`. A size of 0 or below stays, and the run's
-    /// look takes Word's default size for it. The rule of every reader of a run's size.
+    /// the limit, with the warning `limit-reached`. A size of 0 reads as the target reads it
+    /// ([`crate::reader::settings::FontSizes`]); a size of 0 that stays, and one below 0, give
+    /// the run Word's default size in its look. The rule of every reader of a run's size.
     pub(crate) fn bounded_font_size(&mut self, half_points: i64) -> i64 {
         if half_points > MAX_FONT_SIZE {
             self.limit_reached(Limit::FontSize);
         }
-        half_points.min(MAX_FONT_SIZE)
+        self.font_sizes().size(half_points.min(MAX_FONT_SIZE))
     }
 
     /// The multiple `n` of automatic line spacing, in 240ths of a line, between the negative of

@@ -84,6 +84,16 @@ pub struct Environment {
     pub color_override: Option<bool>,
 }
 
+/// The stack of each thread that does the work of a document: the command's own thread, and the
+/// threads of `foffice mcp` and `foffice serve`. The layout's stack grows with the nesting of
+/// the document: on Linux, 60 nested tables need from 2 to 2.25 MiB in a release build, and
+/// 83 nested tables, the deepest nesting that the reader takes, from 2.75 to 3 MiB in a release
+/// build and from 3 to 4 MiB in a debug build. A main thread has 8 MiB on Linux and 1 MiB on
+/// Windows, and a thread of a Tokio runtime 2 MiB, so each of these threads takes this stack
+/// instead, the same on every platform and in every front end, four times the deepest need. A
+/// thread reserves it and uses only the pages that the work touches.
+pub const WORK_STACK: usize = 16 << 20;
+
 /// The environment variables that show that an agent runs the command.
 pub const AGENT_VARIABLES: [&str; 9] = [
     "CLAUDECODE",

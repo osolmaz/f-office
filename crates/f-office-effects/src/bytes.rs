@@ -142,12 +142,8 @@ fn write_columns(chart: &ColumnChart, out: &mut Vec<u8>) {
     for wall in chart.walls {
         write_wall(wall, out);
     }
-    out.extend(count(chart.gridlines.len()));
-    for line in &chart.gridlines {
-        out.extend(line.height.0.to_le_bytes());
-        out.extend(line.width.0.to_le_bytes());
-        out.extend(line.color);
-    }
+    write_wall_lines(&chart.gridlines, out);
+    write_wall_lines(&chart.vertical_gridlines, out);
     out.extend(count(chart.columns.len()));
     for column in &chart.columns {
         for length in [
@@ -163,6 +159,16 @@ fn write_columns(chart: &ColumnChart, out: &mut Vec<u8>) {
         for color in column.colors {
             out.extend(color);
         }
+    }
+}
+
+/// Appends a length-prefixed sequence of 3-D wall gridlines to `out`.
+fn write_wall_lines(lines: &[WallLine], out: &mut Vec<u8>) {
+    out.extend(count(lines.len()));
+    for line in lines {
+        out.extend(line.height.0.to_le_bytes());
+        out.extend(line.width.0.to_le_bytes());
+        out.extend(line.color);
     }
 }
 
@@ -589,15 +595,8 @@ fn read_columns(input: &mut Input) -> Option<ColumnChart> {
         (margin?, room?),
     );
     chart.walls = [read_wall(input)?, read_wall(input)?, read_wall(input)?];
-    chart.gridlines = (0..input.u32()?)
-        .map(|_| {
-            Some(WallLine::new(
-                PixelLength(input.i64()?),
-                PixelLength(input.i64()?),
-                input.take::<3>()?,
-            ))
-        })
-        .collect::<Option<_>>()?;
+    chart.gridlines = read_wall_lines(input)?;
+    chart.vertical_gridlines = read_wall_lines(input)?;
     chart.columns = (0..input.u32()?)
         .map(|_| {
             let [left, right, bottom, height, front, back] =
@@ -609,6 +608,19 @@ fn read_columns(input: &mut Input) -> Option<ColumnChart> {
         })
         .collect::<Option<_>>()?;
     Some(chart)
+}
+
+/// Reads a length-prefixed sequence of 3-D wall gridlines from `input`.
+fn read_wall_lines(input: &mut Input) -> Option<Vec<WallLine>> {
+    (0..input.u32()?)
+        .map(|_| {
+            Some(WallLine::new(
+                PixelLength(input.i64()?),
+                PixelLength(input.i64()?),
+                input.take::<3>()?,
+            ))
+        })
+        .collect()
 }
 
 /// The values of a reflection from `input`.

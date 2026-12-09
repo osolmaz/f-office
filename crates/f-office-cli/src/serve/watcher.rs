@@ -49,7 +49,7 @@ async fn poll_open_docs(pool: &DocPool, stamps: &mut HashMap<String, FileStamp>)
     let docs = pool.tracked_open_docs();
     stamps.retain(|id, _| docs.iter().any(|(d, _, _)| d == id));
 
-    for (doc_id, path, _rev) in docs {
+    for (doc_id, path, write_lock) in docs {
         let Some(current) = read_stamp(&path) else {
             continue;
         };
@@ -61,6 +61,11 @@ async fn poll_open_docs(pool: &DocPool, stamps: &mut HashMap<String, FileStamp>)
         };
         if changed {
             stamps.insert(doc_id.clone(), current);
+            // An undo, a redo, a restore and an agent's edit write the file and reload it while
+            // they hold the document's write lock. Waiting for the lock lets their own reload
+            // take the new bytes first, so the file watcher finds no change instead of
+            // recording their write as an edit on disk, which would also clear the redo history.
+            let _guard = write_lock.lock().await;
             let _ = pool
                 .reload_from_disk(&doc_id, "disk", "Updated on disk", Vec::new())
                 .await;

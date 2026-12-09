@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Seek};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use f_office_xml::Document;
 
 mod check;
+mod compound;
 mod error;
 mod source;
 #[cfg(any(test, feature = "testing"))]
@@ -26,7 +27,7 @@ pub mod testing;
 mod write;
 
 pub use check::{PackageFinding, PackageFindingKind};
-pub use error::{Error, Limit, ZipFault};
+pub use error::{CompoundFile, Error, Limit, ZipFault};
 /// The limits of each XML part, which [`Limits::xml`] holds.
 pub use f_office_xml::Limits as XmlLimits;
 pub use source::RandomAccessRead;
@@ -34,7 +35,17 @@ pub use write::{LayoutFault, PartChange, WriteError, write_new_package, write_pa
 
 use source::{Backing, BackingReader};
 
-const RELATIONSHIPS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+/// The name of the content types part, which gives each part its content type (ECMA-376 Part 2,
+/// 10.1.2).
+pub const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
+
+/// The namespace of the content types part (ECMA-376 Part 2, 10.1.2.2).
+pub const CONTENT_TYPES_NAMESPACE: &str =
+    "http://schemas.openxmlformats.org/package/2006/content-types";
+
+/// The namespace of a relationships part (ECMA-376 Part 2, 9.3).
+pub const RELATIONSHIPS_NAMESPACE: &str =
+    "http://schemas.openxmlformats.org/package/2006/relationships";
 
 /// Limits that protect the reader against hostile packages: those of the ZIP file, and those of
 /// each XML part, which the package keeps for the readers of its parts ([`Package::limits`]).
@@ -251,8 +262,8 @@ impl Package {
 
     /// Indexes the ZIP central directory of `backing` without inflating any entries.
     fn open_backing(backing: Arc<Backing>, limits: &Limits) -> Result<Self, Error> {
-        let mut archive = zip::ZipArchive::new(BackingReader::new(backing))
-            .map_err(|_| Error::Zip(ZipFault::Archive))?;
+        let reader = BackingReader::new(backing);
+        let mut archive = zip::ZipArchive::new(reader.clone()).map_err(|_| unreadable(reader))?;
         if archive.len() > limits.max_entries {
             return Err(Error::Limit(Limit::Entries));
         }
@@ -494,6 +505,28 @@ impl Package {
     }
 }
 
+/// The error of bytes that do not read as a ZIP file, by how they start: an OLE compound file
+/// by what its directory holds, a ZIP file that is cut short or corrupt, or another file.
+fn unreadable(mut reader: BackingReader) -> Error {
+    let mut head = [0; 8];
+    if reader.read_exact(&mut head).is_err() {
+        return Error::Zip(ZipFault::NotZip);
+    }
+    if head == compound::SIGNATURE {
+        let len = reader.seek(std::io::SeekFrom::End(0)).unwrap_or(0);
+        return Error::CompoundFile(compound::kind(&mut reader, len));
+    }
+    let zip_signatures: [&[u8]; 3] = [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"];
+    if zip_signatures
+        .iter()
+        .any(|signature| head.starts_with(signature))
+    {
+        Error::Zip(ZipFault::Archive)
+    } else {
+        Error::Zip(ZipFault::NotZip)
+    }
+}
+
 /// The relationships part `part_name` (`data`) of `source`, parsed within `limits`.
 fn read_relationships(
     part_name: &str,
@@ -505,7 +538,7 @@ fn read_relationships(
     let root = doc.root().map_err(Error::Xml)?;
     let relationships = doc
         .child_elements(root)
-        .filter(|id| doc.is(*id, RELATIONSHIPS_NS, "Relationship"))
+        .filter(|id| doc.is(*id, RELATIONSHIPS_NAMESPACE, "Relationship"))
         .map(|id| {
             let attr = |name| doc.attribute(id, None, name).unwrap_or("").to_owned();
             let external = attr("TargetMode") == "External";
@@ -590,8 +623,8 @@ fn resolve(source: &str, target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Error, Limit, Limits, Package, Relationship, RelationshipsPart, ZipFault, check_entry,
-        relationships_part, resolve,
+        CompoundFile, Error, Limit, Limits, Package, Relationship, RelationshipsPart, ZipFault,
+        check_entry, compound, relationships_part, resolve,
     };
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
@@ -777,7 +810,7 @@ mod tests {
         assert_eq!(pkg.main_document().unwrap_err(), Error::NoMainDocument);
         assert_eq!(
             Package::open(b"not a zip", &Limits::default()).unwrap_err(),
-            Error::Zip(ZipFault::Archive)
+            Error::Zip(ZipFault::NotZip)
         );
         let bad = Package::open(&package(&[("_rels/.rels", "<a>")]), &Limits::default()).unwrap();
         assert!(matches!(bad.main_document(), Err(Error::Xml(_))));
@@ -834,23 +867,50 @@ mod tests {
     }
 
     #[test]
+    fn names_a_zip_file_that_is_cut_short_and_a_compound_file() {
+        let whole = package(&[("a.xml", "<a/>")]);
+        let cut = whole.get(..whole.len() - 64).unwrap();
+        assert_eq!(
+            Package::open(cut, &Limits::default()).unwrap_err(),
+            Error::Zip(ZipFault::Archive)
+        );
+        let mut compound = compound::SIGNATURE.to_vec();
+        compound.resize(4096, 0);
+        assert_eq!(
+            Package::open(&compound, &Limits::default()).unwrap_err(),
+            Error::CompoundFile(CompoundFile::Corrupt)
+        );
+    }
+
+    #[test]
     fn errors_display() {
         let cases = [
+            (Error::Zip(ZipFault::NotZip), "not a ZIP package"),
             (
                 Error::Zip(ZipFault::Archive),
-                "unreadable ZIP package: its central directory does not read",
+                "corrupt ZIP package: its central directory does not read, as when the file is \
+                 cut short",
             ),
             (
                 Error::Zip(ZipFault::Entry),
-                "unreadable ZIP package: an entry of its central directory does not read",
+                "corrupt ZIP package: an entry of its central directory does not read",
             ),
             (
                 Error::Zip(ZipFault::Name),
-                "unreadable ZIP package: the name of an entry does not read",
+                "corrupt ZIP package: the name of an entry does not read",
             ),
             (
                 Error::Zip(ZipFault::Read),
-                "unreadable ZIP package: the data of an entry does not read",
+                "corrupt ZIP package: the data of an entry does not read",
+            ),
+            (
+                Error::CompoundFile(CompoundFile::Encrypted),
+                "the document is encrypted with a password (an OLE compound file that holds the \
+                 encrypted package)",
+            ),
+            (
+                Error::CompoundFile(CompoundFile::Corrupt),
+                "corrupt OLE compound file: its directory does not read",
             ),
             (
                 Error::Limit(Limit::Entries),

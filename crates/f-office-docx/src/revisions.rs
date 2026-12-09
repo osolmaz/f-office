@@ -136,6 +136,33 @@ pub(crate) struct RawRevision {
     pub(crate) row_span: Option<Range<usize>>,
 }
 
+/// The elements of a tracked change: the marks of inserted, deleted and moved content and of
+/// the custom XML ranges of such changes, the records of earlier properties and the marks of
+/// inserted, deleted and merged cells. A main part that holds one is read as one tree, in which
+/// the changes resolve.
+pub(crate) const TRACKED: [&str; 20] = [
+    "ins",
+    "del",
+    "moveFrom",
+    "moveTo",
+    "customXmlInsRangeStart",
+    "customXmlDelRangeStart",
+    "customXmlMoveFromRangeStart",
+    "customXmlMoveToRangeStart",
+    "rPrChange",
+    "pPrChange",
+    "sectPrChange",
+    "tblPrChange",
+    "tblPrExChange",
+    "tblGridChange",
+    "trPrChange",
+    "tcPrChange",
+    "numberingChange",
+    "cellIns",
+    "cellDel",
+    "cellMerge",
+];
+
 /// Property-change elements that represent formatting or structural revision history.
 const FORMAT_CHANGES: [&str; 9] = [
     "pPrChange",
@@ -731,32 +758,127 @@ fn mark_removed(doc: &Document, paragraph: NodeId) -> bool {
             .is_some_and(|ppr| marked(doc, ppr, "rPr", &REMOVED))
 }
 
+/// Whether `node` is paragraph metadata that does not occupy CP 0 in Word's character stream.
+pub(crate) fn is_paragraph_meta(doc: &Document, node: NodeId) -> bool {
+    doc.element(node).is_some_and(|e| {
+        doc.is(node, W, e.name.local)
+            && matches!(
+                e.name.local,
+                "pPr"
+                    | "bookmarkStart"
+                    | "bookmarkEnd"
+                    | "commentRangeStart"
+                    | "commentRangeEnd"
+                    | "proofErr"
+                    | "permStart"
+                    | "permEnd"
+                    | "moveFromRangeStart"
+                    | "moveFromRangeEnd"
+                    | "moveToRangeStart"
+                    | "moveToRangeEnd"
+            )
+    })
+}
+
+/// Finds the first deleted `<w:r>` inside `node` (`w:del` / `w:moveFrom`) that occupies CP 0,
+/// returning `(run_node, include_spacing)` (`false` for `fSpec` special items).
+pub(crate) fn first_deleted_cp_run(doc: &Document, node: NodeId) -> Option<(NodeId, bool)> {
+    for child in doc.child_elements(node) {
+        if doc.is(child, W, "r") {
+            for item in doc.child_elements(child) {
+                let Some(elem) = doc.element(item) else {
+                    continue;
+                };
+                if !doc.is(item, W, elem.name.local) {
+                    return Some((child, false));
+                }
+                if elem.name.local == "rPr" {
+                    continue;
+                }
+                if crate::body::is_run_text(elem.name.local) {
+                    if !doc.text_content(item).is_empty() {
+                        return Some((child, true));
+                    }
+                    continue;
+                }
+                return Some((
+                    child,
+                    matches!(
+                        elem.name.local,
+                        "tab" | "br" | "cr" | "noBreakHyphen" | "softHyphen"
+                    ),
+                ));
+            }
+        } else if let Some(found) = first_deleted_cp_run(doc, child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// The children of `node` that stay, in order, each with whether it is a paragraph whose mark
 /// goes. The children of an unwrapped node take its place. Inside a kept table cell (`in_cell`),
 /// deleted run wrappers (`w:del`/`w:moveFrom` holding `w:r`) are recorded in `autofit_dels` so
 /// Word-faithful table autofit can still measure their column-width contribution while rendering
-/// ignores them.
+/// ignores them. Outside cells, a paragraph's leading deleted run wrapper is recorded in
+/// `indent_dels` so `<w:ind>` `*Chars` indents still resolve CP 0 against its `w:rPr`.
 fn kept_children(
     doc: &Document,
     node: NodeId,
     in_cell: bool,
+    seen_cp: &mut bool,
     out: &mut Vec<(NodeId, bool)>,
     autofit_dels: &mut Vec<NodeId>,
+    indent_dels: &mut Vec<(NodeId, NodeId, bool)>,
 ) {
+    let in_para = doc.is(node, W, "p");
     for &child in doc.children(node) {
         match role(doc, child) {
             Role::Removed => {
-                if in_cell
-                    && REMOVED.iter().any(|name| doc.is(child, W, name))
+                if REMOVED.iter().any(|name| doc.is(child, W, name))
                     && doc.child(child, W, "r").is_some()
                 {
-                    autofit_dels.push(child);
-                    out.push((child, false));
+                    if in_cell {
+                        autofit_dels.push(child);
+                        out.push((child, false));
+                        *seen_cp = true;
+                    } else if in_para
+                        && !*seen_cp
+                        && let Some((del_run, include_spacing)) = first_deleted_cp_run(doc, child)
+                    {
+                        indent_dels.push((child, del_run, include_spacing));
+                        out.push((child, false));
+                        *seen_cp = true;
+                    }
                 }
             }
-            Role::Unwrapped => kept_children(doc, child, in_cell, out, autofit_dels),
-            Role::Kept => out.push((child, mark_removed(doc, child))),
+            Role::Unwrapped => {
+                kept_children(doc, child, in_cell, seen_cp, out, autofit_dels, indent_dels);
+            }
+            Role::Kept => {
+                if in_para && !is_paragraph_meta(doc, child) && doc.element(child).is_some() {
+                    *seen_cp = true;
+                }
+                out.push((child, mark_removed(doc, child)));
+            }
         }
+    }
+}
+
+fn mark_preserved_deletions(
+    doc: &mut Document,
+    autofit_dels: &[NodeId],
+    indent_dels: &[(NodeId, NodeId, bool)],
+) {
+    for &del in autofit_dels {
+        doc.set_attribute(del, Some(crate::ns::NOTE), "autofit_del", "1");
+    }
+    for &(del, del_run, include_spacing) in indent_dels {
+        let mode = if include_spacing { "text" } else { "special" };
+        doc.set_attribute(del, Some(crate::ns::NOTE), "indent_del", mode);
+        let rpr: Vec<NodeId> = doc.child(del_run, W, "rPr").into_iter().collect();
+        doc.set_children(del_run, rpr);
+        doc.set_children(del, vec![del_run]);
     }
 }
 
@@ -770,10 +892,18 @@ fn accept_below(doc: &mut Document, node: NodeId, in_cell: bool) {
     };
     let mut kept = Vec::new();
     let mut autofit_dels = Vec::new();
-    kept_children(doc, node, child_in_cell, &mut kept, &mut autofit_dels);
-    for &del in &autofit_dels {
-        doc.set_attribute(del, Some(crate::ns::NOTE), "autofit_del", "1");
-    }
+    let mut indent_dels = Vec::new();
+    let mut seen_cp = false;
+    kept_children(
+        doc,
+        node,
+        child_in_cell,
+        &mut seen_cp,
+        &mut kept,
+        &mut autofit_dels,
+        &mut indent_dels,
+    );
+    mark_preserved_deletions(doc, &autofit_dels, &indent_dels);
     let marks: Vec<(NodeId, NodeId)> = kept
         .iter()
         .filter_map(|&(child, _)| Some((child, mark_in_deleted_rows(doc, child)?)))
@@ -783,7 +913,7 @@ fn accept_below(doc: &mut Document, node: NodeId, in_cell: bool) {
         .map(|(child, _)| child)
         .chain(marks.iter().map(|(_, p)| p))
     {
-        if autofit_dels.contains(&child) {
+        if autofit_dels.contains(&child) || indent_dels.iter().any(|&(d, _, _)| d == child) {
             continue;
         }
         accept_below(doc, child, child_in_cell);
@@ -822,6 +952,9 @@ fn holds_content(doc: &Document, node: NodeId) -> bool {
     if doc
         .attribute(node, Some(crate::ns::NOTE), "autofit_del")
         .is_some()
+        || doc
+            .attribute(node, Some(crate::ns::NOTE), "indent_del")
+            .is_some()
     {
         return false;
     }

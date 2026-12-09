@@ -65,6 +65,8 @@ pub(crate) fn is_default(doc: &Document, node: NodeId) -> bool {
 #[derive(Clone, Debug, Default)]
 struct Style {
     kind: StyleKind,
+    /// The name (`w:name`), as the part writes it.
+    name: Option<Box<str>>,
     based_on: Option<String>,
     para: ParaProps,
     run: RunProps,
@@ -384,16 +386,17 @@ impl Styles {
             .child(node, W, "tblPr")
             .map_or_default(|t| TableProps::read(reader, t));
         // Word's immutable built-in `Normal Table` style (`sti = 11`, non-custom table style named
-        // "Normal Table" or "Table Normal") always carries 108-twip side margins and 0 indent.
+        // "Normal Table" or "Table Normal") always carries 108-twip side margins, 0 indent, and no
+        // paragraph properties (ignoring any `w:pPr` written by third-party producers).
         let is_custom = doc
             .attribute(node, Some(W), "customStyle")
             .is_some_and(on_off::on_only_for_1_or_true);
-        if kind == StyleKind::Table
+        let is_normal_table = kind == StyleKind::Table
             && !is_custom
             && name.is_some_and(|n| {
                 n.eq_ignore_ascii_case("normal table") || n.eq_ignore_ascii_case("table normal")
-            })
-        {
+            });
+        if is_normal_table {
             let side = Some(params::NORMAL_TABLE_SIDE_MARGIN);
             table.margins.left = side;
             table.margins.right = side;
@@ -401,6 +404,7 @@ impl Styles {
         }
         let style = Style {
             kind,
+            name: name.map(Box::from),
             // `RunProps::read` reads this `w:u` again through the part's reader and keeps the
             // warnings of its value.
             underline_kind: doc
@@ -413,9 +417,12 @@ impl Styles {
                         .unwrap_or(Underline::Single)
                 }),
             based_on,
-            para: doc
-                .child(node, W, "pPr")
-                .map_or_default(|p| ParaProps::read(reader, p)),
+            para: if is_normal_table {
+                ParaProps::default()
+            } else {
+                doc.child(node, W, "pPr")
+                    .map_or_default(|p| ParaProps::read(reader, p))
+            },
             run: doc
                 .child(node, W, "rPr")
                 .map_or_default(|r| RunProps::read(reader, r)),
@@ -519,6 +526,18 @@ impl Styles {
         Length::from_units(half_points * (Length::UNITS_PER_POINT / 2))
     }
 
+    /// The resolved run properties of the default paragraph style (`Normal`) over `docDefaults`.
+    #[must_use]
+    pub(crate) fn default_paragraph_run(&self) -> RunProps {
+        let mut run = self.default_run.clone();
+        let mut style_run = RunProps::default();
+        for style in self.chain(self.default_paragraph_style.as_deref()) {
+            style_run.apply(&style.run);
+        }
+        run.apply_style_layer(&style_run, &self.default_run);
+        run
+    }
+
     /// Makes a paragraph whose `w:pStyle` names no paragraph style of the part take the
     /// default paragraph style, as a target does that refers paragraphs to paragraph styles
     /// only.
@@ -613,6 +632,20 @@ impl Styles {
         let (mut para, _) = self.paragraph(own.style.as_deref(), table);
         para.apply(own);
         para
+    }
+
+    /// The name, as the part writes it, of the style of the ID `id`.
+    pub(crate) fn name_of(&self, id: &str) -> Option<&str> {
+        self.by_id.get(id)?.name.as_deref()
+    }
+
+    /// The name, as the part writes it, of the paragraph style that a paragraph whose
+    /// `w:pStyle` names `id` shows: that style where the part defines it, and else the default
+    /// paragraph style.
+    pub(crate) fn paragraph_style_name(&self, id: Option<&str>) -> Option<&str> {
+        id.filter(|id| self.by_id.contains_key(*id))
+            .or(self.default_paragraph_style.as_deref())
+            .and_then(|id| self.name_of(id))
     }
 
     /// Returns the paragraph properties of a style with a list level's paragraph properties in
@@ -958,6 +991,8 @@ pub struct FontTable {
     /// The complex script that each non-WGL4 entry names for Latin fallback (`w:charset` `B2`/`B1`
     /// or `w:csb0` Arabic/Hebrew without all four European code pages `1250`/`1251`/`1253`/`1254`).
     latin_scripts: HashMap<FamilyName, EntryScript>,
+    /// The code pages of each entry's font signature (`w:csb0`), for the entries that have one.
+    signatures: HashMap<FamilyName, i64>,
     /// Embedded font parts declared in `word/fontTable.xml`, in document order.
     embedded: Vec<EmbeddedFontRef>,
 }
@@ -1105,7 +1140,8 @@ pub enum EntryScript {
 impl EntryScript {
     /// The script of an entry's `w:charset` value and its signature's `w:csb0` value: that of
     /// the character set, or else that of the lowest code page of a complex script that the
-    /// signature names, or `None` when neither names one.
+    /// signature names, or `None` when neither names one. A signature that names the four
+    /// pan-European code pages names no complex script.
     fn of(charset: Option<&str>, code_pages: Option<&str>) -> Option<Self> {
         use crate::params::{
             ARABIC_CHARSET, ARABIC_CODE_PAGE_BIT, HEBREW_CHARSET, HEBREW_CODE_PAGE_BIT,
@@ -1116,7 +1152,9 @@ impl EntryScript {
             _ => {}
         }
         let pages = code_pages.and_then(numbers::hex)?;
-        if pages >> HEBREW_CODE_PAGE_BIT & 1 == 1 {
+        if names_pan_european(pages) {
+            None
+        } else if pages >> HEBREW_CODE_PAGE_BIT & 1 == 1 {
             Some(Self::Hebrew)
         } else if pages >> ARABIC_CODE_PAGE_BIT & 1 == 1 {
             Some(Self::Arabic)
@@ -1130,7 +1168,7 @@ impl EntryScript {
     /// Hebrew/Arabic/Thai when the signature does not declare all four pan-European Windows
     /// code pages (`1250`, `1251`, `1253`, `1254`, bits `1..HEBREW_CODE_PAGE_BIT`).
     fn of_latin(charset: Option<&str>, code_pages: Option<&str>) -> Option<Self> {
-        use crate::params::{ARABIC_CHARSET, HEBREW_CHARSET, HEBREW_CODE_PAGE_BIT};
+        use crate::params::{ARABIC_CHARSET, HEBREW_CHARSET};
         let code = charset.and_then(numbers::hex);
         if code == Some(ARABIC_CHARSET) {
             return Some(Self::Arabic);
@@ -1145,8 +1183,7 @@ impl EntryScript {
             return Some(Self::Vietnamese);
         }
         let pages = code_pages.and_then(numbers::hex)?;
-        let pan_european = (1_i64 << HEBREW_CODE_PAGE_BIT) - 2;
-        if pages & pan_european == pan_european {
+        if names_pan_european(pages) {
             return None;
         }
         Self::of(charset, code_pages).or_else(|| {
@@ -1155,6 +1192,13 @@ impl EntryScript {
                 .map(|_| Self::Thai)
         })
     }
+}
+
+/// Whether the code pages of a font signature (`w:csb0`) name the four pan-European Windows code
+/// pages: 1250, 1251, 1253 and 1254, the bits from 1 up to the Hebrew one.
+fn names_pan_european(pages: i64) -> bool {
+    let pan_european = (1_i64 << crate::params::HEBREW_CODE_PAGE_BIT) - 2;
+    pages & pan_european == pan_european
 }
 
 /// A character set that a font table entry names and that a rule reads.
@@ -1215,6 +1259,9 @@ impl FontTable {
             }
             if let Some(script) = EntryScript::of_latin(charset, code_pages) {
                 table.latin_scripts.insert(name.clone(), script);
+            }
+            if let Some(pages) = code_pages.and_then(numbers::hex) {
+                table.signatures.insert(name.clone(), pages);
             }
             let class = doc
                 .child(node, W, "family")
@@ -1346,6 +1393,26 @@ impl FontTable {
     #[must_use]
     pub(crate) fn latin_complex_script(&self, name: &FamilyName) -> Option<EntryScript> {
         self.latin_scripts.get(name).copied()
+    }
+
+    /// Whether the font table's entry for a font has a font signature that names no Latin code
+    /// page: its `w:csb0` lacks the code page 1252. An entry without a signature gives `false`.
+    #[must_use]
+    pub(crate) fn names_no_latin_code_page(&self, name: &FamilyName) -> bool {
+        self.signature_names(name, crate::params::LATIN_CODE_PAGE_BIT) == Some(false)
+    }
+
+    /// Whether the font table's entry for a font has a font signature whose `w:csb0` names the
+    /// code page of the bit `bit`. An entry without a signature gives `false`.
+    #[must_use]
+    pub(crate) fn names_code_page(&self, name: &FamilyName, bit: u32) -> bool {
+        self.signature_names(name, bit) == Some(true)
+    }
+
+    /// Whether the code pages of the font signature of the font table's entry for a font
+    /// (`w:csb0`) have the bit `bit` set; `None` for an entry without a signature.
+    fn signature_names(&self, name: &FamilyName, bit: u32) -> Option<bool> {
+        self.signatures.get(name).map(|pages| pages >> bit & 1 == 1)
     }
 
     /// What the font table's entry for a font says of its font class.
@@ -2460,8 +2527,8 @@ mod tests {
     fn builtin_normal_table_enforces_108_twip_side_margins_and_zero_indent() {
         let xml = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
           <w:style w:type="table" w:default="1" w:styleId="BareBuiltIn"><w:name w:val="Normal Table"/></w:style>
-          <w:style w:type="table" w:styleId="OverriddenBuiltIn"><w:name w:val="Table Normal"/><w:tblPr><w:tblCellMar><w:left w:w="200" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
-          <w:style w:type="table" w:customStyle="1" w:styleId="CustomSameName"><w:name w:val="Table Normal"/><w:tblPr><w:tblCellMar><w:left w:w="200" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
+          <w:style w:type="table" w:styleId="OverriddenBuiltIn"><w:name w:val="Table Normal"/><w:pPr><w:ind w:leftChars="-1"/></w:pPr><w:tblPr><w:tblCellMar><w:left w:w="200" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
+          <w:style w:type="table" w:customStyle="1" w:styleId="CustomSameName"><w:name w:val="Table Normal"/><w:pPr><w:ind w:leftChars="200"/></w:pPr><w:tblPr><w:tblCellMar><w:left w:w="200" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>
           <w:style w:type="table" w:customStyle="1" w:styleId="CustomBare"><w:name w:val="Normal Table"/></w:style>
           <w:style w:type="table" w:styleId="TableNormal"><w:name w:val="Completely Other"/></w:style>
         </w:styles>"#;
@@ -2481,6 +2548,14 @@ mod tests {
         );
         check(Some("CustomBare"), (None, None, None));
         check(Some("TableNormal"), (None, None, None));
+        assert_eq!(
+            styles.table(Some("OverriddenBuiltIn")).para,
+            ParaProps::default()
+        );
+        assert_eq!(
+            styles.table(Some("CustomSameName")).para.char_indents.left,
+            Some(200)
+        );
     }
 
     #[test]

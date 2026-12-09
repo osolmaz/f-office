@@ -22,11 +22,12 @@ pub(crate) use color::{
 };
 pub use color::{Color, WHITE};
 pub use frame::{FrameMark, FramePr, FrameWrap};
-pub(crate) use paragraph::DisplayLineAlign;
+pub(crate) use paragraph::TabMark;
 pub use paragraph::{
     Alignment, HtmlAutoSpacing, Kashidas, LineSpacing, ListLevel, ListRef, MarkChange, ParaProps,
     TabKind, TabStop, TextAlignment,
 };
+pub(crate) use paragraph::{CapturedIndentRun, DisplayLineAlign};
 pub(crate) use place::{ANCHOR, X_ALIGN, XAlign, Y_ALIGN, YAlign};
 pub use place::{Align, Anchor};
 #[cfg(test)]

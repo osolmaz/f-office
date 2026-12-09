@@ -53,12 +53,13 @@ pub use f_office_docx::{
     ART_PICTURES_BYTE_LIMIT, ART_PICTURES_CLIP_DEPTH_LIMIT, ART_PICTURES_COMMAND_LIMIT,
     ART_PICTURES_REACH_LIMIT, ART_PICTURES_SHAPE_LIMIT, ART_PICTURES_SIZE_LIMIT, Address,
     AddressError, AddressStep, ArtPictures, ArtPicturesError, ArtPicturesFault, CellPlace,
-    Configuration, DateTime, EndHyphen, HyphenationLoadError, LineTextEnd, LineTurn, LinkTarget,
-    NumberSeparators, NumberSeparatorsError, StoryBookmark, StoryLink, StoryParagraph, Target,
-    TextBlock, TextBlockKind, TextCluster, TextLine, TextStory, load_hyphenation_language,
+    Configuration, DateTime, EndHyphen, HyphenationLanguage, HyphenationLoadError,
+    HyphenationPatterns, LineTextEnd, LineTurn, LinkTarget, NumberSeparators,
+    NumberSeparatorsError, StoryBookmark, StoryLink, StoryParagraph, Target, TextBlock,
+    TextBlockKind, TextCluster, TextLine, TextStory,
 };
 pub use f_office_fonts::FontDb as FontDatabase;
-pub use f_office_opc::{Limits, RandomAccessRead, XmlLimits};
+pub use f_office_opc::{CompoundFile, Error as PackageError, Limits, RandomAccessRead, XmlLimits};
 pub use f_office_paint::{DisplayList, ImageFault, ImageFormat, Page};
 pub use f_office_units::Length;
 pub use f_office_warnings::Name;
@@ -245,6 +246,13 @@ pub struct Options {
     /// How tracked changes and comments are displayed during layout (defaults to
     /// [`MarkupMode::NoMarkup`]).
     pub markup_mode: MarkupMode,
+    /// The hyphenation patterns of the languages that automatic hyphenation may break, which
+    /// the caller owns, as it owns its fonts. The default holds the languages that the build
+    /// embeds: English, French and Spanish, and with the feature `extended-hyphenation` the
+    /// other languages of [`HyphenationLanguage`]. A caller loads another language into its
+    /// own value ([`HyphenationPatterns::load`]); a document that asks for automatic hyphenation
+    /// warns of each language that the target hyphenates and whose patterns the value lacks.
+    pub hyphenation_patterns: HyphenationPatterns,
 }
 
 impl Default for Options {
@@ -257,6 +265,7 @@ impl Default for Options {
             overrides: f_office_docx::profile::Overrides::default(),
             limits: Limits::default(),
             markup_mode: MarkupMode::NoMarkup,
+            hyphenation_patterns: HyphenationPatterns::embedded(),
         }
     }
 }
@@ -281,6 +290,9 @@ impl Options {
         layout.file_name.clone_from(&self.file_name);
         layout.configuration = self.configuration.clone();
         layout.markup_mode = self.markup_mode;
+        layout
+            .hyphenation_patterns
+            .clone_from(&self.hyphenation_patterns);
         #[cfg(any(test, feature = "development"))]
         {
             layout.overrides = self.overrides.clone();
@@ -656,10 +668,7 @@ mod tests {
     fn writes_the_error_chain_down_to_the_first_cause() {
         let error = Document::open(b"not a zip", &FontDb::new(), &Options::default()).unwrap_err();
         let chain = error_chain(&error);
-        assert!(
-            chain.starts_with("the package could not be read: unreadable ZIP package: "),
-            "{chain}"
-        );
+        assert_eq!(chain, "the package could not be read: not a ZIP package");
         let docx = Error::Docx(f_office_docx::Error::Package(
             f_office_opc::Error::NoMainDocument,
         ));

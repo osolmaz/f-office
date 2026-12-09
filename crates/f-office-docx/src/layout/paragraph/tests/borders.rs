@@ -225,7 +225,7 @@ fn holds_the_room_of_a_border_in_the_box_of_the_line_next_to_it_where_the_target
 }
 
 #[test]
-fn puts_the_top_line_from_the_content_start_below_it_where_the_target_does() {
+fn puts_the_top_line_with_its_start_and_room_rounded_apart_where_the_target_does() {
     use crate::quirks::TopBorderPlace;
     let lay = |side: &str, rule: TopBorderPlace| {
         let target = crate::layout::testing::target_at(300, |p| p.with_variant(rule));
@@ -238,18 +238,18 @@ fn puts_the_top_line_from_the_content_start_below_it_where_the_target_does() {
         (tops, at(&list, 'a'))
     };
     // The border starts at the margin, 72 pt or 300 dots of 0.24 pt. A line of 1 pt (4.17
-    // dots) and 2 pt of space (8.33 dots) end at 75 pt, 312.5 dots, which round up to 313: less
-    // 8 and 4 dots, the line's top lies at 301. Two lines of 0.5 pt (2.08 dots) with a gap
-    // as wide end at 75.5 pt, 314.6 dots, up to 315: less 8 dots and three parts of 2 dots,
-    // the first line lies at 301 and the second 4 dots below it.
-    for (side, nearest, from_start) in [
+    // dots) and 2 pt of space (8.33 dots) come to 12.5 dots, which round up to 13: less 8 and 4
+    // dots, the line's top lies at 301. Two lines of 0.5 pt (2.08 dots) with a gap as wide and
+    // the space come to 14.58 dots, 15 rounded: less 8 dots and three parts of 2 dots, the
+    // first line lies at 301 and the second 4 dots below it.
+    for (side, nearest, rounded_apart) in [
         (r#"w:val="single" w:sz="8""#, vec![300], vec![301]),
         (r#"w:val="double" w:sz="4""#, vec![300, 304], vec![301, 305]),
     ] {
         let (tops, text) = lay(side, TopBorderPlace::Nearest);
         assert_eq!(tops, nearest, "{side}");
-        let (moved, moved_text) = lay(side, TopBorderPlace::FromContentStart);
-        assert_eq!(moved, from_start, "{side}");
+        let (moved, moved_text) = lay(side, TopBorderPlace::RoundedApart);
+        assert_eq!(moved, rounded_apart, "{side}");
         // The text below the border does not move.
         assert_eq!(moved_text, text, "{side}");
     }
@@ -315,7 +315,7 @@ fn text_edge_lines(
 ) -> (Vec<i64>, (i64, i64)) {
     let target = crate::layout::testing::target_at(300, |p| {
         p.with_variant(edge)
-            .with_variant(crate::quirks::TopBorderPlace::FromContentStart)
+            .with_variant(crate::quirks::TopBorderPlace::RoundedApart)
     });
     let line = r#"w:val="single" w:sz="6" w:space="3""#;
     let bordered = format!(
@@ -519,7 +519,7 @@ fn places_the_bottom_line_of_multiple_spacing_from_the_rounded_text_edge_where_t
 }
 
 #[test]
-fn keeps_the_top_line_of_a_header_paragraph_on_its_nearest_dot() {
+fn places_the_top_line_of_a_header_paragraph_rounded_apart_where_the_target_does() {
     use crate::quirks::TopBorderPlace;
     let lay = |rule: TopBorderPlace| {
         let target = crate::layout::testing::target_at(300, |p| p.with_variant(rule));
@@ -534,10 +534,34 @@ fn keeps_the_top_line_of_a_header_paragraph_on_its_nearest_dot() {
         .list;
         rects(&list, 0).iter().map(|r| r.1).collect::<Vec<i64>>()
     };
-    // The header starts 36 pt or 150 dots down the page. In the body, a line of 1 pt with 2 pt
-    // of space would lie at dot 151; in a header it stays at the nearest dot, 150.
-    assert_eq!(lay(TopBorderPlace::FromContentStart), vec![150]);
+    // The header starts 36 pt or 150 dots down the page. A line of 1 pt with 2 pt of space, 12.5
+    // dots together, has a room of 4 + 8 dots: 150 plus 12.5 rounded up, less 12, puts it at
+    // dot 151, as in the body, and the nearest dot at 150.
+    assert_eq!(lay(TopBorderPlace::RoundedApart), vec![151]);
     assert_eq!(lay(TopBorderPlace::Nearest), vec![150]);
+}
+
+#[test]
+fn rounds_the_start_apart_from_the_space_before_and_the_border() {
+    use crate::quirks::TopBorderPlace;
+    let lay = |rule: TopBorderPlace| {
+        let target = crate::layout::testing::target_at(300, |p| p.with_variant(rule));
+        let body = concat!(
+            r#"<w:p><w:pPr><w:spacing w:line="250" w:lineRule="exact"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pBdr><w:top w:val="single" w:sz="36" w:space="4"/></w:pBdr>"#,
+            r#"<w:spacing w:before="5" w:line="300" w:lineRule="exact"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"#,
+        );
+        let list = pass_with(body, (NORMAL, None), None, Numbering::default(), target).list;
+        rects(&list, 0).iter().map(|r| r.1).collect::<Vec<i64>>()
+    };
+    // The first paragraph, exactly 12.5 pt or 52.08 dots of 0.24 pt, ends at 352.08 dots. The
+    // second has 5 twips (1.04 dots) of space before and a line of 4.5 pt (18.75 dots) with 4
+    // pt of space (16.67 dots), whose room is 18 + 16 dots. Its start rounds to 352 and the
+    // space before, the line and its space, 36.46 dots, round to 36: less 34, the line lies at
+    // 354. At the nearest dot of the place before the border, 353.13, it lies at 353; rounded
+    // together, 388.54 dots up to 389 less 34, it would lie at 355.
+    assert_eq!(lay(TopBorderPlace::RoundedApart), vec![354]);
+    assert_eq!(lay(TopBorderPlace::Nearest), vec![353]);
 }
 
 #[test]

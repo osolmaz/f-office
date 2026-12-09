@@ -490,7 +490,7 @@ fn keeps_the_characters_of_a_range() {
 
 /// The public methods of the database that give no layout value of a face, each with the
 /// reason.
-const NOT_LAYOUT_VALUES: [(&str, &str); 21] = [
+const NOT_LAYOUT_VALUES: [(&str, &str); 22] = [
     ("new", "makes an empty database"),
     (
         "add_description",
@@ -533,6 +533,10 @@ const NOT_LAYOUT_VALUES: [(&str, &str); 21] = [
         "finds a face by its typographic family name, which an open font has of its own",
     ),
     ("layout_values", "reads the layout values"),
+    (
+        "maps_character",
+        "answers from the character map that glyph_id reads, whose characters the reader takes",
+    ),
     (
         "has_color_glyphs",
         "reports OpenType color paint tables without affecting layout metrics",

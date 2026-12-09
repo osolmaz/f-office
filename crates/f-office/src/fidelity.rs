@@ -441,6 +441,7 @@ fn omission_detail_of(warning: &DocxWarning) -> Option<&'static str> {
         DocxWarning::LimitReached { .. } => Some("Document complexity limit reached"),
         DocxWarning::Metafile { .. } => Some("Metafile graphic detail"),
         DocxWarning::Svg { .. } => Some("SVG picture detail"),
+        DocxWarning::HyphenationPatternsMissing { .. } => Some("Hyphenation patterns missing"),
         DocxWarning::DrawingMl { warning, .. } => Some(drawingml_detail_label(warning)),
         _ => None,
     }

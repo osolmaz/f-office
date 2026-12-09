@@ -1256,6 +1256,82 @@ fn luma(rgb: [u8; 3]) -> i64 {
         .sum()
 }
 
+/// Role of a [`Content`] item when locating CP 0 for `w:firstLineChars` and `w:hangingChars`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndentRunRole {
+    /// Does not occupy CP 0 in Word's character stream (bookmarks, comment anchors, empty text,
+    /// field-lock flags, drop-down markers, removed-text markers).
+    Skip,
+    /// Regular character-stream content (`fSpec == 0`): sets CP 0 and includes `w:spacing`.
+    Text,
+    /// Special character-stream object (`fSpec == 1`: field/hyperlink/SDT boundaries, inline or
+    /// floating drawings/objects, note references/marks, equations): sets CP 0 (`sz`, `w:w`,
+    /// `w:b`, font) while omitting `w:spacing`.
+    Special,
+}
+
+/// Classifies `content` for CP 0 resolution of `w:firstLineChars` and `w:hangingChars`.
+fn content_indent_role(content: &Content) -> IndentRunRole {
+    match content {
+        Content::Text(text) if text.is_empty() => IndentRunRole::Skip,
+        Content::Bookmark(_)
+        | Content::RemovedEdge
+        | Content::CommentAnchor(_)
+        | Content::FieldLock
+        | Content::DropDown(_)
+        | Content::DropDownMark(_) => IndentRunRole::Skip,
+
+        Content::Text(_)
+        | Content::Tab
+        | Content::LineBreak
+        | Content::ClearingBreak
+        | Content::PageBreak
+        | Content::ColumnBreak => IndentRunRole::Text,
+
+        Content::PositionTab { .. }
+        | Content::FieldBegin
+        | Content::CheckBox(_)
+        | Content::FieldCode(_)
+        | Content::FieldSeparate
+        | Content::FieldEnd
+        | Content::PageNumber
+        | Content::PageCount
+        | Content::Date(_)
+        | Content::DocProperty(_)
+        | Content::FileName(_)
+        | Content::StyleRef(_)
+        | Content::PageRef(_)
+        | Content::NumberRef(_)
+        | Content::FieldMark
+        | Content::HyperlinkEdge
+        | Content::ControlEdge
+        | Content::If(_)
+        | Content::Advance(_)
+        | Content::FootnoteReference(_, _)
+        | Content::FootnoteMark
+        | Content::EndnoteReference(_, _)
+        | Content::EndnoteMark
+        | Content::CommentMark
+        | Content::Separator
+        | Content::ContinuationSeparator
+        | Content::Stack(_)
+        | Content::Grown(_)
+        | Content::Radical(_)
+        | Content::Accent(_)
+        | Content::Matrix(_)
+        | Content::MathBar(_)
+        | Content::MathSlash(_)
+        | Content::MathLimit(_)
+        | Content::MathNary(_)
+        | Content::GroupChr(_)
+        | Content::MathBox(_)
+        | Content::Scripts(_)
+        | Content::Floating(_)
+        | Content::Object { .. }
+        | Content::Drawing(_) => IndentRunRole::Special,
+    }
+}
+
 /// The file name `name` without its extension: the part before its last period, or the whole
 /// name where no period follows its first character.
 fn without_extension(name: &str) -> &str {
@@ -1267,8 +1343,41 @@ fn without_extension(name: &str) -> &str {
 
 impl Layout<'_> {
     /// Resolves the cascade. A list level's paragraph properties come after the paragraph style
-    /// and before the direct properties.
+    /// and before the direct properties. A paragraph with the inputs of the last paragraph
+    /// whose cascade another may share ([`Self::resolve_cascade`]) shares that paragraph's
+    /// properties ([`super::ResolvedReuse`]).
     pub(super) fn resolve(&mut self, paragraph: &Paragraph) -> Resolved {
+        let line_pitch = self.section.spacing_line_pitch;
+        if let Some(reuse) = self
+            .resolved_reuse
+            .as_ref()
+            .filter(|reuse| reuse.fits(&paragraph.props, self.column.cell.as_ref(), line_pitch))
+        {
+            return Resolved {
+                props: Rc::clone(&reuse.props),
+                run: Rc::clone(&reuse.run),
+                label: None,
+                label_shift: Length::ZERO,
+                run_on: super::paragraph::RunOn::Alone,
+            };
+        }
+        let (resolved, reusable) = self.resolve_cascade(paragraph);
+        if reusable {
+            self.resolved_reuse = Some(super::ResolvedReuse {
+                direct: Rc::clone(&paragraph.props),
+                cell: self.column.cell.clone(),
+                line_pitch,
+                props: Rc::clone(&resolved.props),
+                run: Rc::clone(&resolved.run),
+            });
+        }
+        resolved
+    }
+
+    /// Resolves the cascade of `paragraph`, and whether another paragraph with its inputs may
+    /// share the result: it has no list label, no tracked change of its properties and no
+    /// character indents, which its first run sizes, and gave no warning.
+    fn resolve_cascade(&mut self, paragraph: &Paragraph) -> (Resolved, bool) {
         let (style_props, run) = self.styles.paragraph(
             paragraph.props.style.as_deref(),
             self.column.cell.as_deref(),
@@ -1334,7 +1443,8 @@ impl Layout<'_> {
         }
         decisions::take_border_sides(&self.context.quirks, &mut props);
         self.device.read_paragraph_borders(&mut props);
-        if decisions::drop_between_border(&self.context.quirks, &mut props) {
+        let dropped_between = decisions::drop_between_border(&self.context.quirks, &mut props);
+        if dropped_between {
             let part = self.context.main;
             self.warn_of_feature(crate::Feature::BetweenBorder, part);
         }
@@ -1350,17 +1460,98 @@ impl Layout<'_> {
             .spacing_line_pitch
             .unwrap_or(params::SPACING_LINE_UNIT);
         props.resolve_line_spacing(line_unit);
+        let char_indents = !props.char_indents.is_empty();
+        self.resolve_char_indents(paragraph, &run, &mut props);
         self.apply_div_indents(&mut props);
         let label_shift = label
             .as_ref()
             .map_or(Length::ZERO, |label| self.label_shift(label, &run, &props));
-        Resolved {
-            props,
-            run,
-            label,
+        let resolved = Resolved {
+            props: Rc::new(props),
+            run: Rc::new(run),
+            label: label.map(Box::new),
             label_shift,
             run_on: super::paragraph::RunOn::Alone,
+        };
+        let reusable = numbered.is_none()
+            && paragraph.props.original.is_none()
+            && !char_indents
+            && !dropped_between;
+        (resolved, reusable)
+    }
+
+    /// Resolves `<w:ind>` character-unit indents (`leftChars`/`startChars`,
+    /// `rightChars`/`endChars`, `firstLineChars`, `hangingChars`) against the `Normal` style's
+    /// character unit (for left/right) and the first visible content run's character unit (for
+    /// first-line/hanging), each including the section's `w:docGrid` `w:charSpace` on
+    /// `linesAndChars` and `snapToChars` grids.
+    fn resolve_char_indents(
+        &self,
+        paragraph: &Paragraph,
+        base_run: &RunProps,
+        props: &mut ParaProps,
+    ) {
+        if props.char_indents.is_empty() {
+            return;
         }
+        let char_space = self.section.indent_char_space.unwrap_or(Length::ZERO);
+        let double_spacing =
+            self.settings.full_width_spacing == crate::styles::FullWidthSpacing::Twice;
+        let normal_run = self.styles.default_paragraph_run();
+        let normal_unit = self.char_indent_unit_of(&normal_run, char_space, true, double_spacing);
+        let (first_run, first_includes_spacing) =
+            self.first_indent_run_props(paragraph, base_run, props);
+        let first_run_unit = self.char_indent_unit_of(
+            &first_run,
+            char_space,
+            first_includes_spacing,
+            double_spacing,
+        );
+        props.resolve_char_indents(normal_unit, first_run_unit);
+    }
+
+    /// Computes one character-indent unit for `run_props`, scaling by `w:w` on the resolved East
+    /// Asian ideograph face and adding synthetic bold's unscaled one-font-unit extra.
+    fn char_indent_unit_of(
+        &self,
+        run_props: &RunProps,
+        char_space: Length,
+        include_spacing: bool,
+        double_spacing: bool,
+    ) -> Length {
+        let font_size = run_props.char_indent_font_size();
+        let face_width = self.shaper.char_indent_face_width(run_props, font_size);
+        run_props.char_indent_unit(face_width, char_space, include_spacing, double_spacing)
+    }
+
+    /// The resolved run properties of the paragraph's first character-stream run (CP 0) and
+    /// whether that item includes `w:spacing` (`false` for special `fSpec` objects such as
+    /// field/hyperlink/SDT boundaries, drawings, and footnote/endnote marks), falling back to the
+    /// paragraph mark's properties when the paragraph has no CP 0 run.
+    fn first_indent_run_props(
+        &self,
+        paragraph: &Paragraph,
+        base_run: &RunProps,
+        props: &ParaProps,
+    ) -> (RunProps, bool) {
+        if let Some(captured) = paragraph.props.first_cp_indent.as_deref() {
+            let mut resolved = base_run.clone();
+            if let Some(style) = captured.style.as_deref() {
+                self.styles.apply_character(&mut resolved, style);
+            }
+            resolved.apply(&captured.props);
+            return (resolved, captured.include_spacing);
+        }
+        for run in &paragraph.runs {
+            for content in &run.content {
+                match content_indent_role(content) {
+                    IndentRunRole::Skip => {}
+                    IndentRunRole::Text => return (self.run_props(run, base_run), true),
+                    IndentRunRole::Special => return (self.run_props(run, base_run), false),
+                }
+            }
+        }
+        (self.mark_props(base_run, props), true)
     }
 
     /// Adds cumulative horizontal HTML `w:div` margins (`w:marLeft`, `w:marRight`) from
@@ -1918,7 +2109,12 @@ impl Layout<'_> {
         fit_text::apply(&mut self.shaper, &mut pieces, offset, &measured.fit_runs);
         self.stretching_no_break_spaces(pieces.get_mut(offset..).unwrap_or_default());
         if let (Some(rules), Some(runs)) = (rules, runs) {
-            pieces = hyphen_points::with_points(pieces, offset, &runs, rules);
+            pieces = hyphen_points::with_points(
+                pieces,
+                offset,
+                (&runs, self.context.hyphenation_patterns),
+                rules,
+            );
         }
         let mut dropped_lead = false;
         if self.column.cell.is_some() {
@@ -2202,11 +2398,7 @@ impl Layout<'_> {
                 } else {
                     crate::lines::DashBreak::All
                 },
-                ..decisions::line_breaking(
-                    &self.context.quirks,
-                    self.settings.mode_rules,
-                    self.settings.wrap_trail_spaces,
-                )
+                ..self.line_breaking()
             },
             limits_past_end: self.settings.mode_rules.limits_text_past_the_line_end(),
             punctuation: self.line_punctuation(props),
@@ -2229,6 +2421,30 @@ impl Layout<'_> {
                 }),
             overflow_punct,
             word_overflow: self.frame_word_overflow(),
+        }
+    }
+
+    /// What the target's line breaking does in this story: the document's rules, where in the
+    /// paragraphs of a header, a footer and a footnote outside tables, text at an aligned stop
+    /// that ends exactly at the line's end counts as ending past it.
+    fn line_breaking(&self) -> crate::lines::LineBreaking {
+        let breaking = decisions::line_breaking(
+            &self.context.quirks,
+            self.settings.mode_rules,
+            self.settings.wrap_trail_spaces,
+        );
+        let ties = self.column.cell.is_none()
+            && matches!(
+                self.story.as_ref().map(|story| &story.kind),
+                Some(
+                    super::StoryKind::Header { .. }
+                        | super::StoryKind::Footer { .. }
+                        | super::StoryKind::Footnote { .. }
+                )
+            );
+        crate::lines::LineBreaking {
+            past_end_text: breaking.past_end_text.with_ties(ties),
+            ..breaking
         }
     }
 
@@ -3387,18 +3603,24 @@ impl Layout<'_> {
 
     /// Keeps the measured text of the pieces from `start` to `end` among the texts whose words may
     /// take automatic hyphenation points, with the hyphen of its properties, when a paragraph
-    /// that hyphenates is measured and the target hyphenates the text's language.
+    /// that hyphenates is measured, the target hyphenates the text's language and the options
+    /// hold its patterns.
     fn keep_hyphen_run(&mut self, props: &RunProps, (start, end): (usize, usize)) {
         if self.hyphen_runs.is_none() || start == end {
             return;
         }
-        let Some(language) = props.lang.as_deref().and_then(|tag| {
-            decisions::hyphenation_language(
-                &self.context.quirks,
-                self.context.proofing_languages,
-                tag,
-            )
-        }) else {
+        let Some(language) = props
+            .lang
+            .as_deref()
+            .and_then(|tag| {
+                decisions::hyphenation_language(
+                    &self.context.quirks,
+                    self.context.proofing_languages,
+                    tag,
+                )
+            })
+            .filter(|&language| self.context.hyphenation_patterns.has(language))
+        else {
             return;
         };
         // The hyphen is a hyphen-minus of the run, in the face and on the font side that the run
@@ -5410,5 +5632,314 @@ mod tests {
         for (ch, side, expected) in cases {
             assert_eq!(spacing_class(ch, side), expected, "{ch:?} {side:?}");
         }
+    }
+
+    fn char_indent_test_styles() -> Styles {
+        let styles_xml = format!(
+            concat!(
+                r#"<w:styles xmlns:w="{W}">"#,
+                r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="21"/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+                r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="Big"><w:name w:val="Big"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="36"/></w:rPr></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+            W = W
+        );
+        let sdoc = Document::parse(styles_xml.as_bytes(), &Limits::default()).unwrap();
+        Styles::read(&mut PartReader::new(&sdoc), sdoc.root().unwrap())
+    }
+
+    fn resolve_char_indent_para(
+        styles: &Styles,
+        para_xml: &str,
+        full_width_spacing: crate::styles::FullWidthSpacing,
+        accept_revisions: bool,
+    ) -> crate::props::ParaProps {
+        let xml = format!(r#"<w:hdr xmlns:w="{W}">{para_xml}</w:hdr>"#);
+        let mut doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+        if accept_revisions {
+            crate::revisions::accept(&mut doc, crate::reader::settings::ReaderSettings::base());
+        }
+        let blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
+        let Block::Paragraph(paragraph) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let settings = Settings {
+            full_width_spacing,
+            ..Settings::default()
+        };
+        let (theme, table) = (Theme::default(), FontTable::default());
+        let context = base_context(styles, &settings);
+        let shaper = ShaperSettings::of(&settings, &context.quirks, context.device.dot_size());
+        let stories = context.for_stories();
+        let section = Section::default();
+        let sections = Sections::one(SectionLayout::plain(&section, blocks.len()));
+        let mut layout = Layout::new(
+            (&context, &stories),
+            &sections,
+            Shaper::new(&Fake, &theme, &table, &shaper),
+        );
+        Rc::unwrap_or_clone(layout.resolve(paragraph).props)
+    }
+
+    #[test]
+    fn resolves_char_indents_with_normal_first_cp_and_balanced_spacing() {
+        use f_office_units::Length;
+
+        let styles = char_indent_test_styles();
+        let once = crate::styles::FullWidthSpacing::Once;
+        let twice = crate::styles::FullWidthSpacing::Twice;
+
+        // `leftChars` uses Normal (10.5 pt), while `firstLineChars` skips empty runs/bookmarks and
+        // uses the first CP run (20 pt).
+        let split_units = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Big"/><w:ind w:leftChars="200" w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:bookmarkStart w:id="0" w:name="b"/><w:r><w:rPr><w:sz w:val="60"/></w:rPr></w:r>"#,
+                r#"<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+            ),
+            once,
+            false,
+        );
+        assert_eq!(split_units.indent_left, Length::from_twips(420));
+        assert_eq!(split_units.indent_first, Length::from_twips(800));
+
+        // Opening `<w:sdt>` uses `<w:sdtPr><w:rPr>` (12 pt), and vanished runs still supply CP 0.
+        let sdt_props = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:sdt><w:sdtPr><w:rPr><w:sz w:val="24"/></w:rPr></w:sdtPr>"#,
+                r#"<w:sdtContent><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+            ),
+            once,
+            false,
+        );
+        assert_eq!(sdt_props.indent_first, Length::from_twips(480));
+
+        let vanish_props = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:r><w:rPr><w:vanish/><w:sz w:val="40"/></w:rPr><w:t>h</w:t></w:r>"#,
+                r#"<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>v</w:t></w:r></w:p>"#,
+            ),
+            once,
+            false,
+        );
+        assert_eq!(vanish_props.indent_first, Length::from_twips(800));
+
+        // `balanceSingleByteDoubleByteWidth` doubles `w:spacing` in the character indent unit.
+        let spaced_xml = concat!(
+            r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+            r#"<w:r><w:rPr><w:spacing w:val="-12"/><w:sz w:val="32"/></w:rPr><w:t>二</w:t></w:r></w:p>"#,
+        );
+        assert_eq!(
+            resolve_char_indent_para(&styles, spaced_xml, once, false).indent_first,
+            Length::from_twips(616)
+        );
+        assert_eq!(
+            resolve_char_indent_para(&styles, spaced_xml, twice, false).indent_first,
+            Length::from_twips(592)
+        );
+    }
+
+    #[test]
+    fn resolves_char_indents_omitting_spacing_for_special_cp0_objects() {
+        use f_office_units::Length;
+
+        let styles = char_indent_test_styles();
+        let twice = crate::styles::FullWidthSpacing::Twice;
+
+        // Special CP 0 objects (`<w:footnoteRef/>`, `<w:sdt>`) omit `w:spacing`, whereas vanished
+        // text keeps `w:spacing`.
+        let fnref_spaced = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:ind w:hangingChars="200"/></w:pPr>"#,
+                r#"<w:r><w:rPr><w:sz w:val="20"/><w:spacing w:val="20"/></w:rPr><w:footnoteRef/></w:r>"#,
+                r#"<w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>note</w:t></w:r></w:p>"#,
+            ),
+            twice,
+            false,
+        );
+        assert_eq!(fnref_spaced.indent_first, Length::from_twips(-400));
+
+        let sdt_spaced = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:sdt><w:sdtPr><w:rPr><w:sz w:val="28"/><w:spacing w:val="20"/></w:rPr></w:sdtPr>"#,
+                r#"<w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+            ),
+            twice,
+            false,
+        );
+        assert_eq!(sdt_spaced.indent_first, Length::from_twips(560));
+
+        let vanish_spaced = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:r><w:rPr><w:vanish/><w:sz w:val="28"/><w:spacing w:val="20"/></w:rPr><w:t>v</w:t></w:r>"#,
+                r#"<w:r><w:t>x</w:t></w:r></w:p>"#,
+            ),
+            twice,
+            false,
+        );
+        assert_eq!(vanish_spaced.indent_first, Length::from_twips(640));
+    }
+
+    #[test]
+    fn resolves_char_indents_with_average_width_scale_and_synthetic_bold() {
+        use f_office_units::Length;
+
+        struct CjkSimSun;
+        impl crate::Fonts for CjkSimSun {
+            fn face(
+                &self,
+                family: &f_office_fonts::FamilyName,
+                bold: bool,
+                italic: bool,
+            ) -> Option<crate::ChosenFace> {
+                let mut face = Fake.face(family, bold, italic)?;
+                face.metrics.units_per_em = 256;
+                face.metrics.average_width = 128;
+                face.synthetic_bold = bold;
+                Some(face)
+            }
+            fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+                Fake.glyph(font, ch)
+            }
+            fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+                Fake.advance(font, glyph)
+            }
+        }
+
+        // Under `ScaledSteps::NominalSum` + `SyntheticBoldWidth::CountsAFontUnit`, `w:w` scales
+        // through `average_width_scale` on the East Asian face (`avg = 128`, `upm = 256`) and
+        // synthetic bold adds one unscaled font unit (`font_size / upm`).
+        let styles = char_indent_test_styles();
+        let win_settings = Settings::default();
+        let mut win_context = base_context(&styles, &win_settings);
+        win_context.quirks.scaled_steps = crate::quirks::ScaledSteps::NominalSum;
+        win_context.quirks.synthetic_bold_width =
+            crate::quirks::SyntheticBoldWidth::CountsAFontUnit;
+        let (theme, table) = (Theme::default(), FontTable::default());
+        let shaper_settings = ShaperSettings::of(
+            &win_settings,
+            &win_context.quirks,
+            win_context.device.dot_size(),
+        );
+        let shaper = Shaper::new(&CjkSimSun, &theme, &table, &shaper_settings);
+        let mut run = crate::props::RunProps {
+            size: Some(28),
+            scale: Some(95),
+            ..crate::props::RunProps::default()
+        };
+        let font_size = run.char_indent_font_size();
+        let reg_width = shaper.char_indent_face_width(&run, font_size);
+        let mut p_reg = crate::props::ParaProps::default();
+        p_reg.char_indents.left = Some(200);
+        p_reg.resolve_char_indents(reg_width, reg_width);
+        assert_eq!(p_reg.indent_left, Length::from_twips(529));
+
+        run.bold = Some(true);
+        let bold_width = shaper.char_indent_face_width(&run, font_size);
+        let mut p_bold = crate::props::ParaProps::default();
+        p_bold.char_indents.left = Some(200);
+        p_bold.resolve_char_indents(bold_width, bold_width);
+        assert_eq!(p_bold.indent_left, Length::from_twips(532));
+    }
+
+    #[test]
+    fn resolves_char_indents_for_rtl_deletions_fields_symbols_and_block_sdt() {
+        use f_office_units::Length;
+
+        let styles = char_indent_test_styles();
+        let once = crate::styles::FullWidthSpacing::Once;
+
+        // RTL/complex-script CP 0 runs use `w:szCs` rather than `w:sz`.
+        let rtl_props = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:bidi/><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:r><w:rPr><w:rtl/><w:sz w:val="20"/><w:szCs w:val="40"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+            ),
+            once,
+            false,
+        );
+        assert_eq!(rtl_props.indent_first, Length::from_twips(800));
+
+        // A leading tracked deletion (`<w:del>`) preserved across revision acceptance supplies CP 0.
+        let del_props = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:del w:id="1" w:author="A"><w:r><w:rPr><w:sz w:val="48"/></w:rPr><w:delText>D</w:delText></w:r></w:del>"#,
+                r#"<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>live</w:t></w:r></w:p>"#,
+            ),
+            once,
+            true,
+        );
+        assert_eq!(del_props.indent_first, Length::from_twips(960));
+
+        // Leading complex-field `begin` run (`sz=48`) keeps CP 0 even after field resolution.
+        let fld_props = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:r><w:rPr><w:sz w:val="48"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText> TITLE </w:instrText></w:r>"#,
+                r#"<w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:rPr><w:sz w:val="32"/></w:rPr><w:t>x</w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            once,
+            false,
+        );
+        assert_eq!(fld_props.indent_first, Length::from_twips(960));
+
+        // Leading `<w:sym>` is `fSpec == 1`, omitting `w:spacing` while keeping `w:sz`.
+        let sym_props = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:r><w:rPr><w:sz w:val="40"/><w:spacing w:val="40"/></w:rPr><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>"#,
+                r#"<w:r><w:t>x</w:t></w:r></w:p>"#,
+            ),
+            once,
+            false,
+        );
+        assert_eq!(sym_props.indent_first, Length::from_twips(800));
+
+        // Opening block-level `<w:sdt>` occupies CP 0 of its first wrapped `<w:p>` (using
+        // `<w:sdtPr><w:rPr>` omitting `w:spacing`, or style `base_run` when absent).
+        let block_sdt_no_rpr = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr><w:sdtContent>"#,
+                r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+                r#"</w:sdtContent></w:sdt>"#,
+            ),
+            once,
+            false,
+        );
+        assert_eq!(block_sdt_no_rpr.indent_first, Length::from_twips(420));
+
+        let block_sdt_with_rpr = resolve_char_indent_para(
+            &styles,
+            concat!(
+                r#"<w:sdt><w:sdtPr><w:rPr><w:sz w:val="30"/><w:spacing w:val="40"/></w:rPr></w:sdtPr><w:sdtContent>"#,
+                r#"<w:p><w:pPr><w:ind w:firstLineChars="200"/></w:pPr>"#,
+                r#"<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+                r#"</w:sdtContent></w:sdt>"#,
+            ),
+            once,
+            false,
+        );
+        assert_eq!(block_sdt_with_rpr.indent_first, Length::from_twips(600));
     }
 }

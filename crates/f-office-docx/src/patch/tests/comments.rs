@@ -31,7 +31,7 @@ fn fault_bytes(bytes: &[u8], ops: &[Operation]) -> (Option<usize>, PatchFault) {
     (error.edit, error.fault)
 }
 
-fn assert_package_valid(bytes: &[u8]) {
+pub(super) fn assert_package_valid(bytes: &[u8]) {
     let findings = PackageCheck::of(Target::default())
         .unwrap()
         .check(bytes, &Limits::default())

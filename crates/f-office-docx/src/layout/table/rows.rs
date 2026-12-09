@@ -5,7 +5,7 @@ use std::ops::Range;
 use f_office_paint::{Item, Rect, Rgb};
 use f_office_units::{Edges, Length};
 
-use super::borders::{OutlineEnd, RowTop};
+use super::borders::{OutlineEnd, OutlinePart, RowTop};
 use super::merges::{Carried, Merges, Open, RegionStart, Regions};
 use super::shape::{Above, HeaderRoom, PageEdges};
 use super::{Shape, Sides, Slot, align, exact_row_margin, least_row_height, row_height, width};
@@ -454,8 +454,8 @@ impl Layout<'_> {
         (index, top): (usize, Length),
         merges: &mut Merges,
     ) {
-        if merges.start_flow_shift > Length::ZERO && merges.start_part_bottom.is_none() {
-            merges.start_part_bottom = Some(top + shape.foot_border(index.saturating_sub(1)));
+        if merges.part_ends_at(top + shape.foot_border(index.saturating_sub(1))) {
+            return;
         }
         merges.start_flow_shift = Length::ZERO;
         // The row above, now the last on its page, draws the bottom border of its outer edge
@@ -539,7 +539,13 @@ impl Layout<'_> {
         {
             let slots = shape.slots(above);
             let closing = (None, OutlineEnd::Page(Some(line)));
-            self.table_outline(shape, (above, slots), (top, top), closing);
+            self.table_outline(
+                shape,
+                (above, slots),
+                (top, top),
+                closing,
+                OutlinePart::Whole,
+            );
         }
     }
 
@@ -712,6 +718,16 @@ impl Layout<'_> {
         );
         let laid = row_contents.laid;
         self.align_closed_regions(shape, merges, &regions.closed, (top + height, moved_on));
+        // With cell spacing, the row also holds its cells' bottom lines and the spacing below
+        // them; the table's own lines beside the row's top may come before the cells' lines.
+        let bottoms = Shape::bottoms(&slots);
+        let opening = shape.grid.opening_line(index, edges.above);
+        let outline = (top, top + height + bottoms);
+        let closing = (opening, OutlineEnd::of_row(shape, index));
+        let (head, rest) = OutlinePart::around_cells(&self.context.quirks);
+        if let Some(head) = head {
+            self.table_outline(shape, (index, &slots), outline, closing, head);
+        }
         let lines_from = self.items.len();
         // The bottom lines below the row round a half dot by the rests at its end.
         self.table_twips.row_end = end.filter(|_| slots.iter().all(|slot| slot.gaps.is_none()));
@@ -722,16 +738,7 @@ impl Layout<'_> {
         merges.lines = self.cut_at_junctions(lines_from, &above, &slots, &shape.grid.table.part);
         // Word paints each filled cell's top margin again after the row's borders.
         self.top_bands(&slots, (row_top, inner), lines_from);
-        // With cell spacing, the row also holds its cells' bottom lines and the spacing below
-        // them.
-        let bottoms = Shape::bottoms(&slots);
-        let opening = shape.grid.opening_line(index, edges.above);
-        self.table_outline(
-            shape,
-            (index, &slots),
-            (top, top + height + bottoms),
-            (opening, OutlineEnd::of_row(shape, index)),
-        );
+        self.table_outline(shape, (index, &slots), outline, closing, rest);
         // Each cell cuts what it draws at its clip, on a target that does.
         self.clip_row(
             (shape, index),
@@ -1144,12 +1151,13 @@ impl Layout<'_> {
         // The text of a cell keeps out of the floating tables and the wraps of the drawings of
         // that cell only, and below the bands that intrude into the cell horizontally.
         let outer = self.swap_cell_state(self.cell_state(slot, top, moved_on));
-        // A deleted cell shows a balloon beside its first line.
-        if let Some(deletion) = &slot.cell.deletion {
-            self.note_deleted_cell(deletion, self.y);
-        }
+        let first_top = self.y;
         // A cell that hides its end-of-cell mark leaves out an empty unnumbered last paragraph.
         self.cell_blocks(self.cell_shown_blocks(slot.cell), page);
+        // A deleted cell shows a balloon beside its first line.
+        if let Some(deletion) = &slot.cell.deletion {
+            self.note_deleted_cell(deletion, (page, first_top, lines));
+        }
         // Automatic space after the last paragraph adds nothing to the cell, but where the
         // paragraph keeps it there.
         // Contextual spacing compares the cell's last paragraph against the next paragraph in

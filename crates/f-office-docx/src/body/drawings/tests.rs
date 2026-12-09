@@ -80,13 +80,13 @@ fn visits_each_drawing_after_the_drawing_that_holds_it_in_the_order_of_the_docum
                 vec![group],
             ))),
         ]),
-        Block::Table(Table {
+        Block::Table(Box::new(Table {
             rows: vec![Row {
                 cells: vec![cell],
                 ..Row::default()
             }],
             ..Table::default()
-        }),
+        })),
     ];
     let mut visited = Vec::new();
     visit_drawings(&mut blocks, &mut |drawing| {

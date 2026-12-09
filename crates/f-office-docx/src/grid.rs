@@ -92,6 +92,12 @@ impl Dot {
         })
     }
 
+    /// The dots in an inch, to the nearest whole dot.
+    #[must_use]
+    pub const fn dots_per_inch(self) -> i64 {
+        f_office_units::div_round(Length::UNITS_PER_INCH * self.per, self.units)
+    }
+
     /// `count` dots as a length, to the nearest half-EMU, a half up: exact at a resolution
     /// whose dot is a whole number of half-EMUs.
     #[must_use]

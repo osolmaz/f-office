@@ -7,7 +7,7 @@
 
 use f_office_units::binary32::Binary32;
 use f_office_units::scale::{PERCENT, TENTHS, TENTHS_OF_MM_PER_INCH, THOUSANDTHS};
-use f_office_units::{div_round, lowest_terms};
+use f_office_units::{Length, div_round, div_round_i128, lowest_terms};
 
 use crate::{Fraction, Orientation};
 
@@ -21,6 +21,20 @@ pub enum DocumentedSide {
 }
 
 impl DocumentedSide {
+    /// The side's exact length.
+    #[must_use]
+    pub const fn length(self) -> Length {
+        match self {
+            Self::Millimetres(millimetres) => Length::from_units(div_round(
+                millimetres * Length::UNITS_PER_INCH * TENTHS,
+                TENTHS_OF_MM_PER_INCH,
+            )),
+            Self::InchThousandths(thousandths) => {
+                Length::from_units(div_round(thousandths * Length::UNITS_PER_INCH, THOUSANDTHS))
+            }
+        }
+    }
+
     /// The side as whole mm and as dots at `dots_per_inch`, each rounded a half up.
     #[must_use]
     pub const fn form_side(self, dots_per_inch: i64) -> FormSide {
@@ -121,6 +135,32 @@ pub struct ClassRule {
     pub last: PaperForm,
 }
 
+impl ClassRule {
+    /// The width and height of the paper form that the rule gives a page `width` by `height` in
+    /// a section of `orientation`, whose sides count in written dots at `dots_per_inch`, each
+    /// rounded a half up: the form's documented sides, across and down as the page takes the
+    /// form.
+    #[must_use]
+    pub fn paper(
+        &self,
+        (width, height): (Length, Length),
+        orientation: Orientation,
+        dots_per_inch: i64,
+    ) -> (Length, Length) {
+        let dots = |side: Length| {
+            i64::try_from(div_round_i128(
+                i128::from(side.units()) * i128::from(dots_per_inch),
+                i128::from(Length::UNITS_PER_INCH),
+            ))
+            .unwrap_or(i64::MAX)
+        };
+        let form = SizedRule::of(self, dots_per_inch)
+            .form((dots(width), dots(height)), orientation)
+            .form;
+        (form.across.length(), form.down.length())
+    }
+}
+
 /// A paper form with its sides in the writer's dots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SizedForm {
@@ -145,7 +185,11 @@ impl SizedForm {
     /// The form turned a quarter: its height side across and its width side down.
     const fn turned(self) -> Self {
         Self {
-            form: self.form,
+            form: PaperForm {
+                across: self.form.down,
+                down: self.form.across,
+                ..self.form
+            },
             across: self.down,
             down: self.across,
         }

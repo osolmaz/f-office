@@ -367,12 +367,17 @@ async fn selection_annotations_pinned_compare_and_undo_work_end_to_end() {
     );
     assert_eq!(code, 200);
 
+    // An agent's edit writes the file and reloads it under the document's write lock.
+    let canonical = doc_path.canonicalize().expect("canonical");
+    let write_lock = srv.pool.write_lock_for(&canonical);
+    let guard = write_lock.lock().await;
     make_docx(&doc_path, "Updated Annual Forecast");
     let changed = srv
         .pool
         .reload_from_disk(&doc_id, "agent", "Updated heading", vec!["p1".to_owned()])
         .await
         .expect("reload");
+    drop(guard);
     assert!(changed);
     let snap = srv.store.read(Clone::clone);
     let doc_v2 = snap.docs.get(&doc_id).expect("doc");
@@ -421,6 +426,61 @@ async fn selection_annotations_pinned_compare_and_undo_work_end_to_end() {
         .call()
         .expect("del ann");
     assert_eq!(del_ann.status().as_u16(), 200);
+
+    srv.stop().await;
+}
+
+/// An undo, a redo or an agent's edit writes the file and reloads it under the document's write
+/// lock. While the lock is held, the file watcher must not reload the file, or it would record
+/// that write as an edit on disk and clear the redo history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_watcher_waits_for_the_write_lock_before_it_reloads() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let doc_path = tmp.path().join("locked.docx");
+    make_docx(&doc_path, "First text");
+    let srv = TestServerHandle::start(Vec::new(), tmp.path().join("undo")).await;
+    let (_, open_val) = auth_post(&srv, "/api/workspace/open", &json!({ "path": doc_path }));
+    let doc_id = open_val["doc_id"].as_str().expect("doc_id").to_owned();
+    let rev_of = |srv: &TestServerHandle| {
+        srv.store
+            .read(|state| state.docs.get(&doc_id).map(|doc| doc.rev.clone()))
+            .expect("open")
+    };
+    let rev_before = rev_of(&srv);
+    // Two polls of the file watcher, so that it holds the file's stamp before the write.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let canonical = doc_path.canonicalize().expect("canonical");
+    let write_lock = srv.pool.write_lock_for(&canonical);
+    let guard = write_lock.lock().await;
+    make_docx(&doc_path, "Second text, which is longer than the first");
+    // Three polls of the file watcher while the lock is held.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert_eq!(
+        rev_of(&srv),
+        rev_before,
+        "the file watcher reloaded under the lock"
+    );
+    let changed = srv
+        .pool
+        .reload_from_disk(&doc_id, "undo", "Undid last change", Vec::new())
+        .await
+        .expect("reload");
+    assert!(changed);
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let sources: Vec<String> = srv.store.read(|state| {
+        state.docs[&doc_id]
+            .undo
+            .iter()
+            .map(|entry| entry.source.clone())
+            .collect()
+    });
+    assert!(
+        !sources.iter().any(|source| source == "disk"),
+        "the file watcher recorded the locked write as an edit on disk: {sources:?}"
+    );
 
     srv.stop().await;
 }

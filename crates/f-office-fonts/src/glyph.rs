@@ -74,6 +74,18 @@ impl FontDb {
         Some(glyph.to_u32())
     }
 
+    /// Returns whether the character map of the face `id` gives a glyph for `ch`, as
+    /// [`FontDb::glyph_id`] reads it. A face of a font file of a folder whose bytes have not
+    /// loaded answers from its `cmap` table alone, which is read once, so that the question
+    /// loads no file. Returns `false` for an unknown face.
+    #[must_use]
+    pub fn maps_character(&self, id: FontId, ch: char) -> bool {
+        self.face(id)
+            .and_then(|face| face.source.charmap_font(face.index))
+            .and_then(|font| font.charmap().map_unicode(ch))
+            .is_some()
+    }
+
     /// Returns the advance width of a glyph from `hmtx`, in font units and without hinting.
     ///
     /// Returns `None` for an unknown face or a glyph that the font does not have.

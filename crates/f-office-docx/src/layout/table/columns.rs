@@ -13,6 +13,7 @@ use f_office_units::{Length, div_round, div_round_i128};
 use super::shape::{Context, PageEdges, TableGrid, row_spans};
 use super::{Slot, Span, width};
 use crate::layout::Column;
+use crate::layout::decisions::TableRules;
 use crate::mode::ModeRules;
 use crate::params::{
     FIXED_TABLE_GRID_TOLERANCE, MAX_TABLE_UNBROKEN_CONTENT, MIN_TABLE_CELL_CONTENT,
@@ -546,7 +547,7 @@ pub(super) fn intrinsic_table_bounds(
         rounding: None,
         twip_rest: Length::ZERO,
         halves_away_from: None,
-        text_rest: Length::ZERO,
+        text_start: super::shape::TextStart::default(),
         outer_place: None,
         table_rules: context.table_rules,
         device: context.device,
@@ -898,6 +899,7 @@ fn resolve_percent_widths(
     scanned: &mut ScannedTable,
     preferred: Option<Length>,
     room: Length,
+    rules: &TableRules,
 ) -> bool {
     if preferred.is_some() {
         propagate_exact_percent_spans(scanned);
@@ -907,7 +909,7 @@ fn resolve_percent_widths(
         && scanned.phantom_dxa.iter().all(Option::is_none);
     let pct_target = preferred.or_else(|| implied_auto_pct_target(scanned, all_pct, room));
     match pct_target {
-        Some(target) => assign_percent_widths(scanned, target, all_pct),
+        Some(target) => assign_percent_widths(scanned, target, all_pct, rules),
         None => assign_dxa_widths(scanned),
     }
     all_pct
@@ -1037,18 +1039,28 @@ fn ceil_ratio_twips(len: Length, num: i64, den: i64) -> Option<Length> {
     Length::from_twips(i64::try_from(needed).ok()?)
 }
 
-fn assign_clamped_pct(
+/// The fiftieths that each of `percents` takes, in their order: its percent, as much as the
+/// percents before it leave of the whole.
+fn clamped_percents(percents: impl Iterator<Item = i64>) -> Vec<i64> {
+    let mut remaining = FULL_PERCENT;
+    percents
+        .map(|pct| {
+            let take = pct.min(remaining);
+            remaining -= take;
+            take
+        })
+        .collect()
+}
+
+/// Sets the asked width of the percent column `col` of `ncols`, of `pct` fiftieths, to `twips`
+/// and the cell spacing beside it.
+fn assign_percent_twips(
     spec: &mut ColumnSpec,
-    col: usize,
-    ncols: usize,
+    (col, ncols): (usize, usize),
     spacing: Option<Length>,
-    table_twips: i64,
     pct: i64,
-    remaining: &mut i64,
+    twips: i64,
 ) {
-    let take = pct.min(*remaining);
-    *remaining -= take;
-    let twips = div_round(table_twips.saturating_mul(take), FULL_PERCENT);
     if let Some(len) = Length::from_twips(twips) {
         spec.asked = AskedWidth::Percent {
             fiftieths: pct,
@@ -1057,7 +1069,15 @@ fn assign_clamped_pct(
     }
 }
 
-fn assign_percent_widths(scanned: &mut ScannedTable, target: Length, all_pct: bool) {
+/// Resolves the percent and twip widths of the columns against the table's width `target`. A
+/// table whose every column is a percent rounds each share alone, and the fit fills it to its
+/// width later; a table with other columns rounds its percent shares by the target's rules.
+fn assign_percent_widths(
+    scanned: &mut ScannedTable,
+    target: Length,
+    all_pct: bool,
+    rules: &TableRules,
+) {
     let ncols = scanned.specs.len();
     let total_spacing: Length = (0..ncols)
         .map(|j| spacing_for_column(j, ncols, scanned.spacing))
@@ -1067,7 +1087,10 @@ fn assign_percent_widths(scanned: &mut ScannedTable, target: Length, all_pct: bo
         assign_all_percent_widths(scanned, table_twips);
         return;
     }
-    let mut remaining = FULL_PERCENT;
+    let takes = clamped_percents(scanned.raw_pct.iter().flatten().copied());
+    let mut widths = rules
+        .percent_twips(table_twips, &takes, FULL_PERCENT)
+        .into_iter();
     for (j, ((spec, pct), dxa)) in scanned
         .specs
         .iter_mut()
@@ -1076,15 +1099,9 @@ fn assign_percent_widths(scanned: &mut ScannedTable, target: Length, all_pct: bo
         .enumerate()
     {
         if let Some(pct) = *pct {
-            assign_clamped_pct(
-                spec,
-                j,
-                ncols,
-                scanned.spacing,
-                table_twips,
-                pct,
-                &mut remaining,
-            );
+            if let Some(twips) = widths.next() {
+                assign_percent_twips(spec, (j, ncols), scanned.spacing, pct, twips);
+            }
         } else if let Some(dxa) = *dxa {
             spec.asked = AskedWidth::Fixed {
                 width: dxa,
@@ -1118,17 +1135,10 @@ fn assign_all_percent_widths(scanned: &mut ScannedTable, table_twips: i64) {
             return;
         }
     }
-    let mut remaining = FULL_PERCENT;
-    for (j, (spec, pct)) in scanned.specs.iter_mut().zip(pcts).enumerate() {
-        assign_clamped_pct(
-            spec,
-            j,
-            ncols,
-            scanned.spacing,
-            table_twips,
-            pct,
-            &mut remaining,
-        );
+    let takes = clamped_percents(pcts.iter().copied());
+    for (j, ((spec, pct), take)) in scanned.specs.iter_mut().zip(pcts).zip(takes).enumerate() {
+        let twips = div_round(table_twips.saturating_mul(take), FULL_PERCENT);
+        assign_percent_twips(spec, (j, ncols), scanned.spacing, pct, twips);
     }
 }
 
@@ -2251,7 +2261,8 @@ impl TableGrid<'_> {
         cells: &[Vec<CellContent>],
     ) -> Vec<ColumnSpec> {
         let mut scanned = scan_rows(self, ncols, cells);
-        let all_pct_resolved = resolve_percent_widths(&mut scanned, preferred, room);
+        let all_pct_resolved =
+            resolve_percent_widths(&mut scanned, preferred, room, &self.table_rules);
         let pre_pct = propagate_span_widths(&mut scanned, preferred, all_pct_resolved);
         propagate_span_bounds(
             &mut scanned.specs,

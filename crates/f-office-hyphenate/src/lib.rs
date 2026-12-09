@@ -1,27 +1,31 @@
 //! Hyphenation points of words.
 //!
 //! A point is a place inside a word where a line may end with a hyphen, given as the number of
-//! letters before it. [`points`] gives the points of a word in a [`Language`]: from the
-//! language's list of words with their points when the word is in it, and else from the
-//! language's hyphenation patterns (Liang's method). A list holds the points that leave at
-//! least [`LISTED_BEFORE`] letters before them and [`LISTED_AFTER`] after them; the patterns give
-//! a listed word's points nearer its edges. The fewest letters that a point leaves before and
-//! after it are the caller's rule.
+//! letters before it. [`HyphenationPatterns::points`] gives the points of a word in a
+//! [`Language`]: from the language's list of words with their points when the word is in it,
+//! and else from the language's hyphenation patterns (Liang's method). A list holds the points
+//! that leave at least [`LISTED_BEFORE`] letters before them and [`LISTED_AFTER`] after them; the
+//! patterns give a listed word's points nearer its edges. The fewest letters that a point leaves
+//! before and after it are the caller's rule.
+//!
+//! The caller owns the patterns that it hyphenates with, as it owns its fonts: a
+//! [`HyphenationPatterns`] value holds the languages embedded in the build and those that the
+//! caller loads into it, and nothing that one caller loads changes what another gets.
 //!
 //! The patterns are files of the hyph-utf8 project under permissive licences (MIT, LPPL, BSD, or
 //! FSF All-Permissive), each with its copyright and licence notice in the crate's folder `data`.
 //! English, French, and Spanish are always embedded; German and the remaining
 //! languages are embedded when the default `extended-languages` feature is enabled and can
-//! otherwise be loaded on demand with [`load_patterns`]. The word lists (`words-en.txt`,
+//! otherwise be loaded with [`HyphenationPatterns::load`]. The word lists (`words-en.txt`,
 //! `words-fr.txt`, `words-es.txt`) hold the points that Word for Windows gives words of general
 //! word lists, for the words where they differ from those of the patterns: one word a line, with
 //! a hyphen at each point.
 
 mod liang;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use liang::{Patterns, split_marked};
 
@@ -33,8 +37,8 @@ pub const LISTED_BEFORE: usize = 2;
 /// leave fewer letters after them come from the patterns.
 pub const LISTED_AFTER: usize = 3;
 
-/// Maximum byte size accepted by [`load_patterns`] for a single hyph-utf8 `.tex` pattern blob
-/// (1 MiB).
+/// Maximum byte size accepted by [`HyphenationPatterns::load`] for a single hyph-utf8 `.tex`
+/// pattern blob (1 MiB).
 pub const MAX_PATTERN_BYTES: usize = 1_048_576;
 
 /// All languages recognized by [`Language`].
@@ -58,7 +62,7 @@ pub const ALL_LANGUAGES: &[Language] = &[
     Language::Ukrainian,
 ];
 
-/// Why [`load_patterns`] rejected a pattern blob.
+/// Why [`HyphenationPatterns::load`] rejected a pattern blob.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoadError {
@@ -196,47 +200,6 @@ impl Language {
         }
     }
 
-    /// Static slot holding the parsed patterns for `self`.
-    fn slot(self) -> &'static OnceLock<Tables> {
-        static ENGLISH: OnceLock<Tables> = OnceLock::new();
-        static FRENCH: OnceLock<Tables> = OnceLock::new();
-        static SPANISH: OnceLock<Tables> = OnceLock::new();
-        static GERMAN: OnceLock<Tables> = OnceLock::new();
-        static GERMAN_SWISS: OnceLock<Tables> = OnceLock::new();
-        static ITALIAN: OnceLock<Tables> = OnceLock::new();
-        static PORTUGUESE: OnceLock<Tables> = OnceLock::new();
-        static DUTCH: OnceLock<Tables> = OnceLock::new();
-        static RUSSIAN: OnceLock<Tables> = OnceLock::new();
-        static POLISH: OnceLock<Tables> = OnceLock::new();
-        static TURKISH: OnceLock<Tables> = OnceLock::new();
-        static SWEDISH: OnceLock<Tables> = OnceLock::new();
-        static NORWEGIAN_BOKMAL: OnceLock<Tables> = OnceLock::new();
-        static NORWEGIAN_NYNORSK: OnceLock<Tables> = OnceLock::new();
-        static DANISH: OnceLock<Tables> = OnceLock::new();
-        static GREEK: OnceLock<Tables> = OnceLock::new();
-        static UKRAINIAN: OnceLock<Tables> = OnceLock::new();
-
-        match self {
-            Self::English => &ENGLISH,
-            Self::French => &FRENCH,
-            Self::Spanish => &SPANISH,
-            Self::German => &GERMAN,
-            Self::GermanSwiss => &GERMAN_SWISS,
-            Self::Italian => &ITALIAN,
-            Self::Portuguese => &PORTUGUESE,
-            Self::Dutch => &DUTCH,
-            Self::Russian => &RUSSIAN,
-            Self::Polish => &POLISH,
-            Self::Turkish => &TURKISH,
-            Self::Swedish => &SWEDISH,
-            Self::NorwegianBokmal => &NORWEGIAN_BOKMAL,
-            Self::NorwegianNynorsk => &NORWEGIAN_NYNORSK,
-            Self::Danish => &DANISH,
-            Self::Greek => &GREEK,
-            Self::Ukrainian => &UKRAINIAN,
-        }
-    }
-
     /// Embedded sources for core languages (always compiled in).
     const fn core_sources(self) -> Option<EmbeddedSources> {
         match self {
@@ -310,13 +273,16 @@ impl Language {
         }
     }
 
-    /// The language's patterns and list, read once if embedded or loaded via [`load_patterns`].
-    fn tables(self) -> Option<&'static Tables> {
-        let cell = self.slot();
-        if let Some(loaded) = cell.get() {
-            return Some(loaded);
-        }
+    /// The patterns and the list of the language as the build embeds them, read once in a
+    /// process: a cache of constant data, so a call gives the same tables whenever it comes.
+    fn embedded_tables(self) -> Option<&'static Tables> {
+        static EMBEDDED: [OnceLock<Tables>; ALL_LANGUAGES.len()] =
+            [const { OnceLock::new() }; ALL_LANGUAGES.len()];
         let sources = self.embedded_sources()?;
+        let index = ALL_LANGUAGES
+            .iter()
+            .position(|language| *language == self)?;
+        let cell = EMBEDDED.get(index)?;
         Some(cell.get_or_init(|| Tables {
             patterns: Patterns::read_with_exceptions(sources.patterns, sources.extra_exceptions),
             listed: read_list(sources.word_list),
@@ -324,42 +290,150 @@ impl Language {
     }
 }
 
-/// Whether hyphenation patterns for `language` are available (either embedded in this build or
-/// loaded at runtime via [`load_patterns`]).
-#[must_use]
-pub fn is_loaded(language: Language) -> bool {
-    language.slot().get().is_some() || language.embedded_sources().is_some()
+/// The hyphenation patterns that a caller hyphenates with: the languages of the build that it
+/// takes ([`Self::embedded`]) and those that it loads ([`Self::load`]). The caller owns them, as
+/// it owns its fonts, and passes them to each layout; a clone shares the loaded tables. Two
+/// values are equal when they hold the same embedded languages and the same loaded tables.
+#[derive(Clone)]
+pub struct HyphenationPatterns {
+    /// The languages whose embedded tables the value holds.
+    embedded: BTreeSet<Language>,
+    /// The tables that the caller loaded, of languages that are not in `embedded`.
+    loaded: BTreeMap<Language, Arc<Tables>>,
 }
 
-/// Loads a `hyph-utf8` `.tex` pattern file at runtime for `language` (used in lean builds without
-/// the `extended-languages` feature, such as browser WebAssembly bundles).
-///
-/// Returns `Ok(true)` if the patterns were newly installed, or `Ok(false)` if `language` already
-/// has patterns available.
-///
-/// # Errors
-///
-/// Returns [`LoadError::TooLarge`] if `patterns_tex` exceeds [`MAX_PATTERN_BYTES`], or
-/// [`LoadError::Empty`] if no `\patterns{...}` entries were parsed.
-pub fn load_patterns(language: Language, patterns_tex: &str) -> Result<bool, LoadError> {
-    if patterns_tex.len() > MAX_PATTERN_BYTES {
-        return Err(LoadError::TooLarge {
-            bytes: patterns_tex.len(),
-            limit: MAX_PATTERN_BYTES,
-        });
+impl HyphenationPatterns {
+    /// The patterns of every language that the build embeds: English, French and Spanish, and
+    /// the other languages of [`ALL_LANGUAGES`] with the feature `extended-languages`.
+    #[must_use]
+    pub fn embedded() -> Self {
+        Self {
+            embedded: ALL_LANGUAGES
+                .iter()
+                .copied()
+                .filter(|language| language.embedded_sources().is_some())
+                .collect(),
+            loaded: BTreeMap::new(),
+        }
     }
-    if is_loaded(language) {
-        return Ok(false);
+
+    /// The patterns of no language, into which a caller loads only the languages that it wants.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            embedded: BTreeSet::new(),
+            loaded: BTreeMap::new(),
+        }
     }
-    let patterns = Patterns::read(patterns_tex);
-    if patterns.is_empty() {
-        return Err(LoadError::Empty);
+
+    /// Whether the value holds the patterns of `language`.
+    #[must_use]
+    pub fn has(&self, language: Language) -> bool {
+        self.embedded.contains(&language) || self.loaded.contains_key(&language)
     }
-    let tables = Tables {
-        patterns,
-        listed: HashMap::new(),
-    };
-    Ok(language.slot().set(tables).is_ok())
+
+    /// Loads a `hyph-utf8` `.tex` pattern file for `language` into this value, such as for a
+    /// language that a lean build (without `extended-languages`) does not embed.
+    ///
+    /// Returns `Ok(true)` if the patterns were newly loaded, or `Ok(false)` if the value already
+    /// holds patterns of `language`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoadError::TooLarge`] if `patterns_tex` exceeds [`MAX_PATTERN_BYTES`], or
+    /// [`LoadError::Empty`] if no `\patterns{...}` entries were parsed.
+    pub fn load(&mut self, language: Language, patterns_tex: &str) -> Result<bool, LoadError> {
+        if patterns_tex.len() > MAX_PATTERN_BYTES {
+            return Err(LoadError::TooLarge {
+                bytes: patterns_tex.len(),
+                limit: MAX_PATTERN_BYTES,
+            });
+        }
+        if self.has(language) {
+            return Ok(false);
+        }
+        let patterns = Patterns::read(patterns_tex);
+        if patterns.is_empty() {
+            return Err(LoadError::Empty);
+        }
+        let tables = Tables {
+            patterns,
+            listed: HashMap::new(),
+        };
+        self.loaded.insert(language, Arc::new(tables));
+        Ok(true)
+    }
+
+    /// The tables of `language`, or `None` when the value holds no patterns of it.
+    fn tables(&self, language: Language) -> Option<&Tables> {
+        if self.embedded.contains(&language) {
+            return language.embedded_tables();
+        }
+        self.loaded.get(&language).map(Arc::as_ref)
+    }
+
+    /// The points of `word`, a word of letters, in `language`, as the numbers of letters before
+    /// them, in increasing order, from 1 letter before to 1 letter after: the caller keeps those
+    /// that leave enough letters on each side. The word counts in lower case; a word whose lower
+    /// case has another number of letters has no points, and so has every word of a language
+    /// whose patterns the value does not hold.
+    #[must_use]
+    pub fn points(&self, language: Language, word: &str) -> Vec<usize> {
+        let Some(lower) = lowercase_word(language, word) else {
+            return Vec::new();
+        };
+        let Some(tables) = self.tables(language) else {
+            return Vec::new();
+        };
+        tables.points(&lower)
+    }
+
+    /// The points that the patterns of `language` alone give `word`, a word of letters, in the
+    /// range that the lists cover: those that leave at least [`LISTED_BEFORE`] letters before
+    /// them and [`LISTED_AFTER`] after them.
+    #[must_use]
+    pub fn pattern_points(&self, language: Language, word: &str) -> Vec<usize> {
+        let Some(lower) = lowercase_word(language, word) else {
+            return Vec::new();
+        };
+        let Some(tables) = self.tables(language) else {
+            return Vec::new();
+        };
+        let letters = lower.chars().count();
+        let mut points = tables.patterns.points(&lower);
+        points.retain(|point| listed_range(*point, letters));
+        points
+    }
+}
+
+impl Default for HyphenationPatterns {
+    /// The patterns that the build embeds ([`Self::embedded`]).
+    fn default() -> Self {
+        Self::embedded()
+    }
+}
+
+impl PartialEq for HyphenationPatterns {
+    fn eq(&self, other: &Self) -> bool {
+        self.embedded == other.embedded
+            && self.loaded.len() == other.loaded.len()
+            && self.loaded.iter().zip(&other.loaded).all(
+                |((language, tables), (other_language, other_tables))| {
+                    language == other_language && Arc::ptr_eq(tables, other_tables)
+                },
+            )
+    }
+}
+
+impl Eq for HyphenationPatterns {}
+
+impl fmt::Debug for HyphenationPatterns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HyphenationPatterns")
+            .field("embedded", &self.embedded)
+            .field("loaded", &self.loaded.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// The patterns and the list of one language.
@@ -369,7 +443,8 @@ struct Tables {
 }
 
 impl Tables {
-    /// The points of `word`, a word of lowercase letters, as [`points`] gives them.
+    /// The points of `word`, a word of lowercase letters, as [`HyphenationPatterns::points`]
+    /// gives them.
     fn points(&self, word: &str) -> Vec<usize> {
         let patterns = self.patterns.points(word);
         let Some(listed) = self.listed.get(word) else {
@@ -425,44 +500,11 @@ fn lowercase_word(language: Language, word: &str) -> Option<String> {
     (lower.chars().count() == word.chars().count()).then_some(lower)
 }
 
-/// The points of `word`, a word of letters, in `language`, as the numbers of letters before
-/// them, in increasing order, from 1 letter before to 1 letter after: the caller keeps those
-/// that leave enough letters on each side. The word counts in lower case; a word whose lower
-/// case has another number of letters has no points. Returns an empty list if `language` has not
-/// been embedded or loaded with [`load_patterns`].
-#[must_use]
-pub fn points(language: Language, word: &str) -> Vec<usize> {
-    let Some(lower) = lowercase_word(language, word) else {
-        return Vec::new();
-    };
-    let Some(tables) = language.tables() else {
-        return Vec::new();
-    };
-    tables.points(&lower)
-}
-
-/// The points that the patterns of `language` alone give `word`, a word of letters, in the
-/// range that the lists cover: those that leave at least [`LISTED_BEFORE`] letters before them
-/// and [`LISTED_AFTER`] after them.
-#[must_use]
-pub fn pattern_points(language: Language, word: &str) -> Vec<usize> {
-    let Some(lower) = lowercase_word(language, word) else {
-        return Vec::new();
-    };
-    let Some(tables) = language.tables() else {
-        return Vec::new();
-    };
-    let letters = lower.chars().count();
-    let mut points = tables.patterns.points(&lower);
-    points.retain(|point| listed_range(*point, letters));
-    points
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        ALL_LANGUAGES, Language, LoadError, MAX_PATTERN_BYTES, Patterns, Tables, is_loaded,
-        load_patterns, pattern_points, points, read_list,
+        ALL_LANGUAGES, HyphenationPatterns, Language, LoadError, MAX_PATTERN_BYTES, Patterns,
+        Tables, read_list,
     };
 
     #[test]
@@ -557,57 +599,91 @@ mod tests {
             #[cfg(feature = "extended-languages")]
             (Language::Ukrainian, "програмування"),
         ];
+        let patterns = HyphenationPatterns::embedded();
         for (language, word) in samples {
-            assert!(is_loaded(language), "{language:?} not loaded");
-            let pts = points(language, word);
+            assert!(patterns.has(language), "{language:?} not embedded");
+            let pts = patterns.points(language, word);
             assert!(!pts.is_empty(), "{language:?} gave no points for {word:?}");
         }
         assert_eq!(
-            points(Language::English, "Hyphenation"),
-            points(Language::English, "hyphenation")
+            patterns.points(Language::English, "Hyphenation"),
+            patterns.points(Language::English, "hyphenation")
         );
         assert_eq!(
-            points(Language::English, "zzhyphenation"),
-            pattern_points(Language::English, "zzhyphenation")
+            patterns.points(Language::English, "zzhyphenation"),
+            patterns.pattern_points(Language::English, "zzhyphenation")
         );
+        assert_eq!(HyphenationPatterns::default(), patterns);
     }
 
     #[cfg(feature = "extended-languages")]
     #[test]
     fn norwegian_bokmal_and_nynorsk_apply_distinct_exceptions() {
         // hyph-nb.tex: at-ten-de (2, 5); hyph-nn.tex: att-en-de (3, 5)
-        assert_eq!(points(Language::NorwegianBokmal, "attende"), vec![2, 5]);
-        assert_eq!(points(Language::NorwegianNynorsk, "attende"), vec![3, 5]);
+        let patterns = HyphenationPatterns::embedded();
+        assert_eq!(
+            patterns.points(Language::NorwegianBokmal, "attende"),
+            vec![2, 5]
+        );
+        assert_eq!(
+            patterns.points(Language::NorwegianNynorsk, "attende"),
+            vec![3, 5]
+        );
     }
 
     #[test]
-    fn load_patterns_enforces_size_limit_and_validates_empty() {
+    fn a_load_enforces_the_size_limit_and_refuses_a_file_without_patterns() {
+        let mut patterns = HyphenationPatterns::empty();
         let huge = "a".repeat(MAX_PATTERN_BYTES + 1);
         assert_eq!(
-            load_patterns(Language::Italian, &huge),
+            patterns.load(Language::Italian, &huge),
             Err(LoadError::TooLarge {
                 bytes: MAX_PATTERN_BYTES + 1,
                 limit: MAX_PATTERN_BYTES,
             })
         );
-        // Already loaded core language is a no-op returning Ok(false).
-        assert_eq!(load_patterns(Language::English, ""), Ok(false));
-    }
-
-    #[cfg(not(feature = "extended-languages"))]
-    #[test]
-    fn runtime_load_patterns_enables_extended_language_on_demand() {
-        assert!(!is_loaded(Language::Italian));
-        assert!(points(Language::Italian, "internazionale").is_empty());
         assert_eq!(
-            load_patterns(Language::Italian, "% empty\n"),
+            patterns.load(Language::Italian, "% empty\n"),
             Err(LoadError::Empty)
         );
-        let tex = include_str!("../data/hyph-it.tex");
-        assert_eq!(load_patterns(Language::Italian, tex), Ok(true));
-        assert!(is_loaded(Language::Italian));
-        assert!(!points(Language::Italian, "internazionale").is_empty());
-        // Second load is an idempotent no-op.
-        assert_eq!(load_patterns(Language::Italian, tex), Ok(false));
+        assert!(!patterns.has(Language::Italian));
+        // An embedded language is already there: the load changes nothing.
+        let mut embedded = HyphenationPatterns::embedded();
+        assert_eq!(embedded.load(Language::English, ""), Ok(false));
+        assert_eq!(embedded, HyphenationPatterns::embedded());
+    }
+
+    /// A pattern file of one pattern, which gives `xxaabbxx` a point after 4 letters.
+    const ONE_PATTERN: &str = "\\patterns{\na1b\n}\n";
+
+    #[test]
+    fn a_load_changes_only_the_value_that_it_loads_into() {
+        let mut loaded = HyphenationPatterns::empty();
+        let other = HyphenationPatterns::empty();
+        assert_eq!(
+            loaded.points(Language::German, "xxaabbxx"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(loaded.load(Language::German, ONE_PATTERN), Ok(true));
+        assert_eq!(loaded.load(Language::German, ONE_PATTERN), Ok(false));
+        assert_eq!(loaded.points(Language::German, "xxaabbxx"), vec![4]);
+        // Neither a value made before the load nor one made after it holds the patterns.
+        for unloaded in [other, HyphenationPatterns::empty()] {
+            assert!(!unloaded.has(Language::German));
+            assert_eq!(
+                unloaded.points(Language::German, "xxaabbxx"),
+                Vec::<usize>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn a_clone_shares_the_loaded_tables_and_another_load_makes_its_own() {
+        let mut loaded = HyphenationPatterns::empty();
+        assert_eq!(loaded.load(Language::German, ONE_PATTERN), Ok(true));
+        assert_eq!(loaded.clone(), loaded);
+        let mut again = HyphenationPatterns::empty();
+        assert_eq!(again.load(Language::German, ONE_PATTERN), Ok(true));
+        assert_ne!(again, loaded);
     }
 }

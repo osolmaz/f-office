@@ -5,7 +5,7 @@ use f_office_paint::DisplayList;
 use f_office_units::Length;
 use f_office_warnings::Name;
 
-use super::{Size, areas, place};
+use super::{Size, areas, place, sized};
 use crate::body::{Section, Sections};
 use crate::chart::{Chart, Columns, Title};
 use crate::floating::{Floating, PageArea, Position, Relative};
@@ -16,10 +16,11 @@ use crate::layout::testing::{
 };
 use crate::layout::{Layout, SectionLayout};
 use crate::numbering::Numbering;
+use crate::profile::Profile;
 use crate::props::Align;
 use crate::quirks::{
-    BlockedLines, BoxLastLine, BoxOutlineLeft, BoxTextTop, LineWrapBand, PolygonPlace, PolygonWrap,
-    StepEnd, VmlBoxOutline,
+    AreaShare, BlockedLines, BoxLastLine, BoxOutlineLeft, BoxTextTop, LineWrapBand, PolygonPlace,
+    PolygonWrap, ShareSize, StepEnd, VmlBoxOutline,
 };
 use crate::styles::{FontTable, Settings, Styles, Theme};
 use crate::text::{Shaper, ShaperSettings};
@@ -31,6 +32,7 @@ fn units(units: i64) -> Length {
 
 #[test]
 fn places_drawings_in_their_areas() {
+    let quirks = Profile::base().quirks();
     let page = areas(units(1000), units(100), units(50));
     let span = |start, end| (units(start), units(end));
     assert_eq!(
@@ -45,6 +47,7 @@ fn places_drawings_in_their_areas() {
             share: None,
         };
         place(
+            &quirks,
             position,
             (units(20), Length::ZERO, Length::ZERO),
             Length::ZERO,
@@ -64,6 +67,7 @@ fn places_drawings_in_their_areas() {
     let sized = (units(20), Length::ZERO, Length::ZERO);
     let shared = |from, value| {
         place(
+            &quirks,
             share(from, value),
             sized,
             Length::ZERO,
@@ -112,7 +116,73 @@ fn places_drawings_in_their_areas() {
 }
 
 #[test]
+fn places_a_drawing_by_a_share_of_its_area_as_the_target_takes_it() {
+    let page = areas(units(1000), units(100), units(50));
+    let share = Position {
+        from: Relative::Area(PageArea::Page),
+        offset: units(7),
+        align: None,
+        share: Some(4_567),
+    };
+    let at = |quirks: &crate::quirks::Quirks| {
+        place(
+            quirks,
+            share,
+            (units(20), Length::ZERO, Length::ZERO),
+            Length::ZERO,
+            &page,
+            units(300),
+            false,
+        )
+    };
+    // A share that is not a whole tenth of a percent: 4.567% of the page, 45.67, is 46 as
+    // written; the target that cuts shares to whole tenths takes 4.5%.
+    let base = Profile::base();
+    assert_eq!(at(&base.quirks()), units(46));
+    assert_eq!(
+        at(&base.with_variant(AreaShare::WholeTenths).quirks()),
+        units(45)
+    );
+}
+
+#[test]
+fn sizes_a_drawing_by_a_share_of_its_area_as_the_target_takes_it() {
+    let twip = |n: i64| Length::from_units(n * Length::UNITS_PER_TWIP);
+    let horizontal = areas(twip(12_240), twip(1_440), twip(1_440));
+    let vertical = areas(twip(15_840), twip(1_440), twip(1_440));
+    let drawing = Floating {
+        width: twip(100),
+        height: twip(100),
+        relative_width: Some((PageArea::Page, 10_784)),
+        relative_height: Some((PageArea::Margin, 7_613)),
+        ..Floating::default()
+    };
+    // 10.784% of a page 12,240 twips wide is 1,319.96 twips, and 7.613% of the 12,960 twips
+    // between the margins 986.64 twips. The target that cuts shares to whole tenths and puts
+    // the size on the nearest whole twip takes 10.7%, 1,309.68 twips, as 1,310, and 7.6%,
+    // 984.96 twips, as 985.
+    let base = Profile::base();
+    let (exact, _) = sized(&base.quirks(), &drawing, &horizontal, &vertical);
+    let part = |twips: i64, share: i64| {
+        twip(twips)
+            .checked_mul(share)
+            .map(|part| part.div_toward_zero(f_office_units::scale::DRAWING_WHOLE))
+    };
+    assert_eq!(
+        (Some(exact.width), Some(exact.height)),
+        (part(12_240, 10_784), part(12_960, 7_613))
+    );
+    let word = base
+        .with_variant(AreaShare::WholeTenths)
+        .with_variant(ShareSize::NearestTwip)
+        .quirks();
+    let (rounded, _) = sized(&word, &drawing, &horizontal, &vertical);
+    assert_eq!((rounded.width, rounded.height), (twip(1_310), twip(985)));
+}
+
+#[test]
 fn aligns_a_drawing_with_its_effect_extent() {
+    let quirks = Profile::base().quirks();
     let page = areas(units(1000), units(100), units(50));
     // An effect extent of 4 at the left and 10 at the right aligns with the box: the box
     // starts 4 in, ends 10 short of the end, and is centered with them.
@@ -125,6 +195,7 @@ fn aligns_a_drawing_with_its_effect_extent() {
     let effect = (units(20), units(4), units(10));
     let at = |align| {
         place(
+            &quirks,
             aligned(align),
             effect,
             Length::ZERO,
@@ -140,6 +211,7 @@ fn aligns_a_drawing_with_its_effect_extent() {
 
 #[test]
 fn centers_vml_drawings_on_whole_twips_and_drawingml_on_half_twips() {
+    let quirks = Profile::base().quirks();
     let twip = |n: i64| Length::from_units(n * Length::UNITS_PER_TWIP);
     let vertical = areas(twip(15_840), twip(1_440), twip(1_440));
     let horizontal = areas(twip(12_240), twip(1_440), twip(1_440));
@@ -152,21 +224,53 @@ fn centers_vml_drawings_on_whole_twips_and_drawingml_on_half_twips() {
     let odd = (twip(2_001), Length::ZERO, Length::ZERO);
     // VML floors odd-twip centering to whole twips (1440 + 5479 = 6919 tw, 1440 + 3679 = 5119 tw).
     assert_eq!(
-        place(center, odd, Length::ZERO, &vertical, Length::ZERO, true),
+        place(
+            &quirks,
+            center,
+            odd,
+            Length::ZERO,
+            &vertical,
+            Length::ZERO,
+            true
+        ),
         twip(6_919)
     );
     assert_eq!(
-        place(center, odd, Length::ZERO, &horizontal, Length::ZERO, true),
+        place(
+            &quirks,
+            center,
+            odd,
+            Length::ZERO,
+            &horizontal,
+            Length::ZERO,
+            true
+        ),
         twip(5_119)
     );
     // DrawingML keeps half-twips (6919.5 tw, 5119.5 tw).
     let half_twip = Length::UNITS_PER_TWIP / 2;
     assert_eq!(
-        place(center, odd, Length::ZERO, &vertical, Length::ZERO, false),
+        place(
+            &quirks,
+            center,
+            odd,
+            Length::ZERO,
+            &vertical,
+            Length::ZERO,
+            false
+        ),
         Length::from_units(6_919 * Length::UNITS_PER_TWIP + half_twip)
     );
     assert_eq!(
-        place(center, odd, Length::ZERO, &horizontal, Length::ZERO, false),
+        place(
+            &quirks,
+            center,
+            odd,
+            Length::ZERO,
+            &horizontal,
+            Length::ZERO,
+            false
+        ),
         Length::from_units(5_119 * Length::UNITS_PER_TWIP + half_twip)
     );
 }

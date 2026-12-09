@@ -499,6 +499,25 @@ fn replaces_and_removes_an_element_that_equals_its_expect() {
     );
 }
 
+/// Word reads each Strict namespace as its Transitional twin, in a document of either form:
+/// an expect value and a new element that declare a namespace of the other form than the
+/// paragraph read as the same markup.
+#[test]
+fn reads_a_strict_namespace_of_an_expect_and_a_value_as_its_transitional_twin() {
+    let strict = |text: &str| {
+        format!(
+            r#"<w:p><s:r xmlns:s="http://purl.oclc.org/ooxml/wordprocessingml/main"><s:t xml:space="preserve">{text}</s:t></s:r></w:p>"#
+        )
+    };
+    let file = File::new(&format!("{}{}{}", p("one"), strict("two"), p("end")));
+    let (main, blocks) = file.edited(&[
+        replace_node(address("p1"), Some(&strict("one")), &strict("ONE")),
+        remove_node(address("p2"), Some(&p("two"))),
+    ]);
+    assert_eq!(texts(&blocks), ["ONE", "end"]);
+    assert!(main.contains("ONE"), "{main}");
+}
+
 #[test]
 fn changes_an_attribute_and_the_text_of_an_element() {
     let body = r#"<w:p><w:pPr><w:jc w:val="left"/></w:pPr><w:r><w:t>one</w:t></w:r></w:p>"#;
@@ -523,6 +542,25 @@ fn changes_an_attribute_and_the_text_of_an_element() {
     ]);
     assert!(xml.contains("<w:jc/>"), "{xml}");
     assert!(xml.contains(r#"<w:r w:rsidR="00A1B2C3">"#), "{xml}");
+}
+
+#[test]
+fn changes_an_attribute_where_and_as_the_part_writes_it() {
+    let body = "<w:p><w:pPr><w:jc w:val = 'a>/b'  /></w:pPr><w:r><w:t>one</w:t></w:r></w:p>";
+    let file = File::new(body);
+    let jc = || path("w:document/w:body/w:p/w:pPr/w:jc/@w:val");
+    let (xml, _) = file.edited(&[replace_node(jc(), Some("a>/b"), "c'd")]);
+    assert!(xml.contains("<w:jc w:val = 'c&apos;d'  />"), "{xml}");
+    let (xml, _) = file.edited(&[remove_node(jc(), None)]);
+    assert!(xml.contains("<w:jc  />"), "{xml}");
+    let (xml, _) = file.edited(&[with_value(
+        at(Verb::Add, path("w:document/w:body/w:p/w:pPr/w:jc/@w:rsid")),
+        "1",
+    )]);
+    assert!(
+        xml.contains(r#"<w:jc w:val = 'a>/b'   w:rsid="1"/>"#),
+        "{xml}"
+    );
 }
 
 #[test]

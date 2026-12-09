@@ -98,14 +98,27 @@ describe("errors", () => {
       ),
     ).toMatchObject({ kind: "timeout", retryable: true });
 
+    for (const message of [
+      "corrupt ZIP package: its central directory does not read, as when the file is cut short",
+      "not a ZIP package",
+      "corrupt OLE compound file: its directory does not read",
+    ]) {
+      expect(
+        classifyRuntimeError(new Error(message), "bad.docx"),
+      ).toMatchObject({
+        kind: "damaged",
+        retryable: false,
+      });
+    }
+
     expect(
       classifyRuntimeError(
         new Error(
-          "unreadable ZIP package: its central directory does not read",
+          "the document is encrypted with a password (an OLE compound file that holds the encrypted package)",
         ),
-        "bad.docx",
+        "locked.docx",
       ),
-    ).toMatchObject({ kind: "damaged", retryable: false });
+    ).toMatchObject({ kind: "password-protected", retryable: false });
 
     expect(
       classifyRuntimeError(new DOMException("Aborted", "AbortError"), "a.docx"),

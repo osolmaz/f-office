@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use f_office::{
     Address, ArtPictures, ArtPicturesError, CommentInfo, Configuration, ConfigurationError,
-    DateTime, HyphenationLoadError, Options, RandomAccessRead, Revision, StoryParagraph, Target,
-    TextLine, TextStory,
+    DateTime, HyphenationLanguage, HyphenationLoadError, HyphenationPatterns, Options,
+    RandomAccessRead, Revision, StoryParagraph, Target, TextLine, TextStory,
 };
 use f_office_fonts::{FontDb, FontError};
 use f_office_paint::Page;
@@ -29,6 +29,8 @@ pub enum Error {
     Font(FontError),
     /// The art pictures could not be added.
     Art(ArtPicturesError),
+    /// No hyphenation language has the language tag that the caller gave.
+    HyphenationLanguage(String),
     /// A hyphenation language pattern blob could not be loaded.
     Hyphenation(HyphenationLoadError),
     /// No target has the ID that the caller gave.
@@ -65,6 +67,9 @@ impl fmt::Display for Error {
         match self {
             Self::Font(_) => f.write_str("cannot add the font"),
             Self::Art(_) => f.write_str("cannot add the art pictures"),
+            Self::HyphenationLanguage(tag) => {
+                write!(f, "no hyphenation language has the language tag {tag:?}")
+            }
             Self::Hyphenation(_) => f.write_str("cannot load the hyphenation language"),
             Self::Target(_) => f.write_str("cannot lay out for the target"),
             Self::Docx(_) => f.write_str("cannot open the DOCX file"),
@@ -98,6 +103,7 @@ impl std::error::Error for Error {
             Self::Docx(error) | Self::Pdf(error) => Some(error),
             Self::Raster(error) => Some(error),
             Self::NoPage { .. }
+            | Self::HyphenationLanguage(_)
             | Self::Time(_)
             | Self::MarkupMode(_)
             | Self::Edit(_)
@@ -113,6 +119,9 @@ pub struct Renderer {
     fonts: Rc<RefCell<FontDb>>,
     /// The pictures of the art page borders, which the caller adds beside the fonts.
     art: ArtPictures,
+    /// The hyphenation patterns that the renderer lays out with: those that the build embeds,
+    /// and those that the caller loads ([`Self::load_hyphenation_language`]).
+    hyphenation: HyphenationPatterns,
 }
 
 impl Renderer {
@@ -150,30 +159,51 @@ impl Renderer {
         Ok(count(added))
     }
 
-    /// Loads a `hyph-utf8` `.tex` hyphenation pattern blob at runtime for the language named by
-    /// BCP-47 `tag` (such as `"it"`, `"nl"`, `"ru"`).
+    /// Loads a `hyph-utf8` `.tex` hyphenation pattern blob into the renderer's patterns for the
+    /// language named by BCP-47 `tag` (such as `"it"`, `"nl"`, `"ru"`). As for the fonts, a
+    /// document that is already open keeps its layout, and the documents that the renderer
+    /// opens later hyphenate that language.
     ///
-    /// Returns `Ok(true)` if the patterns were newly loaded, or `Ok(false)` if that language is
-    /// already available.
+    /// Returns `Ok(true)` if the patterns were newly loaded, or `Ok(false)` if the renderer
+    /// already has patterns of that language.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Hyphenation`] when `tag` is unsupported or `patterns_tex` is too large or
-    /// contains no `\patterns{...}` entries.
-    pub fn load_hyphenation_language(&self, tag: &str, patterns_tex: &str) -> Result<bool, Error> {
-        f_office::load_hyphenation_language(tag, patterns_tex).map_err(Error::Hyphenation)
+    /// Returns [`Error::HyphenationLanguage`] when no hyphenation language has the tag, and
+    /// [`Error::Hyphenation`] when `patterns_tex` is too large or contains no `\patterns{...}`
+    /// entries.
+    pub fn load_hyphenation_language(
+        &mut self,
+        tag: &str,
+        patterns_tex: &str,
+    ) -> Result<bool, Error> {
+        let language = HyphenationLanguage::of_tag(tag)
+            .ok_or_else(|| Error::HyphenationLanguage(tag.to_owned()))?;
+        self.hyphenation
+            .load(language, patterns_tex)
+            .map_err(Error::Hyphenation)
     }
 
-    /// Lays out a DOCX file into pages for the target of `options`, with the fonts and the art
-    /// pictures that the renderer has now, and keeps the warnings of what the layout left out or
-    /// drew in another way.
+    /// `options` with the renderer's hyphenation patterns in place of their own: the renderer
+    /// lays out with its patterns, as with its fonts and its art pictures.
+    pub(crate) fn with_patterns(&self, options: &Options) -> Options {
+        let mut options = options.clone();
+        options.hyphenation_patterns.clone_from(&self.hyphenation);
+        options
+    }
+
+    /// Lays out a DOCX file into pages for the target of `options`, with the fonts, the art
+    /// pictures and the hyphenation patterns that the renderer has now (its patterns replace
+    /// those of `options`), and keeps the warnings of what the layout left out or drew in
+    /// another way.
     ///
     /// # Errors
     ///
     /// Returns an error when the data is not a DOCX file that F-Office can read.
     pub fn open_docx(&self, docx: &[u8], options: &Options) -> Result<Document, Error> {
         let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
-        let opened = f_office::Document::open_with_art(docx, &fonts, &self.art, options)
+        let options = self.with_patterns(options);
+        let opened = f_office::Document::open_with_art(docx, &fonts, &self.art, &options)
             .map_err(Error::Docx)?;
         Ok(Document {
             laid_out: opened.value,
@@ -183,7 +213,8 @@ impl Renderer {
     }
 
     /// Lays out a DOCX file into pages from a random-access byte source (such as browser
-    /// `File.slice()` or OPFS) without copying the full archive into memory.
+    /// `File.slice()` or OPFS) without copying the full archive into memory, with the renderer's
+    /// fonts, art pictures and hyphenation patterns, as [`Self::open_docx`] does.
     ///
     /// # Errors
     ///
@@ -194,7 +225,8 @@ impl Renderer {
         options: &Options,
     ) -> Result<Document, Error> {
         let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?;
-        let opened = f_office::Document::open_source_with_art(source, &fonts, &self.art, options)
+        let options = self.with_patterns(options);
+        let opened = f_office::Document::open_source_with_art(source, &fonts, &self.art, &options)
             .map_err(Error::Docx)?;
         Ok(Document {
             laid_out: opened.value,

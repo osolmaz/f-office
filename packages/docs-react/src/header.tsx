@@ -162,8 +162,10 @@ export function DocsReviewButton({ className }: { className?: string }) {
 /**
  * Default Google Docs-style header assembled from the composable primitives.
  * Hosts wanting custom navigation or branding can render their own `<header>` inside
- * {@link DocsProvider} using {@link DocsOutlineButton}, {@link DocsTitle}, {@link DocsPageControls},
- * {@link DocsThemeButton}, and {@link DocsOpenButton}.
+ * {@link DocsProvider} using {@link DocsOutlineButton}, {@link DocsTitle}, {@link DocsThemeButton},
+ * and {@link DocsOpenButton}. Page and zoom controls appear as transient HUDs inside
+ * {@link DocsCanvas} (matching the local app); {@link DocsPageControls} remains exported for hosts
+ * that explicitly want static header controls.
  */
 export function DocsHeader({ className }: { className?: string }) {
   return (
@@ -178,7 +180,6 @@ export function DocsHeader({ className }: { className?: string }) {
       <DocsTitle />
       <DocsMarkupModeSwitcher />
       <DocsReviewButton />
-      <DocsPageControls />
       <DocsThemeButton />
       <DocsOpenButton />
     </header>

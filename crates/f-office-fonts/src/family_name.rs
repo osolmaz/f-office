@@ -64,6 +64,20 @@ impl PartialEq for FamilyName {
 
 impl Eq for FamilyName {}
 
+impl PartialOrd for FamilyName {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Family names sort as [`FamilyName::cmp_name`] sorts them, which agrees with `Eq`: two names
+/// that name one family are equal in the order.
+impl Ord for FamilyName {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_name(&other.0)
+    }
+}
+
 impl Hash for FamilyName {
     fn hash<H: Hasher>(&self, state: &mut H) {
         for byte in folded(&self.0) {
@@ -76,9 +90,26 @@ impl Hash for FamilyName {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
     use std::collections::HashSet;
 
     use super::FamilyName;
+
+    #[test]
+    fn sorts_names_as_it_compares_them() {
+        let courier = FamilyName::from_static("Courier New");
+        assert_eq!(
+            courier.cmp(&FamilyName::new("COURIER NEW")),
+            Ordering::Equal
+        );
+        assert!(FamilyName::new("arial") < courier);
+        assert!(courier < FamilyName::new("Times New Roman"));
+        // Only ASCII letters fold: a full-width capital sorts by its own bytes.
+        assert_ne!(
+            FamilyName::new("ＭＳ").cmp(&FamilyName::new("ｍｓ")),
+            Ordering::Equal
+        );
+    }
 
     #[test]
     fn names_one_family_in_any_case_of_ascii_letters() {

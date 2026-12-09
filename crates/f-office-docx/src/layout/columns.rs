@@ -2,6 +2,8 @@
 //! fit continues at the top of the next column, and only the last column moves on to the next
 //! page. Before a continuous section break, the columns of the page share their text evenly.
 
+use std::rc::Rc;
+
 use f_office_paint::{Item, Rect, Rgb};
 use f_office_units::Length;
 
@@ -12,12 +14,15 @@ use crate::warnings::Limit;
 
 use super::{Layout, decisions};
 
-/// While the columns of a section are balanced: the lowest position that they may fill, and
-/// whether the layout ran past the last column.
+/// While the columns of a section are balanced: the lowest position that they may fill,
+/// whether the layout ran past the last column, how the target balances them, and the number of
+/// placed lines before the trial's first line.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Balance {
     pub(super) limit: Length,
     pub(super) overflowed: bool,
+    pub(super) rule: decisions::ColumnBalance,
+    pub(super) first_line: usize,
 }
 
 /// Where a layout of a section's blocks starts: the chunk of [`Layout::blocks`] and the
@@ -494,6 +499,12 @@ impl Layout<'_> {
     /// limit grows by the smallest height of the section, a line or a paragraph's space
     /// before, rounded up to whole points. The space after of the paragraph before the
     /// section lies above all columns. The next section starts below the longest column.
+    /// Where the target balances by the mean line before mode 15
+    /// (`decisions::column_balance`), the limit grows by the mean height of a line, with the
+    /// line of the empty paragraph that ends the section as one more line; the first column
+    /// takes its first line in any case; the last column need not hold the space after of its
+    /// last paragraph below the limit, and that space takes the next section no lower than the
+    /// limit.
     /// Where the target balances the last page of a section that starts on an earlier page
     /// (`decisions::balanced_last_page`), the columns of that page share the text from its
     /// first paragraph that starts on it in the same way, with the page's top as their top;
@@ -542,13 +553,16 @@ impl Layout<'_> {
                 None => return,
             }
         };
-        let after = if kind == BalanceKind::Continuous {
-            self.hidden_end(blocks)
-                .map_or(Length::ZERO, |(after, _)| after)
+        let (after, end_line) = if kind == BalanceKind::Continuous {
+            (
+                self.hidden_end(blocks)
+                    .map_or(Length::ZERO, |(after, _)| after),
+                self.end_line_height(blocks),
+            )
         } else {
-            Length::ZERO
+            (Length::ZERO, None)
         };
-        self.balance(&mark, after, |layout| {
+        self.balance(&mark, (after, end_line), |layout| {
             layout.plain_blocks(blocks, start, kind);
         });
         self.finish_balanced_blocks(blocks, kind);
@@ -607,7 +621,7 @@ impl Layout<'_> {
                 None => return,
             }
         };
-        self.balance(&mark, Length::ZERO, |layout| {
+        self.balance(&mark, (Length::ZERO, None), |layout| {
             layout.flow_endnotes_from(notes, start);
         });
         self.end_column();
@@ -618,12 +632,24 @@ impl Layout<'_> {
     }
 
     /// Balances the columns on the current page from `mark` by growing the column height limit
-    /// from the mean height by `limit_step` until `flow` fits within the page's columns.
-    fn balance<F: FnMut(&mut Self)>(&mut self, mark: &Mark, after: Length, mut flow: F) {
+    /// from the mean height by `limit_step`, or by `mean_line_step` where the target balances
+    /// by the mean line, until `flow` fits within the page's columns. `after` is the space
+    /// after that the last column holds, and `end_line` the height of the line of the empty
+    /// paragraph that ends the section, when it shows nothing.
+    fn balance<F: FnMut(&mut Self)>(
+        &mut self,
+        mark: &Mark,
+        (after, end_line): (Length, Option<Length>),
+        mut flow: F,
+    ) {
         self.end_column();
         let top = self.column_top;
         let bottom = self.page_bottom();
-        let step = self.limit_step(mark, after);
+        let rule = decisions::column_balance(&self.context.quirks, self.settings.mode_rules);
+        let step = match rule {
+            decisions::ColumnBalance::SmallestStep => self.limit_step(mark, after),
+            decisions::ColumnBalance::MeanLine => self.mean_line_step(mark, end_line),
+        };
         let mut limit = top + self.mean_height(top);
         let mut trials = Trials::Limit;
         for _ in 0..MAX_BALANCE_TRIALS {
@@ -631,6 +657,8 @@ impl Layout<'_> {
             self.balance = Some(Balance {
                 limit,
                 overflowed: false,
+                rule,
+                first_line: self.output.placed.len(),
             });
             flow(self);
             let overflowed = self.balance.take().is_some_and(|b| b.overflowed);
@@ -679,7 +707,7 @@ impl Layout<'_> {
             return None;
         }
         let after = super::paragraph::gap_parts(self.previous.as_ref(), &resolved.props).after;
-        Some((after, resolved.props))
+        Some((after, Rc::unwrap_or_clone(resolved.props)))
     }
 
     /// The mean height of the columns as they filled below `top`: the area of their text
@@ -715,6 +743,52 @@ impl Layout<'_> {
         smallest.up_to_whole(Length::UNITS_PER_POINT)
     }
 
+    /// The step by which the limit of balanced columns grows where the target balances by the
+    /// mean line: the mean height of the upright lines placed after `mark`, each with its
+    /// paragraph's own space before, and of `end_line`, the line of the empty paragraph that
+    /// ends the section.
+    fn mean_line_step(&self, mark: &Mark, end_line: Option<Length>) -> Length {
+        let lines = self.output.placed.get(mark.row.lines..).unwrap_or_default();
+        let heights = lines
+            .iter()
+            .filter(|line| line.upright())
+            .map(|line| line.height + line.before)
+            .chain(end_line);
+        let (total, count) = heights.fold((0_i64, 0_i64), |(total, count), height| {
+            (total.saturating_add(height.units()), count + 1)
+        });
+        Length::from_units(total / count.max(1))
+    }
+
+    /// The height of the line of the empty paragraph that ends a section's `blocks`, when that
+    /// paragraph shows nothing, as its line would be without that.
+    fn end_line_height(&mut self, blocks: &[Block]) -> Option<Length> {
+        let (_, props) = self.hidden_end(blocks)?;
+        let Some(Block::Paragraph(paragraph)) = blocks.last() else {
+            return None;
+        };
+        let numbering = self.numbering.clone();
+        let resolved = self.resolve(paragraph);
+        let (lines, mark, _) = self.prepare(paragraph, &resolved);
+        self.numbering = numbering;
+        let line = lines.first()?;
+        Some(
+            self.line_box_of(line, (mark, lines.len() == 1), &props)
+                .height,
+        )
+    }
+
+    /// Whether a line of a trial of balanced columns stays in the first column where it does
+    /// not fit: the target that balances by the mean line puts the first line there in any
+    /// case.
+    pub(super) fn first_balanced_line(&self) -> bool {
+        self.balance.is_some_and(|balance| {
+            balance.rule == decisions::ColumnBalance::MeanLine
+                && self.column_index == 0
+                && self.output.placed.len() == balance.first_line
+        })
+    }
+
     /// Lays out the blocks from `start` with their columns down to the foot of the page. The
     /// last column holds the space after of its last paragraph, above the empty paragraph that
     /// ends the section: with that space the column must end at the limit, and the mean counts
@@ -729,6 +803,13 @@ impl Layout<'_> {
         if kind == BalanceKind::Continuous
             && let Some((after, _)) = self.hidden_end(blocks)
         {
+            if let Some(balance) = self.balance
+                && balance.rule == decisions::ColumnBalance::MeanLine
+            {
+                // The space after reaches no lower than the limit.
+                self.y = self.y.max((self.y + after).min(balance.limit));
+                return;
+            }
             self.y += after;
             if let Some(balance) = self.balance.as_mut()
                 && self.y > balance.limit
@@ -940,6 +1021,8 @@ impl Layout<'_> {
             story_margins: _,
             style_page: _,
             sections: _,
+            // A result of the cascade for its inputs, which a trial cannot change.
+            resolved_reuse: _,
             // Changed only when a section or a page starts. A trial starts no section:
             // `sections_flow` lays out the blocks of a section between the starts. A trial
             // starts a page only in the open gap that `Self::rewind` names at `pages`.

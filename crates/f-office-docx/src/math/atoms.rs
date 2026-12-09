@@ -44,8 +44,8 @@ pub(super) struct MathPart {
 pub(super) struct ChangeSpan {
     pub(super) start: usize,
     pub(super) end: usize,
-    pub(super) author: String,
-    pub(super) removed: bool,
+    /// The mark of the change's runs.
+    pub(super) mark: crate::authors::ChangeMark,
 }
 
 /// One parsed item in a [`MathPart`], produced by Phase 1 with no spacing decisions.
@@ -454,6 +454,7 @@ pub(super) fn run_with_props(props: RunProps, content: Content) -> Run {
         code_format: None,
         links: Vec::new(),
         display_align: None,
+        format_change: None,
     }
 }
 

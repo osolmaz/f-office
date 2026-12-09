@@ -3,8 +3,8 @@ use f_office_paint::paper_forms::{DocumentedSide, PaperForm, page_entry};
 use f_office_paint::{Orientation, PictureCrop};
 
 use super::{
-    Decimal, Error, Facts, Layer, Merged, OffOr, Overrides, Profile, Section, Setting, Target,
-    WriterTable,
+    Decimal, Error, Facts, Layer, Merged, OffOr, OpenOutcome, Overrides, Profile, Section, Setting,
+    Target, WriterTable, open_outcomes,
 };
 use crate::configuration::{Configuration, NumberSeparators};
 use crate::grid::DOT;
@@ -619,9 +619,11 @@ fn keeps_each_font_environment_as_its_table_writes_it() {
     for target in Target::all() {
         let profile = Profile::of(target).unwrap();
         let table = super::environment_table(profile.font_environment_path()).unwrap();
-        // The symbol fonts' widths are no part of the environment and stay with the table.
+        // The symbol fonts' widths and the files' metrics are no part of the environment and
+        // stay with the table.
         let mut written = super::fonts::table(profile.font_environment());
         written.symbol_font.clone_from(&table.symbol_font);
+        written.file_metrics.clone_from(&table.file_metrics);
         assert!(written == *table, "{target}");
     }
 }
@@ -1399,5 +1401,24 @@ fn no_profile_refuses_a_fault_that_an_earlier_profile_of_its_chain_opens() {
                 }
             }
         }
+    }
+}
+
+/// Word for Windows opens a file whose paragraph holds a break or a tab without a run, and
+/// refuses one whose paragraph holds a carriage return without a run.
+#[test]
+fn word_win_refuses_a_carriage_return_without_a_run_and_opens_a_break_or_tab() {
+    let outcomes = open_outcomes("word-win".parse().unwrap()).unwrap();
+    for (content, expected) in [
+        ("br", OpenOutcome::Opens),
+        ("tab", OpenOutcome::Opens),
+        ("cr", OpenOutcome::Refuses),
+    ] {
+        let subject = format!("w:p/w:{content}");
+        assert_eq!(
+            outcomes.of("child-unexpected", Some(&subject)),
+            Some(expected),
+            "{subject}"
+        );
     }
 }

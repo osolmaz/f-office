@@ -38,7 +38,7 @@ fn drawing(blocks: Vec<Block>, parts: Vec<Floating>) -> Floating {
 /// `IF` field.
 fn places(content: &Content) -> Vec<(&'static str, Vec<Block>)> {
     let alone = || vec![paragraph(vec![content.clone()])];
-    let cell = Block::Table(Table {
+    let cell = Block::Table(Box::new(Table {
         rows: vec![Row {
             cells: vec![Cell {
                 blocks: alone(),
@@ -47,7 +47,7 @@ fn places(content: &Content) -> Vec<(&'static str, Vec<Block>)> {
             ..Row::default()
         }],
         ..Table::default()
-    });
+    }));
     let group = drawing(Vec::new(), vec![drawing(alone(), Vec::new())]);
     let code = IfField {
         parts: vec![

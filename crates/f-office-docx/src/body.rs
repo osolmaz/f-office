@@ -4,15 +4,17 @@ mod contents;
 mod drawings;
 pub(crate) mod field_code;
 mod fields;
+mod formatting;
 pub(crate) mod links;
 mod runs;
+pub(crate) use runs::is_run_text;
 mod section;
 pub(crate) mod toc;
 
 pub(crate) use drawings::{DrawingMut, visit_drawings};
 pub(crate) use runs::{
-    ElementText, FIELD_CHAR, FieldChar, RunWrapper, author_color, mark_change, read_break,
-    read_symbol_char, read_text_element,
+    ElementText, FIELD_CHAR, FieldChar, RunWrapper, mark_change, read_break, read_symbol_char,
+    read_text_element,
 };
 pub(crate) use section::first_column_width;
 
@@ -28,6 +30,7 @@ use f_office_xml::{Document, NodeId};
 pub(crate) use fields::Updates;
 use fields::resolve_fields;
 pub use fields::{refers_to_pages, refers_to_pages_and_numbers, refers_to_styles};
+pub(crate) use formatting::{ChangeBy, RunChange};
 pub(crate) use runs::read_deleted_paragraphs;
 use runs::{bookmark_run, read_paragraph};
 pub use section::{
@@ -951,6 +954,9 @@ pub struct Run {
     /// Per-line display alignment when this run belongs to an equation standing alone on a
     /// `w:br`-delimited line inside a mixed paragraph.
     pub(crate) display_align: Option<crate::props::DisplayLineAlign>,
+    /// The tracked change of the run's properties (`w:rPrChange`), but for a run of removed
+    /// text, whose change no balloon shows.
+    pub(crate) format_change: Option<Box<RunChange>>,
 }
 
 impl Run {
@@ -1135,6 +1141,7 @@ impl Run {
             code_format: None,
             links: Vec::new(),
             display_align: self.display_align,
+            format_change: self.format_change.clone(),
         }
     }
 }
@@ -1171,8 +1178,9 @@ impl ParagraphIds {
 pub struct Paragraph {
     /// The paragraph's identity, which every copy keeps.
     pub id: ParagraphId,
-    /// Direct paragraph properties.
-    pub props: ParaProps,
+    /// Direct paragraph properties, which paragraphs with equal properties share: a change
+    /// copies them first ([`Rc::make_mut`]).
+    pub props: Rc<ParaProps>,
     /// The runs in order.
     pub runs: Vec<Run>,
     /// Where the reader found its element, which layout never reads.
@@ -1186,24 +1194,21 @@ impl Paragraph {
     pub(crate) fn empty() -> Self {
         Self {
             id: TEST_PARAGRAPH_IDS.next(),
-            props: ParaProps::default(),
+            props: Rc::default(),
             runs: Vec::new(),
             source: SourceSpan::NONE,
         }
     }
 }
 
-/// A paragraph or a table.
+/// A paragraph or a table. The table is boxed, so that a body of many paragraphs keeps each
+/// at the size of a paragraph.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Paragraph is slightly larger than Table after shrinking TableProps"
-)]
 pub enum Block {
     /// A paragraph.
     Paragraph(Paragraph),
     /// A table.
-    Table(Table),
+    Table(Box<Table>),
 }
 
 /// The body of a document.
@@ -1224,12 +1229,27 @@ pub struct Body {
 }
 
 impl Body {
-    /// Gives a body without section properties the section `template`, the one that the
-    /// target gives such a document, then moves the gutter of every section to the top margin
-    /// when `gutter_at_top`, as the setting `w:gutterAtTop` asks.
-    pub fn place_pages(&mut self, template: &Section, gutter_at_top: bool) {
-        self.place_template_page(template);
+    /// Gives the sections the pages that the target of the reader's settings `reader` prints:
+    /// a body without section properties the section that the target gives such a document,
+    /// and each page side below the smallest side that the target prints that side. Then moves
+    /// the gutter of every section to the top margin when `gutter_at_top`, as the setting
+    /// `w:gutterAtTop` asks.
+    pub(crate) fn place_pages(&mut self, reader: ReaderSettings, gutter_at_top: bool) {
+        self.place_template_page(&reader.template_section());
+        self.raise_page_sides(reader.smallest_page_side());
         self.place_gutters(gutter_at_top);
+    }
+
+    /// Raises each page width and height of the sections below `smallest`, the smallest page
+    /// side that the target prints, to it. The margins stay, also where they leave no room.
+    fn raise_page_sides(&mut self, smallest: Option<Length>) {
+        let Some(smallest) = smallest else {
+            return;
+        };
+        for part in &mut self.sections {
+            part.section.width = part.section.width.max(smallest);
+            part.section.height = part.section.height.max(smallest);
+        }
     }
 
     /// Gives a body without section properties the section `section`.
@@ -1269,7 +1289,7 @@ impl Body {
         let mut parts = Vec::new();
         let mut bookmarks = Vec::new();
         let mut text_columns = Vec::new();
-        let mut marks = 0;
+        let mut marks = BlockMarks::default();
         reader.with_xml_space(body, |reader| {
             for child in block_children(reader, body) {
                 let block = read_block(reader, child);
@@ -1285,8 +1305,8 @@ impl Body {
                     parts.push(MetSection::Body(child));
                 } else if doc.is(child, W, "bookmarkStart") {
                     bookmarks.extend(bookmark_run(doc, child));
-                } else if doc.is(child, W, "sdt") || doc.is(child, W, "sdtContent") {
-                    marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+                } else {
+                    marks.record_sdt(reader, child);
                 }
             }
         });
@@ -1347,7 +1367,7 @@ impl Body {
         let mut parts: Vec<StreamedSection> = Vec::new();
         let mut bookmarks = Vec::new();
         let mut text_columns: Vec<(usize, f_office_warnings::Name)> = Vec::new();
-        let mut marks = 0;
+        let mut marks = BlockMarks::default();
         let mut seen_undeclared: HashSet<String> = HashSet::new();
 
         for range in &streamed.children {
@@ -1424,7 +1444,7 @@ impl Body {
         node: NodeId,
         parts: &mut Vec<StreamedSection>,
         bookmarks: &mut Vec<Run>,
-        marks: &mut usize,
+        marks: &mut BlockMarks,
         text_columns: &mut Vec<(usize, f_office_warnings::Name)>,
     ) {
         let doc = part_reader.doc;
@@ -1451,8 +1471,8 @@ impl Body {
             parts.push(StreamedSection::Body(Box::new(sect)));
         } else if doc.is(node, W, "bookmarkStart") {
             bookmarks.extend(bookmark_run(doc, node));
-        } else if doc.is(node, W, "sdt") || doc.is(node, W, "sdtContent") {
-            *marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+        } else {
+            marks.record_sdt(part_reader, node);
         }
     }
 
@@ -1671,10 +1691,11 @@ fn keep_section_ends(
         let keeps_after_table = mode.keeps_section_end_line_after_table();
         if next.start != SectionStart::Continuous || !part.section.same_page_size(&next.section) {
             if is_empty_paragraph(paragraph) {
-                paragraph.props.page_break_before = Some(false);
-                paragraph.props.section_end = Some(true);
+                let props = Rc::make_mut(&mut paragraph.props);
+                props.page_break_before = Some(false);
+                props.section_end = Some(true);
                 if alone || (!after_paragraph && keeps_after_table) {
-                    paragraph.props.internal.set_section_end_line_number();
+                    props.internal.set_section_end_line_number();
                 }
             }
             continue;
@@ -1682,10 +1703,14 @@ fn keep_section_ends(
         let keeps_spaces = settings.keeps_end_spaces(part.section.columns.count);
         let keeps_line = keeps_spaces && keeps_after_table;
         if settings.keeps_end_spaces(1) && !keeps_after_table {
-            paragraph.props.internal.set_continuous_page_break_end();
+            Rc::make_mut(&mut paragraph.props)
+                .internal
+                .set_continuous_page_break_end();
         }
         if keeps_spaces && !keeps_line {
-            paragraph.props.internal.set_continuous_break_end();
+            Rc::make_mut(&mut paragraph.props)
+                .internal
+                .set_continuous_break_end();
         }
         if alone {
             // quirk: ContinuousSectionEnd::OnlyBlockKeepsLine (src/quirks.rs)
@@ -1708,13 +1733,13 @@ fn mark_continuous_end(
 ) {
     if keeps_spaces && after_paragraph {
         if holds_only_bookmarks(paragraph) {
-            paragraph.props.continuous_end = Some(true);
+            Rc::make_mut(&mut paragraph.props).continuous_end = Some(true);
         }
         return;
     }
     if !keeps_line && holds_nothing(paragraph) {
         // It shows nothing, as an empty paragraph whose mark is hidden.
-        paragraph.props.mark.hidden = Some(true);
+        Rc::make_mut(&mut paragraph.props).mark.hidden = Some(true);
     }
 }
 
@@ -1814,7 +1839,7 @@ pub(crate) fn read_block(reader: &mut PartReader, node: NodeId) -> Option<Block>
     if doc.is(node, W, "p") {
         Some(Block::Paragraph(read_paragraph(reader, node)))
     } else if doc.is(node, W, "tbl") {
-        Some(Block::Table(Table::read(reader, node)))
+        Some(Block::Table(Box::new(Table::read(reader, node))))
     } else {
         None
     }
@@ -1845,7 +1870,7 @@ pub(crate) fn read_blocks(reader: &mut PartReader, node: NodeId) -> Vec<Block> {
         let doc = reader.doc;
         let mut bookmarks = Vec::new();
         let mut blocks = Vec::new();
-        let mut marks = 0;
+        let mut marks = BlockMarks::default();
         for child in block_children(reader, node) {
             if let Some(mut block) = read_block(reader, child) {
                 give_bookmarks(&mut bookmarks, &mut block);
@@ -1853,22 +1878,83 @@ pub(crate) fn read_blocks(reader: &mut PartReader, node: NodeId) -> Vec<Block> {
                 blocks.push(block);
             } else if doc.is(child, W, "bookmarkStart") {
                 bookmarks.extend(bookmark_run(doc, child));
-            } else if doc.is(child, W, "sdt") || doc.is(child, W, "sdtContent") {
-                marks += crate::params::TEXT_BUFFER_MARK_LENGTH;
+            } else {
+                marks.record_sdt(reader, child);
             }
         }
         blocks
     })
 }
 
-/// Gives the marks of block content controls before `block` (`marks` characters of Word's text
-/// buffers) to the first run of its first paragraph, when it has one.
-fn give_marks(marks: &mut usize, block: &mut Block) {
-    if *marks == 0 {
-        return;
+/// Pending block-level content-control (`w:sdt`) boundary marks preceding the next block:
+/// `characters` counts buffer characters, and `opening_sdt` captures the outermost opening
+/// `<w:sdt>`'s `<w:sdtPr><w:rPr>` standing at CP 0 of the first paragraph inside `<w:sdtContent>`.
+#[derive(Default)]
+struct BlockMarks {
+    characters: usize,
+    opening_sdt: Option<Box<crate::props::CapturedIndentRun>>,
+}
+
+impl BlockMarks {
+    fn record_sdt(&mut self, reader: &mut PartReader, node: NodeId) {
+        let doc = reader.doc;
+        if doc.is(node, W, "sdt") {
+            self.characters += crate::params::TEXT_BUFFER_MARK_LENGTH;
+            if self.opening_sdt.is_none() {
+                let (style, props) = doc
+                    .child(node, W, "sdtPr")
+                    .and_then(|sdt_pr| doc.child(sdt_pr, W, "rPr"))
+                    .map_or_else(
+                        || (None, RunProps::default()),
+                        |rpr| {
+                            let style = doc
+                                .child(rpr, W, "rStyle")
+                                .and_then(|s| doc.attribute(s, Some(W), "val"))
+                                .map(str::to_owned);
+                            (style, RunProps::read(&mut reader.again(), rpr))
+                        },
+                    );
+                self.opening_sdt = Some(Box::new(crate::props::CapturedIndentRun {
+                    style,
+                    props,
+                    include_spacing: false,
+                }));
+            }
+        } else if doc.is(node, W, "sdtContent") {
+            self.characters += crate::params::TEXT_BUFFER_MARK_LENGTH;
+            self.opening_sdt = None;
+        }
     }
-    if let Some(run) = first_run(block) {
-        run.buffer_only.characters += std::mem::take(marks);
+}
+
+/// Gives the marks of block content controls before `block` (`marks` characters of Word's text
+/// buffers) to the first run of its first paragraph, when it has one, and records any opening
+/// block `<w:sdt>` boundary as CP 0 for `<w:ind>` `*Chars` indents on that paragraph.
+fn give_marks(marks: &mut BlockMarks, block: &mut Block) {
+    if marks.characters != 0
+        && let Some(run) = first_run(block)
+    {
+        run.buffer_only.characters += std::mem::take(&mut marks.characters);
+    }
+    if let Some(opening_sdt) = marks.opening_sdt.take()
+        && let Some(paragraph) = first_paragraph(block)
+    {
+        Rc::make_mut(&mut paragraph.props).first_cp_indent = Some(opening_sdt);
+    }
+}
+
+/// The first paragraph of `block` (in a table, its first cell's first paragraph).
+fn first_paragraph(block: &mut Block) -> Option<&mut Paragraph> {
+    match block {
+        Block::Paragraph(paragraph) => Some(paragraph),
+        Block::Table(table) => table
+            .rows
+            .first_mut()?
+            .cells
+            .first_mut()?
+            .blocks
+            .first_mut()
+            .and_then(first_paragraph),
     }
 }
 
@@ -2102,7 +2188,7 @@ impl Notes {
             };
             vec![Block::Paragraph(Paragraph {
                 id: ids.next(),
-                props: props.clone(),
+                props: Rc::new(props.clone()),
                 runs: vec![rule],
                 source: SourceSpan::NONE,
             })]

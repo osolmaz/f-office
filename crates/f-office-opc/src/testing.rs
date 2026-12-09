@@ -13,12 +13,6 @@ use ::zip::write::SimpleFileOptions;
 pub const RELATIONSHIPS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-/// The namespace of a relationships part (ECMA-376 Part 2).
-pub const PACKAGE_RELATIONSHIPS: &str = crate::RELATIONSHIPS_NS;
-
-/// The name of the content types part.
-pub const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
-
 /// The content of a content types part that gives every relationships part and every XML part
 /// a content type by its extension.
 pub const CONTENT_TYPES: &str = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
@@ -83,7 +77,8 @@ impl Builder {
         let mut entries = self.parts;
         entries.extend(sources.into_iter().map(|(source, elements)| {
             let xml = format!(
-                r#"<Relationships xmlns="{PACKAGE_RELATIONSHIPS}">{elements}</Relationships>"#
+                r#"<Relationships xmlns="{}">{elements}</Relationships>"#,
+                crate::RELATIONSHIPS_NAMESPACE
             );
             (crate::relationships_part(&source), xml.into_bytes())
         }));

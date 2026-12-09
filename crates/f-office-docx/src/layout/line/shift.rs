@@ -16,6 +16,7 @@ use crate::styles::{Settings, SoftBreakLines};
 
 /// Where a line moves across its column: the offset of a centered or right-aligned line, and
 /// the free space that a justified line spreads over its spaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::layout) struct Shift {
     pub(in crate::layout) offset: Length,
     pub(in crate::layout) spread: Length,
@@ -237,9 +238,12 @@ impl Layout<'_> {
     /// the line moves across its column. A line that ends in a soft line break is aligned as
     /// the last line where [`aligned_as_last`] says so. A justified last line whose free space
     /// is negative (held on the line by shrinking its spaces) keeps its justified alignment so
-    /// right-to-left last lines shrink their spaces just as left-to-right ones do. An overfull
-    /// line of a right-to-left paragraph, whose spaces take none of its negative free space,
-    /// moves as [`decisions::overfull_right_to_left_offset`] says.
+    /// right-to-left last lines shrink their spaces just as left-to-right ones do. A line of
+    /// another alignment whose free space is negative only because its glyphs fit narrower than
+    /// they draw (it fits at the widths of the fit test, [`Line::tested_width`]) shrinks its
+    /// spaces by the overrun too, so that it fills its width. An overfull line of a right-to-left
+    /// paragraph, whose spaces take none of its negative free space, moves as
+    /// [`decisions::overfull_right_to_left_offset`] says.
     pub(super) fn alignment_and_shift(
         &self,
         line: &Line,
@@ -279,7 +283,11 @@ impl Layout<'_> {
         }
         let last = !props.is_distributed() && self.line_aligned_as_last(line, place);
         let alignment = line_alignment(props, last && free >= Length::ZERO);
-        let mut shift = shift(alignment, free, last);
+        let mut shift = fitted_overrun(
+            shift(alignment, free, last),
+            free,
+            (line.tested_width(), place.width),
+        );
         let spaces_take =
             shift.spread != Length::ZERO && adjusted_spaces(line, shift.spread).is_some();
         if props.flags().bidi && free < Length::ZERO && !spaces_take {
@@ -997,8 +1005,9 @@ pub(in crate::layout) fn spread_gap(line: &Line, index: usize, include_spaces: b
             || is_stretched(line, index - 1)
     } else {
         (!is_stretched(line, index - 1)
-            && !is_stretched(line, index)
-            && (full_width(index - 1) || full_width_at(index) || balanced_space(index - 1)))
+            && (full_width(index - 1)
+                || (!is_stretched(line, index)
+                    && (full_width_at(index) || balanced_space(index - 1)))))
             || island_gap_before(line, index, false)
     }
 }
@@ -1091,19 +1100,69 @@ fn is_arabic_piece(line: &Line, index: usize) -> bool {
     )
 }
 
-/// Extra per-gap width added in Phase 3 of East Asian justified-line or distributed expansion.
+/// Phase-2.5 gap-only threshold before the piece at `index` of `line` in mode 15+ East Asian
+/// justified spillover: `1 / EAST_ASIAN_GAP_LEAD_DENOMINATOR` (`em / 64`) of the preceding
+/// glyph's nominal em (`Face::line_size`) for each qualifying gap that did not already expand in
+/// Phase 2 (`autoSpaceDE` / `autoSpaceDN`).
+fn phase25_gap_lead(
+    line: &Line,
+    index: usize,
+    mode: GapSpreadMode,
+    faces: crate::text::Faces<'_>,
+) -> Length {
+    if mode != GapSpreadMode::EastAsian
+        || !spread_gap_in(line, index, mode)
+        || auto_space_before(line, index) > Length::ZERO
+    {
+        return Length::ZERO;
+    }
+    let Some(Piece::Glyph(g)) = line.placed.get(index.wrapping_sub(1)).map(|p| p.piece) else {
+        return Length::ZERO;
+    };
+    let Some(face) = faces.get(g.face) else {
+        return Length::ZERO;
+    };
+    face.line_size
+        .div_toward_zero(crate::params::EAST_ASIAN_GAP_LEAD_DENOMINATOR)
+}
+
+/// Extra per-gap width added in Phase 2.5 and Phase 3 of East Asian justified-line or distributed
+/// expansion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::layout) struct GapExtra {
-    /// Width added at each qualifying gap.
+    /// Uniform Phase-3 width added at each qualifying gap.
     pub(in crate::layout) width: Length,
+    /// Total Phase-2.5 gap-only budget taken by non-`autoSpace` East Asian gaps before Phase 3.
+    pub(in crate::layout) lead_taken: Length,
+    /// Summed Phase-2.5 `em / 64` capacity across non-`autoSpace` East Asian gaps on the line.
+    pub(in crate::layout) lead_total: Length,
     /// Which inner gaps qualify for `width`.
     pub(in crate::layout) mode: GapSpreadMode,
 }
 
 impl GapExtra {
-    /// Extra gap width placed before the piece at `index` of `line`.
-    pub(in crate::layout) fn before(self, line: &Line, index: usize) -> Length {
-        self.width * i64::from(spread_gap_in(line, index, self.mode))
+    /// Extra gap width placed before the piece at `index` of `line`. A line without a gap share
+    /// gives nothing, and its gaps are not looked at: the look at one gap can read the whole line.
+    pub(in crate::layout) fn before(
+        self,
+        line: &Line,
+        index: usize,
+        faces: crate::text::Faces<'_>,
+    ) -> Length {
+        let leads = self.lead_taken > Length::ZERO && self.lead_total > Length::ZERO;
+        if (self.width == Length::ZERO && !leads) || !spread_gap_in(line, index, self.mode) {
+            return Length::ZERO;
+        }
+        let mut extra = self.width;
+        if leads {
+            let lead = phase25_gap_lead(line, index, self.mode, faces);
+            if lead > Length::ZERO {
+                let share = i128::from(self.lead_taken.units()) * i128::from(lead.units())
+                    / i128::from(self.lead_total.units());
+                extra += Length::from_units(i64::try_from(share).unwrap_or(0));
+            }
+        }
+        extra
     }
 }
 
@@ -1164,7 +1223,7 @@ fn total_auto_space(line: &Line) -> Length {
         .sum()
 }
 
-/// Three-phase expansion of `spread` (> 0) for justified East Asian spillover and distributed
+/// Multi-phase expansion of `spread` (> 0) for justified East Asian spillover and distributed
 /// (`w:jc="distribute"`) alignment:
 ///
 /// 1. Stretched ASCII spaces take up to their Phase-1 cap (`STRETCH_BY_WIDTH` of their summed
@@ -1173,17 +1232,25 @@ fn total_auto_space(line: &Line) -> Length {
 ///    Asian automatic spaces or full-width/balanced pieces.
 /// 2. East Asian `w:autoSpaceDE` / `w:autoSpaceDN` gaps expand proportionally up to their own
 ///    natural width.
-/// 3. Remaining room spreads equally across all qualifying gaps of `mode` (plus stretched spaces
+/// 3. In mode 15+ East Asian justified spillover (`GapSpreadMode::EastAsian`), non-space,
+///    non-`autoSpace` qualifying gaps take up to their Phase-2.5 threshold (`em / 64` of the
+///    preceding glyph's nominal em) before stretched spaces and `autoSpace` resume expanding.
+/// 4. Remaining room spreads equally across all qualifying gaps of `mode` (plus stretched spaces
 ///    themselves in [`GapSpreadMode::EastAsian`]).
 fn gap_spread(
     line: &Line,
     spread: Length,
     mode: GapSpreadMode,
     pre_mode15_space_cap: Option<Length>,
+    faces: crate::text::Faces<'_>,
     legacy_kerning: impl FnMut(Piece) -> Length,
-) -> (AutoSpaceSpread, Length, Option<Length>) {
+) -> (AutoSpaceSpread, GapExtra, Option<Length>) {
+    let empty = GapExtra {
+        mode,
+        ..GapExtra::default()
+    };
     if spread <= Length::ZERO {
-        return (AutoSpaceSpread::default(), Length::ZERO, None);
+        return (AutoSpaceSpread::default(), empty, None);
     }
     let auto_total = total_auto_space(line);
     let bounds = (line.first_stretched(), line.last_visible());
@@ -1201,7 +1268,7 @@ fn gap_spread(
         .map(|index| i64::from(spread_gap_in(line, index, mode)))
         .sum();
     if missing_ea || (gaps == 0 && auto_total <= Length::ZERO) {
-        return (AutoSpaceSpread::default(), Length::ZERO, None);
+        return (AutoSpaceSpread::default(), empty, None);
     }
     let space_cap = if n_spaces > 0 {
         pre_mode15_space_cap.unwrap_or_else(|| rooms.cap())
@@ -1209,29 +1276,44 @@ fn gap_spread(
         Length::ZERO
     };
     if n_spaces > 0 && spread <= space_cap {
-        return (AutoSpaceSpread::default(), Length::ZERO, None);
+        return (AutoSpaceSpread::default(), empty, None);
     }
     let after_spaces = spread - space_cap;
     let auto_taken = after_spaces.min(auto_total);
-    let remaining = after_spaces - auto_taken;
+    let after_auto = after_spaces - auto_taken;
+    let lead_total: Length =
+        if mode == GapSpreadMode::EastAsian && (n_spaces > 0 || auto_total > Length::ZERO) {
+            (0..line.placed.len())
+                .map(|index| phase25_gap_lead(line, index, mode, faces))
+                .sum()
+        } else {
+            Length::ZERO
+        };
+    let lead_taken = after_auto.min(lead_total);
+    let remaining = after_auto - lead_taken;
     let space_shares = if mode == GapSpreadMode::EastAsian {
         n_spaces
     } else {
         0
     };
     let total_phase3 = gaps + space_shares;
-    let gap_extra = if remaining > Length::ZERO && total_phase3 > 0 {
+    let width = if remaining > Length::ZERO && total_phase3 > 0 {
         remaining.div_toward_zero(total_phase3)
     } else {
         Length::ZERO
     };
-    let space_spread = (n_spaces > 0).then_some(space_cap + gap_extra * space_shares);
+    let space_spread = (n_spaces > 0).then_some(space_cap + width * space_shares);
     (
         AutoSpaceSpread {
             taken: auto_taken,
             total: auto_total,
         },
-        gap_extra,
+        GapExtra {
+            width,
+            lead_taken,
+            lead_total,
+            mode,
+        },
         space_spread,
     )
 }
@@ -1242,12 +1324,13 @@ pub(in crate::layout) fn distribute_gap_spread(
     spread: Length,
     pre_mode15_space_cap: Option<Length>,
     legacy_kerning: impl FnMut(Piece) -> Length,
-) -> (AutoSpaceSpread, Length, Option<Length>) {
+) -> (AutoSpaceSpread, GapExtra, Option<Length>) {
     gap_spread(
         line,
         spread,
         GapSpreadMode::AllInner,
         pre_mode15_space_cap,
+        crate::text::Faces::EMPTY,
         legacy_kerning,
     )
 }
@@ -1295,19 +1378,27 @@ pub(in crate::layout) fn thai_distribute_gap_spread(
     (spread.div_toward_zero(gaps), Some(Length::ZERO))
 }
 
-/// East Asian justified-line three-phase expansion of `spread` (> 0).
+/// East Asian justified-line multi-phase expansion of `spread` (> 0).
 pub(in crate::layout) fn east_asian_gap_spread(
     line: &Line,
     spread: Length,
     pre_mode15_space_cap: Option<Length>,
+    faces: crate::text::Faces<'_>,
     legacy_kerning: impl FnMut(Piece) -> Length,
-) -> (AutoSpaceSpread, Length, Option<Length>) {
+) -> (AutoSpaceSpread, GapExtra, Option<Length>) {
     let mode = if pre_mode15_space_cap.is_some() {
         GapSpreadMode::EastAsianWithSpaces
     } else {
         GapSpreadMode::EastAsian
     };
-    gap_spread(line, spread, mode, pre_mode15_space_cap, legacy_kerning)
+    gap_spread(
+        line,
+        spread,
+        mode,
+        pre_mode15_space_cap,
+        faces,
+        legacy_kerning,
+    )
 }
 
 /// The total blank-half shrink capacity (half an em per open inner mark half) of `line`.
@@ -1552,6 +1643,22 @@ pub(in crate::layout) fn compressed_marks(
         .then(|| Length::from_units((free.units() - halves + 1) / halves))
 }
 
+/// The shift `shift` of a line whose free space is `free`, where the line runs past its width
+/// only because its glyphs fit narrower than they draw: it fits at `tested`, the width that the
+/// fit test counts ([`Line::tested_width`]), in its width `width`. Then its spaces take the
+/// overrun, whatever its alignment, so that it fills its width; a line whose spaces spread its
+/// free space already, or that does not run over so, keeps `shift`.
+fn fitted_overrun(shift: Shift, free: Length, (tested, width): (Length, Length)) -> Shift {
+    if shift.spread == Length::ZERO && free < Length::ZERO && tested <= width {
+        Shift {
+            spread: free,
+            ..shift
+        }
+    } else {
+        shift
+    }
+}
+
 /// A justified line spreads its free space over its spaces. The free space is negative when the
 /// line holds a word that fits only because its spaces shrink, and then even the last line
 /// shrinks.
@@ -1571,7 +1678,38 @@ pub(in crate::layout) fn shift(alignment: Alignment, free: Length, last: bool) -
 mod tests {
     use f_office_units::Length;
 
-    use super::CountedShares;
+    use super::{CountedShares, Shift, fitted_overrun};
+    use crate::props::Alignment;
+
+    #[test]
+    fn shrinks_the_spaces_of_a_line_that_runs_over_only_by_the_fit_of_its_glyphs() {
+        let units = Length::from_units;
+        let (width, over) = (units(100), units(-5));
+        // A line aligned to the start, the center or the end that draws 105 units wide in a
+        // width of 100 and fits at 95 at the widths of the fit test: its spaces take the 5 units.
+        for alignment in [Alignment::Start, Alignment::Center, Alignment::End] {
+            let shift = super::shift(alignment, over, false);
+            assert_eq!(
+                fitted_overrun(shift, over, (units(95), width)).spread,
+                over,
+                "{alignment:?}"
+            );
+            // A line that runs over at the widths of the fit test keeps its shift.
+            assert_eq!(fitted_overrun(shift, over, (units(105), width)), shift);
+        }
+        // A line with room, and a justified line whose spaces spread its free space already,
+        // keep their shifts.
+        let room = super::shift(Alignment::Start, units(5), false);
+        assert_eq!(fitted_overrun(room, units(5), (units(90), width)), room);
+        let justified = Shift {
+            offset: Length::ZERO,
+            spread: over,
+        };
+        assert_eq!(
+            fitted_overrun(justified, over, (units(95), width)),
+            justified
+        );
+    }
     use crate::mode::ShareRounding::{self, RemainderFirst, SumTowardZero};
 
     #[test]

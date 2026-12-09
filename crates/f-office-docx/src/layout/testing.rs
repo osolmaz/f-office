@@ -339,6 +339,17 @@ static NO_ART: crate::ArtPictures = crate::ArtPictures::new();
 /// No HTML div, as in a document without a web settings part.
 static NO_DIVS: crate::web_settings::HtmlDivs<'static> = crate::web_settings::HtmlDivs::none();
 
+/// The markup colors of the authors on the base target, which no author order needs.
+static BASE_AUTHORS: std::sync::LazyLock<crate::authors::AuthorPalette> =
+    std::sync::LazyLock::new(|| {
+        crate::reader::settings::ReaderSettings::base()
+            .author_palette(crate::authors::AuthorOrder::default)
+    });
+
+/// The hyphenation patterns that the build embeds, which the tests' layouts hyphenate with.
+static EMBEDDED_PATTERNS: std::sync::LazyLock<f_office_hyphenate::HyphenationPatterns> =
+    std::sync::LazyLock::new(f_office_hyphenate::HyphenationPatterns::embedded);
+
 /// The context of a test's pass: the styles and settings given, no HTML divs, no lists, notes
 /// or comments, the base target's device and quirks, no date and no custom properties, no
 /// earlier pass, and an ID of its own from the tests' one source of paragraph IDs
@@ -360,10 +371,12 @@ pub(super) fn base_context<'a>(styles: &'a Styles, settings: &'a Settings) -> Co
         properties: std::sync::Arc::default(),
         zone_minutes: 0,
         earlier: EarlierPass::default(),
-        deleted_cell_label: crate::body::TEST_PARAGRAPH_IDS.next(),
+        balloon_label: crate::body::TEST_PARAGRAPH_IDS.next(),
         art: &NO_ART,
         markup_mode: crate::revisions::MarkupMode::NoMarkup,
+        authors: &BASE_AUTHORS,
         proofing_languages: None,
+        hyphenation_patterns: &EMBEDDED_PATTERNS,
     }
 }
 

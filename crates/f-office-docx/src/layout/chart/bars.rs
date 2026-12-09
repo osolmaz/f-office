@@ -493,7 +493,7 @@ impl Layout<'_> {
     /// Resolves `(widest_line, wrapped_rows, wrap_cap)` for horizontal bar category labels.
     /// Left-edge labels wrap at spaces and after hyphens to [`Self::horizontal_label_cap`];
     /// interior labels stay unwrapped on one line.
-    fn horizontal_categories(
+    pub(super) fn horizontal_categories(
         &mut self,
         chart: &Columns,
         manual_inner: Option<Edges<Length>>,
@@ -583,7 +583,7 @@ impl Layout<'_> {
 
     /// Validates a manual `inner` horizontal plot box and computes the `twin` box beside which a
     /// right legend stands (the automatic right edge, not the manual box's right edge).
-    fn manual_horizontal_plot(
+    pub(super) fn manual_horizontal_plot(
         &mut self,
         chart: &Columns,
         plot: Edges<Length>,
@@ -641,7 +641,7 @@ impl Layout<'_> {
 
     /// Computes `(plot, twin)` for horizontal bars, adjusting `plot.right` for the last value
     /// label and `plot.left` for the first value label when category labels stand inside the plot.
-    fn horizontal_plot(
+    pub(super) fn horizontal_plot(
         &mut self,
         chart: &Columns,
         axis: &ValueAxis,
@@ -762,7 +762,7 @@ impl Layout<'_> {
     /// every `skip`-th category (`horizontal_category_skip`) and truncates wrapped stacks taller
     /// than their skipped band (`max_lines`) with an ellipsis; `None` when the plot height cannot
     /// fit even a single label line.
-    fn left_category_labels(
+    pub(super) fn left_category_labels(
         &mut self,
         chart: &Columns,
         (plot, crossing): (Edges<Length>, Length),
@@ -1049,6 +1049,7 @@ pub(super) const fn reverses_line_legend(chart: &Columns) -> bool {
             stacking: BarStacking::Stacked | BarStacking::PercentStacked,
             ..
         } | ChartGroup::Columns3D {
+            horizontal: false,
             stacking: BarStacking::Stacked | BarStacking::PercentStacked,
             ..
         }
@@ -1069,6 +1070,11 @@ pub(super) fn legend_order(chart: &Columns) -> Vec<&Series> {
     match chart.group {
         // quirk: ChartHorizontalBars::Turned (src/quirks.rs)
         ChartGroup::Bars {
+            stacking: BarStacking::Clustered,
+            ..
+        }
+        | ChartGroup::Columns3D {
+            horizontal: true,
             stacking: BarStacking::Clustered,
             ..
         } if !chart.axis_forms.is_reversed() => chart.series.iter().rev().collect(),

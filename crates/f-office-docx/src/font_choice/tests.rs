@@ -287,6 +287,82 @@ fn a_target_listing_blocks_local_names_before_stand_ins() {
     assert!(face("CALIBRI").is_some());
 }
 
+#[test]
+fn draws_a_character_of_a_family_that_only_the_target_has_with_a_face_that_maps_it() {
+    let mut db = FontDb::new();
+    db.add_font(CARLITO.to_vec()).unwrap();
+    let symbol = FamilyName::from_static("Segoe UI Symbol");
+    let profile = with_line(HelveticaLine::TwelveTenthsEm);
+    let has = FontEnvironment::default().with_available(vec![symbol.clone()]);
+    let choice = FontChoice::new(&db, &has, &profile);
+    let stand_in =
+        |ch, east_asian| choice.glyph_stand_in(&symbol, ch, (None, east_asian), (false, false));
+    let found = stand_in('a', false).unwrap();
+    assert_eq!(found.font, FontId::from_index(0));
+    assert!(found.stands_in);
+    // No face maps the ideograph, and the faces for East Asian text are those made for it.
+    assert!(stand_in('\u{4E2D}', false).is_none());
+    assert!(stand_in('a', true).is_none());
+    // Where the target lacks the family too, the character shows the missing glyph there.
+    let lacks = FontEnvironment::default().with_available(vec![FamilyName::from_static("Calibri")]);
+    let choice = FontChoice::new(&db, &lacks, &profile);
+    assert!(
+        choice
+            .glyph_stand_in(&symbol, 'a', (None, false), (false, false))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_glyph_stand_in_lays_out_with_the_metrics_of_the_targets_file_of_its_family() {
+    use crate::profile::fonts::{FileMetrics, FileMetricsEntry};
+    let mut db = FontDb::new();
+    db.add_font(CARLITO.to_vec()).unwrap();
+    let symbol = FamilyName::from_static("Segoe UI Symbol");
+    let profile = with_line(HelveticaLine::TwelveTenthsEm);
+    let has = FontEnvironment::default().with_available(vec![symbol.clone()]);
+    let mut choice = FontChoice::new(&db, &has, &profile);
+    choice.file_metrics = std::sync::Arc::default();
+    let stand_in = |choice: &FontChoice<'_>| {
+        choice
+            .glyph_stand_in(&symbol, 'a', (None, false), (false, false))
+            .unwrap()
+    };
+    let own = stand_in(&choice);
+    let entry = FileMetricsEntry {
+        units_per_em: Some(1024),
+        metrics: Some(FileMetrics {
+            hhea: [1100, -301, 0],
+            win: [1100, 301],
+            east_asian: true,
+            ..FileMetrics::default()
+        }),
+        ..FileMetricsEntry::default()
+    };
+    let table = [(
+        "segoe ui symbol".to_owned(),
+        [("Regular".to_owned(), entry)].into(),
+    )];
+    choice.file_metrics = std::sync::Arc::new(super::TargetFileMetrics::of(&table.into()).unwrap());
+    let found = stand_in(&choice);
+    // The glyphs stay the stand-in's, which has 2048 units to the em: the file's numbers double,
+    // and the target's em stays known.
+    assert_eq!(found.font, own.font);
+    assert_eq!(found.metrics.units_per_em, 2048);
+    assert_eq!(found.metrics.target_units_per_em, Some(1024));
+    assert_eq!(
+        (found.metrics.hhea_ascender, found.metrics.hhea_descender),
+        (2200, -602)
+    );
+    assert_eq!((found.metrics.line_top, found.metrics.descent), (2200, 602));
+    assert!(found.metrics.east_asian && !own.metrics.east_asian);
+    // A bold request takes the regular file, which Word makes bold itself.
+    let bold = choice
+        .glyph_stand_in(&symbol, 'a', (None, false), (true, false))
+        .unwrap();
+    assert_eq!(bold.metrics.hhea_ascender, 2200);
+}
+
 /// The profile of `target` with a configuration that adds `family` to the fonts of Word's
 /// machine.
 fn with_installed(target: crate::Target, family: &str) -> Profile {

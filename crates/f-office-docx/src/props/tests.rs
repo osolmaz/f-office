@@ -67,9 +67,8 @@ fn reads_run_properties() {
     assert_eq!(props.strike, Some(super::Strike::Single));
 }
 
-/// The colors of `w:color` elements with the attributes `attributes`, read with a theme
-/// whose dark 2 is `44546A` and whose accent 1 is `4472C4`.
-fn theme_colors(attributes: &[&str]) -> Vec<Option<Color>> {
+/// A theme's colors whose dark 2 is `44546A` and whose accent 1 is `4472C4`, and no others.
+fn test_scheme() -> f_office_drawingml::color::SchemeColors {
     let theme = Document::parse(
         format!(
             r#"<a:clrScheme xmlns:a="{}"><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:accent1><a:srgbClr val="4472C4"/></a:accent1></a:clrScheme>"#,
@@ -79,11 +78,17 @@ fn theme_colors(attributes: &[&str]) -> Vec<Option<Color>> {
         &Limits::default(),
     )
     .unwrap();
-    let scheme = f_office_drawingml::color::SchemeColors::read(
+    f_office_drawingml::color::SchemeColors::read(
         &theme,
         theme.root().unwrap(),
         &mut f_office_warnings::Warnings::new(),
-    );
+    )
+}
+
+/// The colors of `w:color` elements with the attributes `attributes`, read with the theme
+/// colors of [`test_scheme`].
+fn theme_colors(attributes: &[&str]) -> Vec<Option<Color>> {
+    let scheme = test_scheme();
     attributes
         .iter()
         .map(|attributes| {
@@ -390,12 +395,14 @@ fn reads_highlights_and_paragraph_shading() {
     assert_eq!(para.shading, Some(Color::Rgb([0, 255, 0])));
 }
 
-/// Reads the outline of a `w14:textOutline` with these attributes and children.
+/// Reads the outline of a `w14:textOutline` with these attributes and children, with the theme
+/// colors of [`test_scheme`].
 fn outline(inner: &str, width: &str) -> Option<TextOutline> {
     let doc = parse(&format!(
         r#"<w14:textOutline xmlns:w14="{W14}" {width}>{inner}</w14:textOutline>"#
     ));
-    RunProps::read(&mut PartReader::new(&doc), doc.root().unwrap()).outline
+    let mut reader = PartReader::new(&doc).with_scheme(test_scheme());
+    RunProps::read(&mut reader, doc.root().unwrap()).outline
 }
 
 /// Reads the shadow of a `w14:shadow` with these attributes and this color.
@@ -463,12 +470,28 @@ fn solid(color: OutlineColor) -> TextOutline {
 #[test]
 fn reads_text_outlines() {
     let width = r#"w14:w="11112""#;
+    // A color of the theme keeps its color in the theme, with its modifiers, or none where the
+    // theme does not give it.
+    assert_eq!(
+        outline(
+            r#"<w14:solidFill><w14:schemeClr w14:val="accent1"/></w14:solidFill>"#,
+            width
+        ),
+        Some(solid(OutlineColor::Scheme(Some([0x44, 0x72, 0xC4]))))
+    );
+    assert_eq!(
+        outline(
+            r#"<w14:solidFill><w14:schemeClr w14:val="accent1"><w14:lumMod w14:val="50000"/></w14:schemeClr></w14:solidFill>"#,
+            width
+        ),
+        Some(solid(OutlineColor::Scheme(Some([0x20, 0x38, 0x64]))))
+    );
     assert_eq!(
         outline(
             r#"<w14:solidFill><w14:schemeClr w14:val="accent2"/></w14:solidFill>"#,
             width
         ),
-        Some(solid(OutlineColor::Scheme))
+        Some(solid(OutlineColor::Scheme(None)))
     );
     assert_eq!(
         outline(
@@ -489,12 +512,12 @@ fn reads_text_outlines() {
         ),
         Some(TextOutline::Solid {
             width: Length::ZERO,
-            color: OutlineColor::Scheme
+            color: OutlineColor::Scheme(None)
         })
     );
     // A later outline replaces an inherited one.
     let mut props = RunProps {
-        outline: Some(solid(OutlineColor::Scheme)),
+        outline: Some(solid(OutlineColor::Scheme(None))),
         ..RunProps::default()
     };
     props.apply(&RunProps {
@@ -1839,6 +1862,157 @@ fn resolves_before_lines_and_after_lines_through_cascade() {
 }
 
 #[test]
+fn resolves_char_indents_through_cascade_and_hanging_rules() {
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        ParaProps::read(&mut PartReader::new(&doc), doc.root().unwrap())
+    };
+    let normal_unit = Length::from_twips(210).unwrap(); // 10.5 pt
+    let run_unit = Length::from_twips(400).unwrap(); // 20 pt
+
+    // Style `*Chars` overrides direct twips; direct `*Chars="0"` clears it so twips apply.
+    let style = read(r#"<w:ind w:leftChars="200" w:rightChars="100" w:firstLineChars="200"/>"#);
+    let mut keep_style = style.clone();
+    keep_style.apply(&read(
+        r#"<w:ind w:left="500" w:right="500" w:firstLine="500"/>"#,
+    ));
+    keep_style.resolve_char_indents(normal_unit, run_unit);
+    assert_eq!(
+        (
+            keep_style.indent_left,
+            keep_style.indent_right,
+            keep_style.indent_first,
+        ),
+        (
+            Length::from_twips(420),
+            Length::from_twips(210),
+            Length::from_twips(800),
+        )
+    );
+
+    let mut clear_zero = style.clone();
+    clear_zero.apply(&read(
+        r#"<w:ind w:left="500" w:leftChars="0" w:right="300" w:rightChars="0" w:firstLine="250" w:firstLineChars="0"/>"#,
+    ));
+    clear_zero.resolve_char_indents(normal_unit, run_unit);
+    assert_eq!(
+        (
+            clear_zero.indent_left,
+            clear_zero.indent_right,
+            clear_zero.indent_first,
+        ),
+        (
+            Length::from_twips(500),
+            Length::from_twips(300),
+            Length::from_twips(250),
+        )
+    );
+
+    // `hangingChars` puts line 1 at `leftChars` (0 when absent, ignoring `w:left` twips) and
+    // continuation lines at `leftChars + hangingChars`.
+    let mut hang_only = read(r#"<w:ind w:left="1440" w:hangingChars="200"/>"#);
+    hang_only.resolve_char_indents(normal_unit, run_unit);
+    assert_eq!(
+        (hang_only.indent_left, hang_only.indent_first),
+        (Length::from_twips(800), Length::from_twips(-800))
+    );
+
+    let mut hang_with_left_chars =
+        read(r#"<w:ind w:left="1440" w:leftChars="200" w:hangingChars="200"/>"#);
+    hang_with_left_chars.resolve_char_indents(normal_unit, run_unit);
+    assert_eq!(
+        (
+            hang_with_left_chars.indent_left,
+            hang_with_left_chars.indent_first,
+        ),
+        (Length::from_twips(1220), Length::from_twips(-800))
+    );
+
+    // Non-zero `leftChars` with twip `w:hanging` also puts line 1 at `leftChars` and line 2+ at
+    // `leftChars + hanging`.
+    let mut left_chars_twip_hang =
+        read(r#"<w:ind w:leftChars="-225" w:left="1161" w:hanging="1701"/>"#);
+    left_chars_twip_hang.resolve_char_indents(Length::from_twips(240).unwrap(), run_unit);
+    assert_eq!(
+        (
+            left_chars_twip_hang.indent_left,
+            left_chars_twip_hang.indent_first,
+        ),
+        (Length::from_twips(1161), Length::from_twips(-1701))
+    );
+}
+
+#[test]
+fn resolves_char_indents_aliases_signed_values_and_fixed_point_rounding() {
+    let read = |xml: &str| {
+        let doc = parse(xml);
+        ParaProps::read(&mut PartReader::new(&doc), doc.root().unwrap())
+    };
+    let normal_unit = Length::from_twips(210).unwrap();
+    let run_unit = Length::from_twips(400).unwrap();
+
+    // `startChars`/`endChars` aliases and signed values (with `startChars`/`endChars` overriding
+    // `leftChars`/`rightChars` when both appear), plus `numId="0"` resetting left/first.
+    let mut aliases = read(
+        r#"<w:ind w:leftChars="100" w:startChars="-100" w:rightChars="50" w:endChars="200"/>"#,
+    );
+    aliases.resolve_char_indents(normal_unit, run_unit);
+    assert_eq!(
+        (aliases.indent_left, aliases.indent_right),
+        (Length::from_twips(-210), Length::from_twips(420))
+    );
+
+    let mut cleared_list =
+        read(r#"<w:ind w:leftChars="200" w:rightChars="100" w:firstLineChars="200"/>"#);
+    cleared_list.apply(&read(r#"<w:numPr><w:numId w:val="0"/></w:numPr>"#));
+    cleared_list.resolve_char_indents(normal_unit, run_unit);
+    assert_eq!(
+        (
+            cleared_list.indent_left,
+            cleared_list.indent_right,
+            cleared_list.indent_first,
+        ),
+        (None, Length::from_twips(210), None)
+    );
+
+    // Negative `firstLineChars` acts as `hangingChars` (line 1 at `leftChars` or 0), and negative
+    // `hangingChars` acts as `firstLineChars`.
+    let mut neg_first = read(r#"<w:ind w:left="1440" w:firstLineChars="-200"/>"#);
+    neg_first.resolve_char_indents(normal_unit, run_unit);
+    assert_eq!(
+        (neg_first.indent_left, neg_first.indent_first),
+        (Length::from_twips(800), Length::from_twips(-800))
+    );
+
+    let mut neg_hang = read(r#"<w:ind w:left="1440" w:hangingChars="-200"/>"#);
+    neg_hang.resolve_char_indents(normal_unit, run_unit);
+    assert_eq!(
+        (neg_hang.indent_left, neg_hang.indent_first),
+        (Length::from_twips(1440), Length::from_twips(800))
+    );
+
+    // Truncated 1/4096 fixed-point rounding matches Word at 10.5 pt (210 twips).
+    for (chars, expected_twips) in [
+        (115, 241),
+        (125, 263),
+        (155, 325),
+        (165, 346),
+        (195, 409),
+        (205, 430),
+        (315, 661),
+        (405, 850),
+    ] {
+        let mut p = read(&format!(r#"<w:ind w:leftChars="{chars}"/>"#));
+        p.resolve_char_indents(normal_unit, normal_unit);
+        assert_eq!(
+            p.indent_left,
+            Length::from_twips(expected_twips),
+            "leftChars={chars}"
+        );
+    }
+}
+
+#[test]
 fn later_layers_win() {
     let mut base = ParaProps {
         alignment: Some(Alignment::Start),
@@ -2332,4 +2506,26 @@ fn run_border_marks_active_for_visible_or_framed_bdr() {
             (Some(false), eighths(0)),
         ]
     );
+}
+
+#[test]
+fn tells_the_hebrew_and_the_arabic_script_of_a_bidi_language_apart() {
+    use super::BidiScript::{Arabic, Hebrew, Other};
+    for (language, script) in [
+        ("he-IL", Hebrew),
+        ("ar-SA", Arabic),
+        ("fa-IR", Arabic),
+        ("ur-PK", Arabic),
+        ("ar-MA", Arabic),
+        ("tzm-Arab-MA", Arabic),
+        ("sd-Deva-IN", Other),
+        ("tzm-Latn-DZ", Other),
+        ("th-TH", Other),
+        ("en-US", Other),
+    ] {
+        assert_eq!(super::BidiScript::of(language), script, "{language}");
+    }
+    assert_eq!(Hebrew.code_page_bit(), Some(5));
+    assert_eq!(Arabic.code_page_bit(), Some(6));
+    assert_eq!(Other.code_page_bit(), None);
 }

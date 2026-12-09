@@ -12,10 +12,10 @@ use std::ops::Range;
 use f_office_opc::{Package, PartChange};
 use f_office_units::Length;
 use f_office_units::scale::THOUSANDTHS;
-use f_office_xml::{Document, Limits as XmlLimits, NodeId};
+use f_office_xml::{Document, Limits as XmlLimits, NodeId, escaped};
 
 use super::PatchFault;
-use super::build::{end_tag_start, escaped, start_tag_end};
+use super::build::{end_tag_start, start_tag_end};
 use super::fields::{
     ByteSplice, FldCharKind, apply_byte_splices, collect_direct_text, fld_char_kind,
     open_main_part, read_styles, w_prefix_with_colon,

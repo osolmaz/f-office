@@ -126,6 +126,14 @@ impl FaceSource {
     /// # Errors
     ///
     /// Returns the file's name and the cause when a file of a folder did not load.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "only a file of a folder can fail to load, and a WebAssembly build has no \
+                  folder"
+        )
+    )]
     pub(crate) fn load(&self) -> Result<&LoadedFile, FileNotRead> {
         match self {
             Self::Given(file) => Ok(file),
@@ -134,7 +142,26 @@ impl FaceSource {
         }
     }
 
+    /// The font that the character map of the face `index` reads from, without loading a file
+    /// of a folder: the face's font when the bytes are loaded, and otherwise a font of the
+    /// face's `cmap` table alone.
+    pub(crate) fn charmap_font(&self, index: u32) -> Option<&Font> {
+        match self {
+            Self::Given(file) => file.fonts.get(usize::try_from(index).ok()?),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Folder(file) => file.charmap_font(index),
+        }
+    }
+
     /// The loaded file as [`FaceSource::load`] gives it, or `None` for a file that did not load.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "only a file of a folder can fail to load, and a WebAssembly build has no \
+                  folder"
+        )
+    )]
     pub(crate) fn loaded(&self) -> Option<&LoadedFile> {
         match self {
             Self::Given(file) => Some(file),

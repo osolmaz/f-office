@@ -16,6 +16,7 @@ The `foffice` command-line binary provides deterministic document conversion, in
 | `foffice read <file>`    | Print paragraphs and tables with their block addresses (`--at <addr>`)     |
 | `foffice edit <file>`    | Apply a JSON edit list cleanly while preserving untouched package XML      |
 | `foffice convert <file>` | Export pages to PDF (`--to pdf`) or PNG (`--to png --dpi 144 --pages 1-3`) |
+| `foffice redline <a> <b>` | Generate a Word-for-Windows-compatible tracked-change redline DOCX        |
 | `foffice diff <a> <b>`   | Render both files and report exact page regions that changed               |
 | `foffice check <file>`   | Validate OOXML schemas, relationships, and package integrity               |
 | `foffice config`         | Show active layout, printer, timezone, and font settings                   |
@@ -42,6 +43,8 @@ foffice diff v1.docx v2.docx --outdir diff-out
 # Override a layout configuration value on a single run
 foffice convert report.docx --to pdf --set printer.dots_per_inch=1200
 ```
+
+For benchmarking F-Office against Microsoft Word (matching Word for Windows references, supplying matching `--fonts`, and aligning `--markup`), see [`BENCHMARKING.md`](../BENCHMARKING.md).
 
 ## Block addresses
 

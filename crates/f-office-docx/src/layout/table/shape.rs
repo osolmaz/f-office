@@ -88,13 +88,8 @@ pub(super) struct TableGrid<'t> {
     /// line whose center lies left of it on exactly half a dot takes the dot below. A center
     /// on exactly half a dot takes the dot above in every other case.
     pub(super) halves_away_from: Option<Length>,
-    /// For a centered table before mode 15 under `CenteredTableTextBefore15::WholeTwip`, whose
-    /// cells run from left to right, the half twip that its place loses when the half of an
-    /// odd free width is rounded down to whole twips, as a length of zero or less; for a
-    /// left-aligned or centered table from mode 15 under `EdgeTableText::WholeTwipBorder`, what
-    /// half its left border gains when it is rounded up to whole twips. The upright text of its
-    /// cells starts that much further right. Any other table has none.
-    pub(super) text_rest: Length,
+    /// What the start of its cells' text takes from the table.
+    pub(super) text_start: TextStart,
     /// For a centered table from mode 15 whose cells run from left to right, under
     /// `CenteredTablePlace::FixedPointHalf`, the outer edge of its left border in fixed-point
     /// points, from which its lines and the text edges of its cells take their dots. Any other
@@ -126,6 +121,22 @@ pub(super) struct Shape<'t> {
     column_left: Length,
     /// Whether the table follows `self.column` across column/page breaks (inline body table).
     follows_column: bool,
+}
+
+/// What the start of a cell's text takes from its table.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TextStart {
+    /// For a centered table before mode 15 under `CenteredTableTextBefore15::WholeTwip`, whose
+    /// cells run from left to right, the half twip that its place loses when the half of an
+    /// odd free width is rounded down to whole twips, as a length of zero or less; for a
+    /// left-aligned or centered table from mode 15 under `EdgeTableText::WholeTwipBorder`, what
+    /// half its left border gains when it is rounded up to whole twips. The upright text of its
+    /// cells starts that much further right. Any other table has none.
+    pub(super) rest: Length,
+    /// Whether the table lays out in the edge-aligned mode, from mode 15, which decides how far
+    /// right of its left grid line the text of a cell starts whose left margin is less than
+    /// half its left line ([`crate::layout::decisions::cell_text_room`]).
+    pub(super) edge_aligned: bool,
 }
 
 /// The cells of a row with the grid columns that they cover.
@@ -208,7 +219,7 @@ pub(super) fn cell_styles_and_margins(
         rounding: None,
         twip_rest: Length::ZERO,
         halves_away_from: None,
-        text_rest: Length::ZERO,
+        text_start: TextStart::default(),
         outer_place: None,
         table_rules: context.table_rules,
         device: context.device,
@@ -412,7 +423,7 @@ impl<'t> TableGrid<'t> {
             rounding: None,
             twip_rest: Length::ZERO,
             halves_away_from: None,
-            text_rest: Length::ZERO,
+            text_start: TextStart::default(),
             outer_place: None,
             table_rules,
             device,
@@ -452,7 +463,10 @@ impl<'t> TableGrid<'t> {
         self.rounding = None;
         self.twip_rest = Length::ZERO;
         self.halves_away_from = None;
-        self.text_rest = Length::ZERO;
+        self.text_start = TextStart {
+            rest: Length::ZERO,
+            edge_aligned: rules.aligns_table_edge(),
+        };
         self.outer_place = None;
         let total: Length = widths.iter().copied().sum();
         let start = self.start(column, total, rules);
@@ -468,16 +482,16 @@ impl<'t> TableGrid<'t> {
                     let shift = self.edge_shift(rules);
                     self.twip_rest = shift.up_to_whole(Length::UNITS_PER_TWIP) - shift;
                 }
-                self.text_rest = self.whole_twip_border_text(&device, rules);
+                self.text_start.rest = self.whole_twip_border_text(&device, rules);
             }
             Some(TableAlignment::Center) if !self.right_to_left() => {
                 if rules.aligns_table_edge() {
                     self.outer_place = self.fixed_outer_edge(&device, column, total);
                     self.round_outer_edge(&device, start, rules);
-                    self.text_rest = device.edge_text_gain(self.edge_shift(rules));
+                    self.text_start.rest = device.edge_text_gain(self.edge_shift(rules));
                 } else {
                     self.round_column_edge(&device, column, start);
-                    self.text_rest = self.whole_twip_text(&device, column, start);
+                    self.text_start.rest = self.whole_twip_text(&device, column, start);
                 }
             }
             Some(TableAlignment::Center | TableAlignment::End) => {}
@@ -830,10 +844,14 @@ impl<'t> TableGrid<'t> {
             {
                 match (self.props.indent, slot.gaps) {
                     (None, _) => Length::ZERO,
-                    (Some(_), None) => -slot
-                        .margins
-                        .left
-                        .max(width(slot.borders.left).div_toward_zero(2)),
+                    (Some(_), None) => {
+                        let half = width(slot.borders.left).div_toward_zero(2);
+                        let half = self
+                            .table_rules
+                            .whole_twip_line_half(|| super::columns::ceil_twip(half))
+                            .unwrap_or(half);
+                        -slot.margins.left.max(half)
+                    }
                     (Some(_), Some(gaps)) => {
                         -(slot.margins.left + gaps.left + width(slot.borders.left))
                     }
@@ -976,7 +994,7 @@ impl<'t> TableGrid<'t> {
                     rounding: self.rounding,
                     twip_rest: self.twip_rest,
                     halves_away_from: self.halves_away_from,
-                    text_rest: self.text_rest,
+                    text_start: self.text_start,
                     outer_place: self.outer_place,
                     margins,
                     left_margin_set,

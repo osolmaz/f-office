@@ -578,16 +578,13 @@ impl Layout<'_> {
         if props.is_distributed() && shift.spread > Length::ZERO {
             let pre_mode15_cap =
                 (!self.uses_width_share_mode()).then(|| self.pre_mode15_space_spread_cap(line));
-            let (auto_space, width, space_spread) =
+            let (auto_space, gap_extra, space_spread) =
                 distribute_gap_spread(line, shift.spread, pre_mode15_cap, |piece| {
                     self.legacy_space_kerning(piece)
                 });
             return EastAsianSteps {
                 auto_space,
-                gap_extra: shift::GapExtra {
-                    width,
-                    mode: GapSpreadMode::AllInner,
-                },
+                gap_extra,
                 space_spread,
                 ..EastAsianSteps::default()
             };
@@ -602,18 +599,16 @@ impl Layout<'_> {
         {
             let pre_mode15_cap =
                 (!self.uses_width_share_mode()).then(|| self.pre_mode15_space_spread_cap(line));
-            let (auto_space, width, space_spread) =
-                east_asian_gap_spread(line, shift.spread, pre_mode15_cap, |piece| {
-                    self.legacy_space_kerning(piece)
-                });
-            let mode = if pre_mode15_cap.is_some() {
-                GapSpreadMode::EastAsianWithSpaces
-            } else {
-                GapSpreadMode::EastAsian
-            };
+            let (auto_space, gap_extra, space_spread) = east_asian_gap_spread(
+                line,
+                shift.spread,
+                pre_mode15_cap,
+                self.shaper.faces(),
+                |piece| self.legacy_space_kerning(piece),
+            );
             return EastAsianSteps {
                 auto_space,
-                gap_extra: shift::GapExtra { width, mode },
+                gap_extra,
                 space_spread,
                 ..EastAsianSteps::default()
             };
@@ -656,6 +651,7 @@ impl Layout<'_> {
             gap_extra: shift::GapExtra {
                 width,
                 mode: GapSpreadMode::ThaiDistribute,
+                ..shift::GapExtra::default()
             },
             space_spread,
             ..EastAsianSteps::default()
@@ -809,18 +805,16 @@ impl Layout<'_> {
             if spread_as_justified {
                 let pre_mode15_cap =
                     (!self.uses_width_share_mode()).then(|| self.pre_mode15_space_spread_cap(line));
-                let (auto_space, width, space_spread) =
-                    east_asian_gap_spread(line, room, pre_mode15_cap, |piece| {
-                        self.legacy_space_kerning(piece)
-                    });
-                let mode = if pre_mode15_cap.is_some() {
-                    GapSpreadMode::EastAsianWithSpaces
-                } else {
-                    GapSpreadMode::EastAsian
-                };
+                let (auto_space, gap_extra, space_spread) = east_asian_gap_spread(
+                    line,
+                    room,
+                    pre_mode15_cap,
+                    self.shaper.faces(),
+                    |piece| self.legacy_space_kerning(piece),
+                );
                 return EastAsianSteps {
                     auto_space,
-                    gap_extra: shift::GapExtra { width, mode },
+                    gap_extra,
                     space_spread: Some(space_spread.unwrap_or(room)),
                     ..EastAsianSteps::default()
                 };
@@ -956,7 +950,11 @@ impl Layout<'_> {
         props: &ParaProps,
         (mark, index, last): (Option<FaceIndex>, usize, bool),
     ) -> bool {
-        if self.column.cell.is_some() || props.flags().section_end || self.page_has_no_line() {
+        if self.column.cell.is_some()
+            || props.flags().section_end
+            || self.page_has_no_line()
+            || self.first_balanced_line()
+        {
             return false;
         }
         let size = self.line_box_of(line, (mark, last), props);
@@ -1120,8 +1118,9 @@ impl Layout<'_> {
             || line.starts_with_page_break(place.index, place.last)
             || line.holds_only_column_break();
         // The paragraph's own space before above its first line, which a new column or page
-        // leaves out.
-        let moves = !self.page_has_no_line() && paginate && !stays;
+        // leaves out. The first line of a trial of balanced columns that takes it in any case
+        // stays in the first column.
+        let moves = !self.page_has_no_line() && !self.first_balanced_line() && paginate && !stays;
         let after = self.kept_after(props, place.last);
         if !paginate && self.fragment.is_some() {
             // In a row that splits, the last line of a paragraph stays on the page only with
@@ -1324,8 +1323,8 @@ impl Layout<'_> {
             last: place.last,
             after: self.kept_after(props, place.last),
             before,
-            kept: line.kept,
-            wrapped: line.wrapped,
+            kept: line.kept.map(Box::new),
+            wrapped: line.wrapped.map(Box::new),
             justified: props.alignment.is_some_and(Alignment::justified),
             alignment,
             steps: drawn.steps,
@@ -1336,12 +1335,14 @@ impl Layout<'_> {
             edge: origin.edge,
             column_left: self.column.left,
             column_origin: self.column.origin,
-            cell_edge: self.column.within.cell_edge(),
-            aligned: self.aligned_parts.take(),
+            cell_edge: self.column.within.cell_edge().map(Box::new),
+            aligned: self.aligned_parts.take().map(Box::new),
             markup_scale: None,
             text: line_text(line, (origin.x, &drawn.edges), &drawn.order, place.last),
         });
-        self.note_comments(line, self.y);
+        let edges =
+            super::markup::LineEdges::new((self.y, size.height), &drawn.edges, &drawn.order);
+        self.note_comments(line, (place.paragraph, place.index, place.last), &edges);
         self.line_number(props, line, base);
         let bar_args = ((mark, place.last), (before, size.height));
         self.line_change_bar(line, props, bar_args.0, bar_args.1, paginate);

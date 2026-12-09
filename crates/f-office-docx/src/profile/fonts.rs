@@ -3,7 +3,8 @@
 //! every value of an entry is optional until the layers are merged. [`environment`] builds the
 //! environment from the merged table and refuses an incomplete entry and a name that the table
 //! holds twice as [`FamilyName`] compares names, and `table` gives the table back. The widths of
-//! the symbol fonts (`symbol_font`) are no part of the environment and stay with the table.
+//! the symbol fonts (`symbol_font`) and the metrics of the target's files (`file_metrics`) are no
+//! part of the environment and stay with the table.
 
 use std::collections::BTreeMap;
 
@@ -48,6 +49,30 @@ pub struct Table {
     /// Word's widths of the symbol fonts, by family.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub symbol_font: BTreeMap<String, SymbolFontEntry>,
+    /// The metrics of the target's own files of families that Word draws characters with when
+    /// the run's face lacks them, by family and then by style.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_metrics: BTreeMap<String, BTreeMap<String, FileMetricsEntry>>,
+}
+
+/// The metrics of the target's own file of one style of a family: the file's names, its units
+/// per em and its line, decoration and script metrics. A style is the one that a request for
+/// the family takes: `Regular`, `Bold`, `Italic` or `Bold Italic`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileMetricsEntry {
+    /// The PostScript name of the file (name ID 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postscript_name: Option<String>,
+    /// The version string of the file (name ID 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The units per em of the file, which measure the metrics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_per_em: Option<u16>,
+    /// The file's metrics, as its tables store them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<FileMetrics>,
 }
 
 /// Word's symbol-font metrics for the target environment: the advance of each
@@ -82,7 +107,7 @@ pub struct SymbolFontEntry {
     pub heights: Vec<[i16; 3]>,
     /// The file's metrics, as its tables store them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metrics: Option<SymbolFileMetrics>,
+    pub metrics: Option<FileMetrics>,
     /// The advance of each code and of the missing glyph in font units, by code.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub advance: BTreeMap<String, u16>,
@@ -106,11 +131,11 @@ impl SymbolFontEntry {
     pub const MISSING_GLYPH: &'static str = "missing";
 }
 
-/// The line, decoration and script metrics of a symbol font's file in font units, with the
-/// values and signs that its `hhea`, `OS/2` and `post` tables store, and its PANOSE numbers.
+/// The line, decoration and script metrics of a font file in font units, with the values and
+/// signs that its `hhea`, `OS/2` and `post` tables store, and its PANOSE numbers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SymbolFileMetrics {
+pub struct FileMetrics {
     /// The ascender, descender and line gap of `hhea`.
     pub hhea: [i16; 3],
     /// `sTypoAscender`, `sTypoDescender` and `sTypoLineGap`.
@@ -255,7 +280,8 @@ impl Table {
     /// `later` replaces this table's. `set` hears the path of each value that `later` sets, from
     /// the table's own key on, such as `["face", "Arial", "Regular", "version"]`. The name of a
     /// whole environment (`environment`) is the reader's, which takes it in before the merge. A
-    /// symbol font's widths are one value: a later layer's entry replaces the whole entry.
+    /// symbol font's widths and the metrics of one style of a target's file are one value each: a
+    /// later layer's entry replaces the whole entry.
     pub fn merge(&mut self, later: &Self, set: &mut dyn FnMut(&[&str])) {
         for (family, styles) in &later.face {
             for (style, entry) in styles {
@@ -337,10 +363,7 @@ impl Table {
                 set,
             );
         }
-        for (family, entry) in &later.symbol_font {
-            self.symbol_font.insert(family.clone(), entry.clone());
-            set(&["symbol_font", family]);
-        }
+        self.merge_whole_entries(later, set);
         take_names(&mut self.available, &later.available, "available", set);
         take_names(
             &mut self.mapper_names,
@@ -348,6 +371,22 @@ impl Table {
             "mapper_names",
             set,
         );
+    }
+
+    /// Takes in the entries of `later` that are one value each: a symbol font's widths and the
+    /// metrics of one style of a target's file, which a later layer's entry replaces whole.
+    fn merge_whole_entries(&mut self, later: &Self, set: &mut dyn FnMut(&[&str])) {
+        for (family, entry) in &later.symbol_font {
+            self.symbol_font.insert(family.clone(), entry.clone());
+            set(&["symbol_font", family]);
+        }
+        for (family, styles) in &later.file_metrics {
+            let own = self.file_metrics.entry(family.clone()).or_default();
+            for (style, entry) in styles {
+                own.insert(style.clone(), entry.clone());
+                set(&["file_metrics", family, style]);
+            }
+        }
     }
 }
 
@@ -378,8 +417,8 @@ fn take_names(
     }
 }
 
-/// The environment of a merged table. The symbol fonts' widths (`symbol_font`) stay with the
-/// table.
+/// The environment of a merged table. The symbol fonts' widths (`symbol_font`) and the metrics
+/// of the target's files (`file_metrics`) stay with the table.
 ///
 /// # Errors
 ///

@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use f_office_opc::{Limits, Package, write_package};
 use f_office_xml::{Document, Limits as XmlLimits, NodeId};
 
+use super::comments::assert_package_valid;
 use super::{
     At, EditOptions, File, Operation, PatchError, PatchFault, Payload, Position, ShapeFault,
     TrackChanges, Verb, add_text, add_xml, address, blocks_of, has_part, p, part_text, path,
@@ -372,6 +373,54 @@ fn tracked_paragraph_add_and_remove() {
         texts(&blocks_of(&rej_rem)),
         ["Heading", "Remove me", "Row1", "Row2"]
     );
+}
+
+/// Word reads a break that stands in its paragraph without a run as a run of its own without
+/// properties, and its comparison writes it so inside a change mark; a tab that stands without
+/// a run it reads as nothing, and a mark leaves it where it stands.
+#[test]
+fn tracked_paragraphs_put_a_break_without_a_run_into_a_run_of_its_own() {
+    let lines = "<w:p><w:r><w:t>Line one</w:t></w:r><w:br/><w:r><w:t>line two.</w:t></w:r></w:p>";
+    let file = structural_fixture();
+    let added = apply_tracked(
+        &file.bytes,
+        &[add_xml(address("p1"), Position::After, lines)],
+        Some(track("Alice")),
+    );
+    assert_contains_all(
+        &part_text(&added, DOCUMENT),
+        &["<w:t>Line one</w:t></w:r><w:r><w:br/></w:r><w:r><w:t>line two.</w:t></w:r></w:ins>"],
+    );
+    assert_package_valid(&added);
+    let rejected = apply_tracked(&added, &[reject_op(At::AllRevisions)], None);
+    assert_eq!(
+        texts(&blocks_of(&rejected)),
+        ["Heading", "Remove me", "Row1", "Row2"]
+    );
+
+    let file = File::new(&format!("{lines}<w:p><w:r><w:t>Next</w:t></w:r></w:p>"));
+    let removed = apply_tracked(
+        &file.bytes,
+        &[remove_node(address("p1"), Some(lines))],
+        Some(track("Alice")),
+    );
+    assert_contains_all(
+        &part_text(&removed, DOCUMENT),
+        &["<w:r><w:br/></w:r></w:del>"],
+    );
+    assert_package_valid(&removed);
+    let accepted = apply_tracked(&removed, &[accept_op(At::AllRevisions)], None);
+    assert_eq!(texts(&blocks_of(&accepted)), ["Next"]);
+
+    let tab = "<w:p><w:r><w:t>Name</w:t></w:r><w:tab/><w:r><w:t>Value</w:t></w:r></w:p>";
+    let added = apply_tracked(
+        &structural_fixture().bytes,
+        &[add_xml(address("p1"), Position::After, tab)],
+        Some(track("Alice")),
+    );
+    let main = part_text(&added, DOCUMENT);
+    assert_contains_all(&main, &["<w:t>Name</w:t></w:r></w:ins><w:tab/><w:ins "]);
+    assert_contains_none(&main, &["<w:r><w:tab/></w:r>"]);
 }
 
 #[test]

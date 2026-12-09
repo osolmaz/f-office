@@ -106,23 +106,71 @@ impl AddressStep {
 /// ```
 ///
 /// so that a value of this type always names a paragraph, a table, a row or a cell.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct Address {
-    steps: Vec<AddressStep>,
+    steps: Steps,
+}
+
+/// The steps of an address: one step, as most addresses have, without a buffer of its own, or
+/// two or more steps.
+#[derive(Clone)]
+enum Steps {
+    One(AddressStep),
+    More(Box<[AddressStep]>),
+}
+
+impl Steps {
+    /// The steps `steps`, one step without a buffer.
+    fn of(steps: Vec<AddressStep>) -> Self {
+        match steps.as_slice() {
+            [step] => Self::One(*step),
+            _ => Self::More(steps.into_boxed_slice()),
+        }
+    }
+
+    /// The steps in order.
+    fn as_slice(&self) -> &[AddressStep] {
+        match self {
+            Self::One(step) => std::slice::from_ref(step),
+            Self::More(steps) => steps,
+        }
+    }
+}
+
+impl PartialEq for Address {
+    fn eq(&self, other: &Self) -> bool {
+        self.steps() == other.steps()
+    }
+}
+
+impl Eq for Address {}
+
+impl std::hash::Hash for Address {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.steps().hash(state);
+    }
+}
+
+impl fmt::Debug for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Address")
+            .field("steps", &self.steps())
+            .finish()
+    }
 }
 
 impl Address {
     /// The steps from the body down to the element, never empty.
     #[must_use]
     pub fn steps(&self) -> &[AddressStep] {
-        &self.steps
+        self.steps.as_slice()
     }
 
     /// Whether it names an element of the body outside text boxes.
     #[must_use]
     pub fn in_body(&self) -> bool {
         !self
-            .steps
+            .steps()
             .iter()
             .any(|step| step.is_story() || matches!(step, AddressStep::TextBox(_)))
     }
@@ -131,15 +179,19 @@ impl Address {
     /// itself named by `step`.
     #[must_use]
     pub fn then(&self, step: AddressStep) -> Self {
-        let mut steps = self.steps.clone();
+        let mut steps = self.steps().to_vec();
         steps.push(step);
-        Self { steps }
+        Self {
+            steps: Steps::of(steps),
+        }
     }
 
     /// The address of the block `step` of the body.
     #[must_use]
     pub fn top(step: AddressStep) -> Self {
-        Self { steps: vec![step] }
+        Self {
+            steps: Steps::One(step),
+        }
     }
 
     /// The address of the block `step` of the cell `cell`, or of the body when `cell` is none.
@@ -149,9 +201,9 @@ impl Address {
 
     /// The address of the table that holds the row `self`, or none when `self` names no row.
     pub(crate) fn table_of_row(&self) -> Option<Self> {
-        match self.steps.split_last() {
+        match self.steps().split_last() {
             Some((AddressStep::Row(_), table)) if !table.is_empty() => Some(Self {
-                steps: table.to_vec(),
+                steps: Steps::of(table.to_vec()),
             }),
             _ => None,
         }
@@ -160,10 +212,10 @@ impl Address {
     /// The address of the row that holds the cell `self`, with the cell's number, or none when
     /// `self` names no cell.
     pub(crate) fn row_of_cell(&self) -> Option<(Self, NonZeroUsize)> {
-        match self.steps.split_last() {
+        match self.steps().split_last() {
             Some((AddressStep::Cell(number), row)) => Some((
                 Self {
-                    steps: row.to_vec(),
+                    steps: Steps::of(row.to_vec()),
                 },
                 *number,
             )),
@@ -174,7 +226,7 @@ impl Address {
     /// The steps of the cell or the body that holds the block, the row or the cell `self`:
     /// every step but the last.
     pub(crate) fn container(&self) -> &[AddressStep] {
-        self.steps
+        self.steps()
             .split_last()
             .map_or(&[], |(_, container)| container)
     }
@@ -182,7 +234,7 @@ impl Address {
 
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, step) in self.steps.iter().enumerate() {
+        for (index, step) in self.steps().iter().enumerate() {
             if index > 0 {
                 f.write_str("/")?;
             }
@@ -310,7 +362,9 @@ impl FromStr for Address {
                 expected: next.expected(),
             });
         }
-        Ok(Self { steps })
+        Ok(Self {
+            steps: Steps::of(steps),
+        })
     }
 }
 

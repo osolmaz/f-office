@@ -24,6 +24,7 @@ pub use f_office_opc::PackageFindingKind;
 pub use f_office_schema::SchemaFindingKind;
 
 use crate::configuration::{Error as ConfigurationError, Target};
+use crate::ns;
 use crate::profile::{OpenOutcome, OpenOutcomes};
 use crate::reference_check::{ReferenceFinding, check_references};
 
@@ -242,7 +243,11 @@ fn schema_findings(
         let Some(bytes) = package.read_part(name)? else {
             continue;
         };
-        let Ok(doc) = f_office_xml::Document::parse(&bytes, &package.limits().xml) else {
+        let Ok(doc) = f_office_xml::Document::parse_with_aliases(
+            &bytes,
+            &package.limits().xml,
+            ns::STRICT_ALIASES,
+        ) else {
             continue;
         };
         let found = f_office_schema::check(&doc);

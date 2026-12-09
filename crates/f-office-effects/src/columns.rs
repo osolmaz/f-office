@@ -121,6 +121,15 @@ pub(crate) fn triangles(size: (u32, u32), chart: &ColumnChart) -> Option<Vec<Tri
         faces.line((front_left, back_left), half, line.color);
         faces.line((back_left, back_right), half, line.color);
     }
+    for line in &chart.vertical_gridlines {
+        let across = pixels(line.height);
+        let half = projection.scale.0 * pixels(line.width) / 2.0;
+        let front_bottom = projection.project((across, 0.0, 0.0));
+        let back_bottom = projection.project((across, 0.0, depth));
+        let back_top = projection.project((across, height, depth));
+        faces.line((front_bottom, back_bottom), half, line.color);
+        faces.line((back_bottom, back_top), half, line.color);
+    }
     for column in &chart.columns {
         push_column(&projection, &mut faces, column);
     }

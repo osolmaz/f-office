@@ -227,7 +227,20 @@ export function classifyRuntimeError(
   }
 
   if (
-    lower.includes("unreadable zip") ||
+    !lower.includes("corrupt") &&
+    (lower.includes("encrypted with a password") ||
+      lower.includes("ole compound file"))
+  ) {
+    return makeError(
+      "password-protected",
+      "This file looks password-protected, or it is an old .doc. Remove the password in Word, save as .docx and add it again.",
+      false,
+      raw,
+    );
+  }
+
+  if (
+    lower.includes("zip package") ||
     lower.includes("bad relationships") ||
     lower.includes("no main document") ||
     lower.includes("not a docx") ||

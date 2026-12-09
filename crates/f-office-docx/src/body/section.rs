@@ -84,6 +84,9 @@ pub struct Section {
     /// 0 or missing. It is `Some` for each section with a character grid, whose right indents
     /// Word moves to the grid (`w:adjustRightInd`), and `None` for one without.
     pub char_pitch: Option<Length>,
+    /// The character space (`w:docGrid` `w:charSpace`) added to the unit of `<w:ind>` `*Chars`
+    /// attributes on `linesAndChars` and `snapToChars` grids, regardless of `w:snapToGrid`.
+    pub(crate) indent_char_space: Option<Length>,
     /// The numbers of the body lines in the left margin (`w:lnNumType`).
     pub line_numbers: Option<LineNumbers>,
 }
@@ -335,6 +338,7 @@ impl Default for Section {
             line_pitch: None,
             spacing_line_pitch: None,
             char_pitch: None,
+            indent_char_space: None,
             line_numbers: None,
         }
     }
@@ -956,13 +960,17 @@ fn read_section(reader: &mut PartReader, node: NodeId) -> Section {
     // `charSpace` is an `xsd:integer`, which has no bound; it reads into 32 bits, so that its
     // product in units fits, and a value beyond counts as missing, with a warning. A missing
     // pitch adds 0.
-    section.char_pitch = grid.filter(|_| kind == DocGrid::LinesAndChars).map(|grid| {
-        let space = reader
-            .number::<i32>(grid, "charSpace", numbers::ANY)
-            .unwrap_or(0);
-        let units = i64::from(space) * Length::UNITS_PER_POINT;
-        Length::from_units(f_office_units::div_round(units, CHAR_SPACE_STEPS))
-    });
+    let char_space = grid
+        .filter(|_| matches!(kind, DocGrid::LinesAndChars | DocGrid::SnapToChars))
+        .map(|grid| {
+            let space = reader
+                .number::<i32>(grid, "charSpace", numbers::ANY)
+                .unwrap_or(0);
+            let units = i64::from(space) * Length::UNITS_PER_POINT;
+            Length::from_units(f_office_units::div_round(units, CHAR_SPACE_STEPS))
+        });
+    section.char_pitch = char_space.filter(|_| kind == DocGrid::LinesAndChars);
+    section.indent_char_space = char_space;
     // Vertical justification (`both`) is not done yet, and keeps the body at the top.
     section.vertical = doc
         .child(node, W, "vAlign")

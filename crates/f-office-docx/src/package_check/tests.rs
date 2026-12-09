@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use crate::configuration::Target;
 use crate::profile::{OpenOutcome, OpenOutcomes};
-use crate::testing::{Builder, CONTENT_TYPES, CONTENT_TYPES_PART, DOCUMENT, WordParts as _, docx};
+use crate::testing::{
+    Builder, CONTENT_TYPES, CONTENT_TYPES_PART, DOCUMENT, WordParts as _, docx, package,
+};
 use f_office_opc::Limits;
 
 use super::{
@@ -170,6 +172,67 @@ fn the_open_outcomes_of_each_target_name_kinds_of_the_check() {
         for kind in outcomes.kinds.keys().chain(outcomes.subjects.keys()) {
             assert!(names.contains(&kind.as_str()), "{target}: {kind}");
         }
+    }
+}
+
+/// Run content that stands in a paragraph without a run is an unexpected child whose subject
+/// names the paragraph and the content, so that a target's open outcomes can tell them apart.
+#[test]
+fn run_content_without_a_run_is_an_unexpected_child_of_its_own_subject() {
+    for target in Target::all() {
+        for content in ["br", "tab", "cr"] {
+            let body = format!(
+                "<w:p><w:r><w:t>One</w:t></w:r><w:{content}/><w:r><w:t>two</w:t></w:r></w:p>"
+            );
+            let builder = docx(&body).part(CONTENT_TYPES_PART, CONTENT_TYPES);
+            let found: Vec<(FindingKind, Option<String>)> = (findings(builder, target).iter())
+                .map(|finding| (finding.kind, finding.subject.clone()))
+                .collect();
+            assert_eq!(
+                found,
+                [(
+                    FindingKind::Schema(SchemaFindingKind::ChildUnexpected),
+                    Some(format!("w:p/w:{content}"))
+                )],
+                "{target} {content}"
+            );
+        }
+    }
+}
+
+/// Word reads each Strict namespace as its Transitional twin, in a document of either form, also
+/// where the two are mixed: the check reads an element of a Strict namespace in a Transitional
+/// document as the same element in the Transitional namespace, and checks a Strict document as
+/// the same document in the Transitional namespaces.
+#[test]
+fn reads_each_strict_namespace_as_its_transitional_twin() {
+    let strict = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+    let mixed = format!(
+        r#"<w:p><w:r><w:t>One</w:t></w:r><s:r xmlns:s="{strict}"><s:t>two</s:t></s:r></w:p>"#
+    );
+    let strict_document = |body: &str| {
+        package(format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{strict}" w:conformance="strict"><w:body>{body}</w:body></w:document>"#
+        ))
+        .part(CONTENT_TYPES_PART, CONTENT_TYPES)
+    };
+    for target in Target::all() {
+        let builder = docx(&mixed).part(CONTENT_TYPES_PART, CONTENT_TYPES);
+        assert_eq!(findings(builder, target), [], "{target}");
+        let valid = strict_document("<w:p><w:r><w:t>One</w:t></w:r></w:p>");
+        assert_eq!(findings(valid, target), [], "{target}");
+        let found: Vec<(FindingKind, Option<String>)> =
+            (findings(strict_document("<w:p><w:cr/></w:p>"), target).iter())
+                .map(|finding| (finding.kind, finding.subject.clone()))
+                .collect();
+        assert_eq!(
+            found,
+            [(
+                FindingKind::Schema(SchemaFindingKind::ChildUnexpected),
+                Some("w:p/w:cr".to_owned())
+            )],
+            "{target}"
+        );
     }
 }
 

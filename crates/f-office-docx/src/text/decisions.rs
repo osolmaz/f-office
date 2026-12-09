@@ -16,7 +16,7 @@ use super::{
 };
 use crate::FaceMetrics;
 use crate::font_choice::HELVETICA;
-use crate::params::{ADVANCE_PARTS_PER_POINT, SYMBOL_AREA, SYMBOL_BULLET};
+use crate::params::{ADVANCE_PARTS_PER_POINT, OUTLINE_THEME_COLOR, SYMBOL_AREA, SYMBOL_BULLET};
 use crate::props::{
     EastAsianScript, RunProps, Strike, TextGlow, TextReflection, TextShadow, ThemeBidiScript,
     Underline,
@@ -25,9 +25,10 @@ use crate::quirks::{
     ComplexItalicFace, DeviceAdvance, DisplayFractionRoom, FixedSpaceWidths, GlyphEdgeCheck,
     GridAdvances, HelveticaLine, HintedFontSide, HintedSlot, InvisibleCharacters,
     KernedDeviceWidths, LigatureSteps, LineHeight, MirroredBracketText, MissingComplexFont,
-    MissingFontFallback, NonBreakingHyphen, ScriptPlacement, ScriptRoom, ScriptSize,
-    ShapedGlyphText, SubstituteFaces, SuffixedFontNames, SymbolText, SyntheticBoldWidth,
-    TextShadows, ThemeEastAsian, UnderlineForms, WrittenWidths,
+    MissingComplexOthers, MissingFontFallback, NonBreakingHyphen, ScriptPlacement, ScriptRoom,
+    ScriptSize, ShapedGlyphText, SubstituteFaces, SuffixedFontNames, SymbolText,
+    SyntheticBoldWidth, TextOutlineColor, TextShadows, ThemeEastAsian, UnderlineForms,
+    WrittenWidths,
 };
 use crate::styles::{
     FontClass, FontEntry, FullWidthSpacing, PunctuationKerning, Settings, SpaceBalance,
@@ -246,6 +247,28 @@ impl ShaperSettings {
                     above: s.above.max(g.above).max(r.above),
                     below: s.below.max(g.below).max(r.below),
                 }
+            }
+        }
+    }
+
+    /// The color of the line along a run's glyphs whose solid fill names a color of the theme:
+    /// yellow where the target draws every such line yellow (`TextOutlineColor::Yellow`), and
+    /// where it draws the theme's color (`TextOutlineColor::Theme`) that color, `theme`, as the
+    /// reader resolved it in the document's theme, or the run's text color `text` where the
+    /// reader resolved none.
+    pub(super) fn theme_outline_color(
+        self,
+        theme: Option<[u8; 3]>,
+        text: f_office_paint::Rgb,
+    ) -> f_office_paint::Rgb {
+        match self.quirks.text_outline_color {
+            TextOutlineColor::Yellow => {
+                let [r, g, b] = OUTLINE_THEME_COLOR;
+                f_office_paint::Rgb { r, g, b }
+            }
+            // quirk: TextOutlineColor::Theme (src/quirks.rs)
+            TextOutlineColor::Theme => {
+                theme.map_or(text, |[r, g, b]| f_office_paint::Rgb { r, g, b })
             }
         }
     }
@@ -674,6 +697,17 @@ impl ShaperSettings {
             MissingComplexFont::Arial => MISSING_COMPLEX,
             // quirk: MissingComplexFont::ByFontTable (src/quirks.rs)
             MissingComplexFont::ByFontTable => by_table(),
+        }
+    }
+
+    /// The face of the other characters of a run's complex script text, those that are not
+    /// letters of a complex script, where its complex script font is missing: the letters' face
+    /// (`None`), or under `MissingComplexOthers::LatinFallback` the face that `latin` gives.
+    pub(crate) fn missing_complex_others<T>(self, latin: impl FnOnce() -> Option<T>) -> Option<T> {
+        match self.quirks.missing_complex_others {
+            MissingComplexOthers::LettersFace => None,
+            // quirk: MissingComplexOthers::LatinFallback (src/quirks.rs)
+            MissingComplexOthers::LatinFallback => latin(),
         }
     }
 }

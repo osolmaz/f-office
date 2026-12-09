@@ -6,7 +6,7 @@ use f_office_docx::testing::{self, WordParts as _};
 use f_office_opc::{Limits, Package};
 use f_office_paint::{Item, Rgb};
 
-use super::redline;
+use super::{redline, trim_common_edges};
 use crate::edit::{At, EditLimits, EditOptions, Operation, TrackChanges, Verb, apply};
 use crate::test_fonts::carlito;
 use crate::{Document, MarkupMode, Options, RevisionKind, Target, TextBlockKind};
@@ -26,15 +26,9 @@ fn make_docx_with_comments(body: &str, comments: Option<&str>) -> Vec<u8> {
     if let Some(c) = comments {
         b = b.word_part("comments", "comments", "comments.xml", "comments", c);
     }
-    let ct = concat!(
-        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
-        r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
-        r#"<Default Extension="xml" ContentType="application/xml"/>"#,
-        r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
-        r#"<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#,
-        r#"</Types>"#,
-    );
-    b.part("[Content_Types].xml", ct).zip().unwrap()
+    b.part("[Content_Types].xml", content_types(false))
+        .zip()
+        .unwrap()
 }
 
 fn p(text: &str) -> String {
@@ -93,7 +87,7 @@ fn has_pale_blue_highlight(doc: &Document) -> bool {
     })
 }
 
-fn apply_review(bytes: &[u8], verb: Verb) -> Vec<u8> {
+pub(super) fn apply_review(bytes: &[u8], verb: Verb) -> Vec<u8> {
     let doc = open_mode(bytes, MarkupMode::NoMarkup);
     let mut op = Operation::new(verb);
     op.at = Some(At::AllRevisions);
@@ -109,7 +103,7 @@ fn apply_review(bytes: &[u8], verb: Verb) -> Vec<u8> {
     .docx
 }
 
-fn assert_package_valid(bytes: &[u8]) {
+pub(super) fn assert_package_valid(bytes: &[u8]) {
     let findings = PackageCheck::of(Target::default())
         .unwrap()
         .check(bytes, &Limits::default())
@@ -442,4 +436,438 @@ fn forged_internal_note_namespace_cannot_forge_change_bars() {
     let all = open_mode(&bytes, MarkupMode::AllMarkup);
     assert!(!has_black_change_bar(&simple) && !has_black_change_bar(&all));
     assert_eq!(simple.revisions(), []);
+}
+
+/// The content types of a DOCX file with a styles part, and with PNG pictures when `png`.
+fn content_types(png: bool) -> String {
+    let png = if png {
+        r#"<Default Extension="png" ContentType="image/png"/>"#
+    } else {
+        ""
+    };
+    format!(
+        concat!(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>{}"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#,
+            r#"</Types>"#,
+        ),
+        png
+    )
+}
+
+/// The targets of the relationships that the elements `local` of the namespace `namespace` in
+/// the main part of `docx` name by the attribute `attribute` of the relationships namespace:
+/// each an external URI, or the bytes of the part.
+fn named_targets(docx: &[u8], namespace: &str, local: &str, attribute: &str) -> Vec<Vec<u8>> {
+    let package = Package::open(docx, &Limits::default()).unwrap();
+    let relationships = package
+        .relationships("word/document.xml")
+        .unwrap()
+        .relationships
+        .clone();
+    let xml = package.part("word/document.xml").unwrap();
+    let doc = f_office_xml::Document::parse(xml, &f_office_xml::Limits::default()).unwrap();
+    let mut stack = vec![doc.root().unwrap()];
+    let mut targets = Vec::new();
+    while let Some(node) = stack.pop() {
+        if doc.is(node, namespace, local) {
+            let id = doc
+                .attribute(node, Some(testing::RELATIONSHIPS), attribute)
+                .unwrap();
+            let rel = relationships.iter().find(|rel| rel.id == id).unwrap();
+            targets.push(if rel.external {
+                rel.target.clone().into_bytes()
+            } else {
+                package.read_part(&rel.target).unwrap().unwrap()
+            });
+        }
+        stack.extend(doc.children(node).iter().rev());
+    }
+    targets
+}
+
+#[test]
+fn redline_brings_the_relationships_of_inserted_content_under_ids_of_the_original() {
+    let png = crate::picture_tests::black_png();
+    let v1 = testing::docx(&p("Clause 1."))
+        .word_part("rId1", "styles", "styles.xml", "styles", BALLOON_STYLE)
+        .external_relationship(
+            "word/document.xml",
+            "rId2",
+            "hyperlink",
+            "https://example.org/old",
+        )
+        .part("[Content_Types].xml", content_types(false))
+        .zip()
+        .unwrap();
+    let inserted = concat!(
+        r#"<w:p><w:hyperlink r:id="rId4"><w:r><w:t>Old site</w:t></w:r></w:hyperlink>"#,
+        r#"<w:r><w:t xml:space="preserve"> and </w:t></w:r>"#,
+        r#"<w:hyperlink r:id="rId2"><w:r><w:t>new site</w:t></w:r></w:hyperlink></w:p>"#,
+    );
+    let picture = concat!(
+        r#"<w:p><w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+        r#"<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="Picture 1"/>"#,
+        r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>"#,
+        r#"<pic:nvPicPr><pic:cNvPr id="0" name="Picture 1"/><pic:cNvPicPr/></pic:nvPicPr>"#,
+        r#"<pic:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"#,
+        r#"<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>"#,
+        r#"</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+    );
+    let v2 = testing::docx(&format!("{}{inserted}{picture}", p("Clause 1.")))
+        .relationship("word/document.xml", "rId1", "image", "media/image1.png")
+        .external_relationship(
+            "word/document.xml",
+            "rId2",
+            "hyperlink",
+            "https://example.org/new",
+        )
+        .word_part("rId3", "styles", "styles.xml", "styles", BALLOON_STYLE)
+        .external_relationship(
+            "word/document.xml",
+            "rId4",
+            "hyperlink",
+            "https://example.org/old",
+        )
+        .part("word/media/image1.png", png.clone())
+        .part("[Content_Types].xml", content_types(true))
+        .zip()
+        .unwrap();
+    let track = TrackChanges::new("Reviewer".to_owned());
+    let edited = assert_redline_duality(&v1, &v2, &track);
+    assert_eq!(
+        field_instructions(&edited),
+        [
+            r#"HYPERLINK "https://example.org/old" \h"#,
+            r#"HYPERLINK "https://example.org/new" \h"#
+        ]
+    );
+    let drawing = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    assert_eq!(named_targets(&edited, drawing, "blip", "embed"), [png]);
+}
+
+/// The elements of the main namespace named `locals` in the main part of `docx`, in document
+/// order: the text of each, and its author when it has one.
+fn main_elements(docx: &[u8], locals: &[&str]) -> Vec<(String, Option<String>)> {
+    let package = Package::open(docx, &Limits::default()).unwrap();
+    let xml = package.part("word/document.xml").unwrap();
+    let doc = f_office_xml::Document::parse(xml, &f_office_xml::Limits::default()).unwrap();
+    let mut stack = vec![doc.root().unwrap()];
+    let mut found = Vec::new();
+    while let Some(node) = stack.pop() {
+        if locals
+            .iter()
+            .any(|local| doc.is(node, testing::MAIN, local))
+        {
+            let author = doc.attribute(node, Some(testing::MAIN), "author");
+            found.push((doc.text_content(node), author.map(str::to_owned)));
+        }
+        stack.extend(
+            doc.child_elements(node)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev(),
+        );
+    }
+    found
+}
+
+/// The instructions of the fields of the main part of `docx`, inserted or deleted, in order.
+fn field_instructions(docx: &[u8]) -> Vec<String> {
+    main_elements(docx, &["instrText", "delInstrText"])
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
+
+/// The authors of the tracked changes of `docx`'s main part.
+fn authors(docx: &[u8]) -> Vec<String> {
+    let mut authors: Vec<String> = main_elements(docx, &["ins", "del"])
+        .into_iter()
+        .filter_map(|(_, author)| author)
+        .collect();
+    authors.sort();
+    authors.dedup();
+    authors
+}
+
+#[test]
+fn redline_writes_each_hyperlink_that_a_change_touches_as_a_hyperlink_field() {
+    let link = |text: &str| {
+        format!(
+            r#"<w:p><w:r><w:t xml:space="preserve">Read the </w:t></w:r><w:hyperlink r:id="rId2" w:anchor="part" w:tgtFrame="_blank" w:tooltip="Open the guide"><w:r><w:t>{text}</w:t></w:r></w:hyperlink></w:p>"#
+        )
+    };
+    let unchanged =
+        r#"<w:p><w:hyperlink r:id="rId2"><w:r><w:t>Notes</w:t></w:r></w:hyperlink></w:p>"#;
+    let document = |text: &str| {
+        testing::docx(&format!("{}{unchanged}", link(text)))
+            .word_part("rId1", "styles", "styles.xml", "styles", BALLOON_STYLE)
+            .external_relationship(
+                "word/document.xml",
+                "rId2",
+                "hyperlink",
+                "https://example.org/guide",
+            )
+            .part("[Content_Types].xml", content_types(false))
+            .zip()
+            .unwrap()
+    };
+    let track = TrackChanges::new("Reviewer".to_owned());
+    let edited = assert_redline_duality(&document("guide"), &document("short guide"), &track);
+    let instruction =
+        r#"HYPERLINK "https://example.org/guide" \l "part" \t "_blank" \o "Open the guide" \h"#;
+    assert_eq!(field_instructions(&edited), [instruction, instruction]);
+    assert_eq!(main_elements(&edited, &["hyperlink"]).len(), 1);
+    assert_eq!(main_elements(&edited, &["delInstrText"]).len(), 1);
+}
+
+#[test]
+fn redline_reads_both_documents_with_their_own_tracked_changes_accepted() {
+    let pending = |author: &str| {
+        format!(
+            concat!(
+                r#"<w:p><w:r><w:t xml:space="preserve">The </w:t></w:r>"#,
+                r#"<w:ins w:id="1" w:author="{0}" w:date="2026-12-01T00:00:00Z"><w:r><w:t xml:space="preserve">new </w:t></w:r></w:ins>"#,
+                r#"<w:del w:id="2" w:author="{0}" w:date="2026-12-01T00:00:00Z"><w:r><w:delText xml:space="preserve">old </w:delText></w:r></w:del>"#,
+                r#"<w:r><w:t>plan is ready.</w:t></w:r></w:p>"#,
+            ),
+            author
+        )
+    };
+    let original = make_docx(&format!("{}{}", pending("Alpha"), p("We meet on Monday.")));
+    let accepted = make_docx(&format!(
+        "{}{}",
+        p("The new plan is ready."),
+        p("We meet on Monday.")
+    ));
+    let revised = make_docx(&format!("{}{}", pending("Beta"), p("We meet on Tuesday.")));
+    let track = TrackChanges::new("Reviewer".to_owned());
+
+    let same = redline(&original, &accepted, &track, EditLimits::default())
+        .unwrap()
+        .value;
+    assert_eq!(open_mode(&same.docx, MarkupMode::NoMarkup).revisions(), []);
+    assert_eq!(
+        block_texts(&open_mode(&same.docx, MarkupMode::Original)),
+        ["The new plan is ready.", "We meet on Monday."]
+    );
+
+    let edited = assert_redline_duality(&original, &revised, &track);
+    assert_eq!(authors(&edited), ["Reviewer"]);
+    assert_eq!(
+        block_texts(&open_mode(
+            &apply_review(&edited, Verb::Reject),
+            MarkupMode::NoMarkup
+        )),
+        ["The new plan is ready.", "We meet on Monday."]
+    );
+}
+
+#[test]
+fn redline_accepts_the_tracked_changes_of_the_original_header() {
+    let types = content_types(false).replace(
+        "</Types>",
+        r#"<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#,
+    );
+    let document = |day: &str, header: &str| {
+        let body = format!(
+            r#"{}<w:sectPr><w:headerReference w:type="default" r:id="rId3"/></w:sectPr>"#,
+            p(&format!("We meet on {day}."))
+        );
+        testing::docx(&body)
+            .word_part("rId1", "styles", "styles.xml", "styles", BALLOON_STYLE)
+            .word_part("rId3", "header", "header1.xml", "hdr", header)
+            .part("[Content_Types].xml", types.clone())
+            .zip()
+            .unwrap()
+    };
+    let pending = concat!(
+        r#"<w:p><w:r><w:t xml:space="preserve">Draft </w:t></w:r>"#,
+        r#"<w:ins w:id="1" w:author="Alpha" w:date="2026-12-01T00:00:00Z"><w:r><w:t xml:space="preserve">two </w:t></w:r></w:ins>"#,
+        r#"<w:r><w:t>of the plan</w:t></w:r></w:p>"#,
+    );
+    let track = TrackChanges::new("Reviewer".to_owned());
+    let edited = assert_redline_duality(
+        &document("Monday", pending),
+        &document("Tuesday", &p("Draft two of the plan")),
+        &track,
+    );
+    let header = Package::open(&edited, &Limits::default())
+        .unwrap()
+        .part("word/header1.xml")
+        .unwrap()
+        .to_vec();
+    let header = String::from_utf8(header).unwrap();
+    assert!(!header.contains("w:ins"), "{header}");
+    assert!(header.contains("two "), "{header}");
+    assert_eq!(authors(&edited), ["Reviewer"]);
+}
+
+/// A break that stands in its paragraph without a run, as some writers make, comes into the
+/// redline in a run of its own inside its insertion or deletion, as in Word's comparison, both
+/// where the paragraph is new and where it goes. (A paragraph follows it, since a deleted last
+/// paragraph is a case of its own.)
+#[test]
+fn redline_puts_a_break_without_a_run_into_a_run_of_its_own() {
+    let monday = "<w:p><w:r><w:t>We meet on Monday.</w:t></w:r></w:p>";
+    let lines = "<w:p><w:r><w:t>Line one</w:t></w:r><w:br/><w:r><w:t>line two.</w:t></w:r></w:p>";
+    let end = "<w:p><w:r><w:t>See you there.</w:t></w:r></w:p>";
+    let v1 = make_docx(&format!("{monday}{end}"));
+    let v2 = make_docx(&format!("{monday}{lines}{end}"));
+    let track = TrackChanges::new("Reviewer".to_owned());
+    for (from, to) in [(&v1, &v2), (&v2, &v1)] {
+        let docx = assert_redline_duality(from, to, &track);
+        let main = Package::open(&docx, &Limits::default())
+            .unwrap()
+            .part(testing::DOCUMENT)
+            .map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
+            .unwrap();
+        assert!(main.contains("<w:r><w:br/></w:r>"), "{main}");
+    }
+}
+
+/// Word reads each Strict namespace as its Transitional twin, also where the two forms mix: a
+/// paragraph that declares a Strict namespace comes into the redline, and goes, as it stands.
+#[test]
+fn redline_adds_and_removes_a_paragraph_that_declares_a_strict_namespace() {
+    let monday = p("We meet on Monday.");
+    let strict = r#"<w:p><s:r xmlns:s="http://purl.oclc.org/ooxml/wordprocessingml/main"><s:t>See the plan.</s:t></s:r></w:p>"#;
+    let end = p("See you there.");
+    let without = format!("{monday}{end}");
+    let with = format!("{monday}{strict}{end}");
+    let added = redline_main(&without, &with);
+    assert!(
+        added.contains("purl.oclc.org") && added.contains("<w:ins "),
+        "{added}"
+    );
+    let removed = redline_main(&with, &without);
+    assert!(removed.contains("<w:del "), "{removed}");
+}
+
+/// A paragraph "The party is <name><rest>", with `name` in a content control when `controlled`.
+fn party(name: &str, rest: &str, controlled: bool) -> String {
+    let named = if controlled {
+        format!(
+            r#"<w:sdt><w:sdtPr><w:alias w:val="Party"/><w:tag w:val="party"/><w:id w:val="1"/></w:sdtPr><w:sdtContent><w:r><w:t xml:space="preserve">{name}</w:t></w:r></w:sdtContent></w:sdt>"#
+        )
+    } else {
+        format!(r#"<w:r><w:t xml:space="preserve">{name}</w:t></w:r>"#)
+    };
+    format!(
+        r#"<w:p><w:r><w:t xml:space="preserve">The party is </w:t></w:r>{named}<w:r><w:t xml:space="preserve">{rest}</w:t></w:r></w:p>"#
+    )
+}
+
+/// The main part of the redline of `original` and `revised`, each a body, after the checks of
+/// [`assert_redline_duality`].
+fn redline_main(original: &str, revised: &str) -> String {
+    let docx = assert_redline_duality(
+        &make_docx(original),
+        &make_docx(revised),
+        &TrackChanges::new("Reviewer".to_owned()),
+    );
+    Package::open(&docx, &Limits::default())
+        .unwrap()
+        .part(testing::DOCUMENT)
+        .map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
+        .unwrap()
+}
+
+/// The markup between the first `<w:sdtContent>` of `main` and its end, and the markup after it.
+fn split_at_control(main: &str) -> (&str, &str) {
+    let inside = main.split_once("<w:sdtContent>").unwrap().1;
+    inside.split_once("</w:sdtContent>").unwrap()
+}
+
+/// Word's comparison holds none of the original's content controls that the revised document
+/// lacks, and no change mark stands for one: a change across the edge of such a content
+/// control is one change of the text without it.
+#[test]
+fn redline_holds_no_content_control_that_only_the_original_holds() {
+    let end = p("See you there.");
+    let removed = redline_main(
+        &format!("{}{end}", party("Acme", " Ltd.", true)),
+        &format!("{}{end}", party("Acme", " Ltd.", false)),
+    );
+    assert!(!removed.contains("w:sdt"), "{removed}");
+    assert!(
+        !removed.contains("w:ins") && !removed.contains("w:del"),
+        "{removed}"
+    );
+    let across = redline_main(
+        &format!("{}{end}", party("Acme Ltd", ".", true)),
+        &format!("{}{end}", party("Beta Inc", ".", false)),
+    );
+    assert!(!across.contains("w:sdt"), "{across}");
+    assert!(
+        across.contains("Acme") && across.contains("Beta"),
+        "{across}"
+    );
+}
+
+/// A change inside a content control that both documents hold stands inside it, and a change
+/// across its edge splits at the edge, each part on its side, as in Word's comparison.
+#[test]
+fn redline_splits_a_change_at_the_edge_of_a_content_control_that_both_documents_hold() {
+    let end = p("See you there.");
+    let deleted = redline_main(
+        &format!("{}{end}", party("Acme Corp", " Ltd.", true)),
+        &format!("{}{end}", party("Acme", " Ltd.", true)),
+    );
+    let (inside, after) = split_at_control(&deleted);
+    assert!(
+        inside.contains("<w:del ") && inside.contains(" Corp"),
+        "{deleted}"
+    );
+    assert!(!after.contains("<w:del "), "{deleted}");
+    let across = redline_main(
+        &format!("{}{end}", party("Acme Corp", " Ltd.", true)),
+        &format!("{}{end}", party("Beta", " Inc.", true)),
+    );
+    let (inside, after) = split_at_control(&across);
+    assert!(
+        inside.contains("Acme Corp") && inside.contains("Beta"),
+        "{across}"
+    );
+    assert!(
+        !inside.contains("Ltd") && !inside.contains("Inc"),
+        "{across}"
+    );
+    assert!(after.contains("Ltd") && after.contains("Inc"), "{across}");
+}
+
+/// The places of the original text map onto the revised text: a place before a hunk stays, a
+/// place after it moves by the hunk's change of length, and a place inside it comes to its
+/// start, or to its end when it ends a range.
+#[test]
+fn maps_a_place_of_the_original_text_onto_the_revised_text() {
+    let hunks = super::word_diff_hunks("one two three", "one 2 three");
+    assert_eq!(super::mapped(&hunks, 2, false), 2);
+    assert_eq!(super::mapped(&hunks, 5, false), 4);
+    assert_eq!(super::mapped(&hunks, 5, true), 5);
+    assert_eq!(super::mapped(&hunks, 7, false), 5);
+    assert_eq!(super::mapped(&hunks, 10, true), 8);
+}
+
+/// Word compares by whole words: a changed word is deleted and inserted whole, also when the
+/// old and new words share their first or last letters.
+#[test]
+fn trim_common_edges_keeps_whole_words() {
+    let monday = "We meet on Monday.";
+    assert_eq!(
+        trim_common_edges(monday, monday, "We meet on Tuesday."),
+        ("Monday", "Tuesday")
+    );
+    assert_eq!(
+        trim_common_edges("Read the plan.", "the plan.", "the planet."),
+        ("plan", "planet")
+    );
+    assert_eq!(
+        trim_common_edges("A red car.", "A red car.", "A red cart."),
+        ("car", "cart")
+    );
 }

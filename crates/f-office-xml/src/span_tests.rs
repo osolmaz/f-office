@@ -209,3 +209,99 @@ fn finds_no_steps_where_no_element_starts_or_without_spans() {
     let declared = "<?xml version=\"1.0\" encoding=\"windows-1252\"?><a><b/></a>";
     assert_eq!(step_names(declared, declared.find("<a>").unwrap()), None);
 }
+
+/// The bytes of each attribute of the element `id` and of its value, as written.
+fn attribute_bytes<'b>(doc: &Document, bytes: &'b [u8], id: NodeId) -> Vec<(&'b str, &'b str)> {
+    let count = doc.element(id).unwrap().attributes.len();
+    (0..count)
+        .map(|index| {
+            let span = doc.attribute_span(id, index).unwrap();
+            let text = |range| std::str::from_utf8(&bytes[range]).unwrap();
+            (text(span.whole), text(span.value))
+        })
+        .collect()
+}
+
+/// The bytes of the start tag of the element `id`, as written.
+fn start_tag<'b>(doc: &Document, bytes: &'b [u8], id: NodeId) -> &'b str {
+    std::str::from_utf8(&bytes[doc.start_tag_span(id).unwrap()]).unwrap()
+}
+
+#[test]
+fn spans_keep_each_start_tag_and_attribute_as_written() {
+    let xml =
+        format!("\u{FEFF}<w:p xmlns:w=\"{W}\"\r\n\tw:a = 'x &amp; y' w:b=\"\"><w:t>a</w:t></w:p>");
+    let bytes = xml.as_bytes();
+    let doc = parse(bytes);
+    let root = doc.root().unwrap();
+    assert_eq!(
+        start_tag(&doc, bytes, root),
+        format!("<w:p xmlns:w=\"{W}\"\r\n\tw:a = 'x &amp; y' w:b=\"\">")
+    );
+    assert_eq!(
+        attribute_bytes(&doc, bytes, root),
+        [
+            (format!(" xmlns:w=\"{W}\"").as_str(), W),
+            ("\r\n\tw:a = 'x &amp; y'", "x &amp; y"),
+            (" w:b=\"\"", ""),
+        ]
+    );
+    // Text is no element, and an index past the attributes is no attribute.
+    let t = doc.children(root)[0];
+    assert_eq!(start_tag(&doc, bytes, t), "<w:t>");
+    assert_eq!(
+        doc.start_tag_span(doc.children(t)[0]),
+        Err(Error::NoSuchNode)
+    );
+    assert_eq!(doc.attribute_span(t, 0), Err(Error::NoSuchNode));
+}
+
+#[test]
+fn an_empty_element_tag_is_the_whole_element_and_a_value_keeps_its_references() {
+    let xml = format!("<w:p xmlns:w=\"{W}\"><w:r w:c=\"&#x41;\" /></w:p>");
+    let bytes = xml.as_bytes();
+    let doc = parse(bytes);
+    let r = doc.children(doc.root().unwrap())[0];
+    assert_eq!(start_tag(&doc, bytes, r), "<w:r w:c=\"&#x41;\" />");
+    assert_eq!(doc.span(r).unwrap(), doc.start_tag_span(r).unwrap());
+    assert_eq!(doc.attribute(r, Some(W), "c"), Some("A"));
+    assert_eq!(
+        attribute_bytes(&doc, bytes, r),
+        [(" w:c=\"&#x41;\"", "&#x41;")]
+    );
+}
+
+#[test]
+fn spans_of_a_fragment_count_from_its_place_in_the_part() {
+    let xml = format!("<w:body xmlns:w=\"{W}\"><w:p w:a=\"1\"><w:r/></w:p></w:body>");
+    let start = xml.find("<w:p ").unwrap();
+    let end = xml.find("</w:body>").unwrap();
+    let fragment = Document::parse_fragment_with_aliases_at(
+        &xml.as_bytes()[start..end],
+        &[("w".to_owned(), W.to_owned())],
+        &[],
+        start as u64,
+        &Limits::default(),
+    )
+    .unwrap();
+    let doc = fragment.document();
+    let p = fragment.nodes()[0];
+    let bytes = xml.as_bytes();
+    assert_eq!(&xml[doc.start_tag_span(p).unwrap()], "<w:p w:a=\"1\">");
+    assert_eq!(attribute_bytes(doc, bytes, p), [(" w:a=\"1\"", "1")]);
+}
+
+#[test]
+fn gives_no_span_of_an_added_attribute_or_in_a_part_that_is_not_in_utf_8() {
+    let mut doc = parse(format!("<w:p xmlns:w=\"{W}\" w:a=\"1\"/>").as_bytes());
+    let root = doc.root().unwrap();
+    doc.set_attribute(root, Some(W), "b", "2");
+    // The declaration and `w:a` keep their places, and the added `w:b` has none.
+    assert!(doc.attribute_span(root, 1).is_ok());
+    assert_eq!(doc.attribute_span(root, 2), Err(Error::NoSuchNode));
+    let declared = parse(b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><a b=\"c\"/>");
+    let root = declared.root().unwrap();
+    let not_utf8 = Error::NotUtf8("windows-1252".to_owned());
+    assert_eq!(declared.start_tag_span(root), Err(not_utf8.clone()));
+    assert_eq!(declared.attribute_span(root, 0), Err(not_utf8));
+}

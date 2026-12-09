@@ -5013,6 +5013,7 @@ fn tones_the_faces_of_a_3d_column_by_their_shares() {
 fn places_manual_3d_columns_in_their_layout_box_with_automatic_right_legend() {
     use crate::chart::{ColumnView, WallLook};
     let group = ChartGroup::Columns3D {
+        horizontal: false,
         gap: 150,
         gap_depth: 150,
         stacking: BarStacking::Clustered,
@@ -6081,6 +6082,7 @@ fn lay_out_3d_column_labels(
         bottom: points(252),
     };
     let mut chart = three_reds(ChartGroup::Columns3D {
+        horizontal: false,
         gap: 150,
         gap_depth,
         stacking: BarStacking::Clustered,
@@ -6928,6 +6930,7 @@ fn lays_out_stacked_3d_columns_with_reversed_side_legend_centered_labels_walls_a
         },
     ]);
     let mut chart = three_reds(ChartGroup::Columns3D {
+        horizontal: false,
         gap: 150,
         gap_depth: 0,
         stacking: BarStacking::Stacked,
@@ -8068,6 +8071,7 @@ fn paints_3d_column_data_table_on_front_and_reverses_stacked_rows() {
     };
     let make = |stacking| {
         let mut chart = three_reds(ChartGroup::Columns3D {
+            horizontal: false,
             gap: 150,
             gap_depth: 150,
             stacking,
@@ -8645,6 +8649,7 @@ fn wraps_data_table_category_headers_on_2d_and_3d_charts() {
     // 3-D wrapped multi-line + single-line: top-aligned in the grown header row.
     let r3d = wrapped_data_table_items(
         ChartGroup::Columns3D {
+            horizontal: false,
             gap: 150,
             gap_depth: 150,
             stacking: crate::chart::BarStacking::Clustered,
@@ -9334,4 +9339,83 @@ fn connects_line_across_empty_date_slots_and_breaks_on_explicit_blank() {
     assert_eq!(stroke_paths(&make_line(vec![false, true, true, false])), 1);
     // An explicit blank value in the middle breaks the line (no 2-point run on either side).
     assert_eq!(stroke_paths(&make_line(vec![false, false, true, false])), 0);
+}
+
+#[test]
+fn draws_horizontal_3d_bars_with_vertical_gridlines_and_legend_order() {
+    use crate::chart::{BarStacking, ChartGroup, ColumnView, LegendPlace, WallLook};
+
+    let make = |stacking: BarStacking| {
+        let mut chart = three_reds(ChartGroup::Columns3D {
+            horizontal: true,
+            gap: 150,
+            gap_depth: 150,
+            stacking,
+            view: ColumnView {
+                tilt: 15,
+                turn: 20,
+                depth: 100,
+                height_percent: None,
+            },
+            walls: Box::new([
+                WallLook::default(),
+                WallLook::default(),
+                WallLook::default(),
+            ]),
+        });
+        chart.categories = 2;
+        chart.category_names = Some(vec!["Q1".into(), "Q2".into()]);
+        chart.legend = Some(LegendPlace::Bottom);
+        chart.series = vec![
+            Series {
+                name: Some("Alpha".into()),
+                ..black_series(&["40", "60"])
+            },
+            Series {
+                name: Some("Beta".into()),
+                ..black_series(&["30", "20"])
+            },
+        ];
+        chart
+    };
+    let render = |chart: &Columns| {
+        let mut out = None;
+        with_layout_on(
+            |p| {
+                p.with_variant(ChartPlotArea::FontLines)
+                    .with_variant(crate::quirks::ChartColumns3D::Picture)
+                    .with_variant(crate::quirks::ChartHorizontalBars::Turned)
+                    .with_variant(crate::quirks::ChartStackedBars::Stacked)
+                    .with_variant(crate::quirks::ChartStyleLook::StyleTwo)
+            },
+            |layout| {
+                let frame = Edges {
+                    left: Length::ZERO,
+                    top: Length::ZERO,
+                    right: points(432),
+                    bottom: points(252),
+                };
+                out = layout.columns(chart, frame);
+            },
+        );
+        out.unwrap().0
+    };
+
+    let clustered = render(&make(BarStacking::Clustered));
+    assert!(clustered.iter().any(|it| matches!(
+        it,
+        Item::Image(img) if img.image.format == f_office_paint::ImageFormat::EffectPicture
+    )));
+    let legend_x = |items: &[Item], name: &str| {
+        runs_of(items)
+            .into_iter()
+            .find(|(t, _, _)| *t == name)
+            .map(|(_, x, _)| x)
+            .unwrap()
+    };
+    // Clustered horizontal 3-D bars reverse bottom legend (Beta before Alpha).
+    assert!(legend_x(&clustered, "Beta") < legend_x(&clustered, "Alpha"));
+    // Stacked horizontal 3-D bars keep forward bottom legend (Alpha before Beta).
+    let stacked = render(&make(BarStacking::Stacked));
+    assert!(legend_x(&stacked, "Alpha") < legend_x(&stacked, "Beta"));
 }

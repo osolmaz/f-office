@@ -8,7 +8,7 @@
 //! the XML declaration and processing instructions keep only their place. Each node keeps
 //! where its markup lies in the parsed bytes ([`Document::span`]), so that an edit replaces
 //! those bytes and keeps every other byte of the part; new XML for an edit is parsed with the
-//! namespace declarations of its place ([`Document::parse_fragment`]), and two nodes compare as
+//! namespace declarations of its place ([`Document::parse_fragment`]), with its text written by [`escaped`], and two nodes compare as
 //! written or by meaning ([`Document::same_tree`]). Typed views in the
 //! format crates read from this tree. The reader refuses a `DOCTYPE` and limits the
 //! nesting depth and the number of nodes. A namespace prefix without a declaration does not
@@ -18,12 +18,14 @@
 
 mod compare;
 pub mod enumeration;
+mod escape;
 mod fragment;
 #[cfg(test)]
 mod span_tests;
 mod stream;
 
 pub use compare::Equality;
+pub use escape::{empty_element, escaped, qualified};
 pub use fragment::Fragment;
 pub use stream::{StreamedBody, scan_body_children};
 
@@ -300,6 +302,28 @@ struct ArenaAttr {
     local: StrSpan,
     namespace: Option<NamespaceId>,
     value: StrSpan,
+    /// Where the attribute stands in the parsed bytes; `None` for one that
+    /// [`Document::set_attribute`] added.
+    place: Option<AttrPlace>,
+}
+
+/// Where a parsed attribute stands in the parsed bytes: the offset of the white space before its
+/// name, and the span of its value between the quotes.
+#[derive(Clone, Copy, Debug)]
+struct AttrPlace {
+    start: u32,
+    value: Span,
+}
+
+/// Where an attribute of an element stands in the parsed bytes ([`Document::attribute_span`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AttributeSpan {
+    /// From the white space before the attribute's name to the byte after its closing quote:
+    /// the bytes whose removal removes the attribute and leaves the tag well formed.
+    pub whole: std::ops::Range<usize>,
+    /// Its value between the quotes, as written, with its references not resolved.
+    pub value: std::ops::Range<usize>,
 }
 
 impl ArenaAttr {
@@ -338,6 +362,9 @@ struct Node {
     scope: Option<ScopeId>,
     /// Where the node's markup lies in the parsed bytes ([`Document::span`]).
     span: Span,
+    /// The offset after the last byte of an element's start tag ([`Document::start_tag_span`]);
+    /// the end of the span for other nodes.
+    start_tag_end: u32,
 }
 
 /// Where a node's markup lies in the parsed bytes: the offset of its first byte and the offset
@@ -555,6 +582,7 @@ impl Document {
             local: local_span,
             namespace,
             value: value_span,
+            place: None,
         });
         let new_range = SliceRange {
             start: new_start,
@@ -667,6 +695,52 @@ impl Document {
         }
         let span = self.node(id).ok_or(Error::NoSuchNode)?.span;
         Ok(span.start as usize..span.end as usize)
+    }
+
+    /// Returns where the start tag of the element `id` lies in the parsed bytes, as
+    /// [`Document::span`] gives spans: from its `<` to the byte after its `>`, after the `/>` of
+    /// an empty-element tag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotUtf8`] when the part is not in UTF-8, and [`Error::NoSuchNode`] for
+    /// a node that the document lacks or that is no element.
+    pub fn start_tag_span(&self, id: NodeId) -> Result<std::ops::Range<usize>, Error> {
+        if let Some(encoding) = &self.encoding {
+            return Err(Error::NotUtf8(encoding.clone()));
+        }
+        let node = self.node(id).ok_or(Error::NoSuchNode)?;
+        if !matches!(node.kind, ArenaKind::Element { .. }) {
+            return Err(Error::NoSuchNode);
+        }
+        Ok(node.span.start as usize..node.start_tag_end as usize)
+    }
+
+    /// Returns where the attribute at `index` of the element `id`, in the order of
+    /// [`Element::attributes`] (namespace declarations included), stands in the parsed bytes,
+    /// as [`Document::span`] gives spans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotUtf8`] when the part is not in UTF-8, and [`Error::NoSuchNode`] for
+    /// a node that the document lacks or that is no element, for an index past its attributes
+    /// and for an attribute that [`Document::set_attribute`] added.
+    pub fn attribute_span(&self, id: NodeId, index: usize) -> Result<AttributeSpan, Error> {
+        if let Some(encoding) = &self.encoding {
+            return Err(Error::NotUtf8(encoding.clone()));
+        }
+        let Some(ArenaKind::Element { attrs, .. }) = self.node(id).map(|node| node.kind) else {
+            return Err(Error::NoSuchNode);
+        };
+        let place = (attrs.bounds().nth(index))
+            .and_then(|at| self.attrs.get(at))
+            .and_then(|attr| attr.place)
+            .ok_or(Error::NoSuchNode)?;
+        let value = place.value.start as usize..place.value.end as usize;
+        Ok(AttributeSpan {
+            whole: place.start as usize..value.end + 1,
+            value,
+        })
     }
 
     /// Returns the elements from below the root element down to the element whose markup
@@ -791,6 +865,34 @@ impl Document {
 }
 
 /// Appends `text` to `strings` and returns its [`StrSpan`].
+/// Where the attribute of the name `key` and the raw value `value`, both of the start tag `tag`,
+/// stands in the parsed bytes, where the tag's span is `span`. The tag holds the bytes after its
+/// `<`, and the name and value are slices of it; `None` when one is not.
+fn attribute_place(tag: &str, key: &str, value: &str, span: Span) -> Option<AttrPlace> {
+    let offset = |inner: *const u8, len: usize| {
+        let at = inner.addr().checked_sub(tag.as_ptr().addr())?;
+        (at.checked_add(len)? <= tag.len()).then_some(at)
+    };
+    let key_at = offset(key.as_ptr(), key.len())?;
+    let value_at = offset(value.as_ptr(), value.len())?;
+    let blank = tag.as_bytes().get(..key_at)?;
+    let start = blank.len()
+        - blank
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+    let after_open = span.start.checked_add(1)?;
+    let at = |offset: usize| after_open.checked_add(u32::try_from(offset).ok()?);
+    Some(AttrPlace {
+        start: at(start)?,
+        value: Span {
+            start: at(value_at)?,
+            end: at(value_at + value.len())?,
+        },
+    })
+}
+
 fn push_str_arena(strings: &mut String, text: &str) -> StrSpan {
     if text.is_empty() {
         return StrSpan::EMPTY;
@@ -1014,6 +1116,7 @@ impl Builder {
             let (resolved, _) = reader.resolver().resolve_attribute(attribute.key);
             let attr_ns = self.resolve(&resolved);
             let (attr_prefix, attr_local) = self.split_name(attribute.key);
+            let place = attribute_place(start, attribute.key.as_ref(), &attribute.value, span);
             let value = attribute
                 .normalized_value(XmlVersion::Implicit1_0)
                 .map_err(|error| Error::Syntax(error.to_string()))?;
@@ -1023,6 +1126,7 @@ impl Builder {
                 local: attr_local,
                 namespace: attr_ns,
                 value: value_span,
+                place,
             });
         }
         let attr_len = u32::try_from(self.attrs.len())
@@ -1149,6 +1253,7 @@ impl Builder {
             children: SliceRange::EMPTY,
             scope: None,
             span,
+            start_tag_end: span.end,
         });
         let depth = self.stack.len();
         if depth == 0 {

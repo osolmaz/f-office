@@ -12,7 +12,10 @@
 # full and PostScript names of faces, with the face's style for a full name. The `symbol_font`
 # tables hold Word's target symbol-font metrics: the advance of each code in font units
 # and the sizes in device dots per em at which a code's device width is one dot wider or
-# narrower than the plain device width of its advance.
+# narrower than the plain device width of its advance. The `file_metrics`
+# tables hold the metrics of the target's own files of the families that Word draws
+# characters with when the run's face lacks them, by family and style, as their tables
+# store them.
 # Only the profile module of f-office-docx reads this file.
 
 [face."Agency FB"."Bold"]
@@ -7805,3 +7808,669 @@ F0EE = 766
 F0EF = 1234
 F0F0 = 1234
 missing = 1024
+
+[file_metrics."Arial"."Bold"]
+postscript_name = "Arial-BoldMT"
+version = "Version 7.06"
+units_per_em = 2048
+
+[file_metrics."Arial"."Bold".metrics]
+hhea = [1854, -434, 67]
+typo = [1491, -431, 307]
+win = [1854, 434]
+use_typo_metrics = false
+average_width = 980
+strikeout = [530, 102]
+underline = [-217, 215]
+subscript = [1434, 1331, 0, 283]
+superscript = [1434, 1331, 0, 977]
+east_asian = false
+panose = [2, 11, 7, 4, 2, 2, 2, 2, 2, 4]
+
+[file_metrics."Arial"."Bold Italic"]
+postscript_name = "Arial-BoldItalicMT"
+version = "Version 7.06"
+units_per_em = 2048
+
+[file_metrics."Arial"."Bold Italic".metrics]
+hhea = [1854, -434, 67]
+typo = [1491, -431, 307]
+win = [1854, 434]
+use_typo_metrics = false
+average_width = 980
+strikeout = [530, 102]
+underline = [-217, 215]
+subscript = [1434, 1331, 30, 283]
+superscript = [1434, 1331, 90, 977]
+east_asian = false
+panose = [2, 11, 7, 4, 2, 2, 2, 9, 2, 4]
+
+[file_metrics."Arial"."Italic"]
+postscript_name = "Arial-ItalicMT"
+version = "Version 7.06"
+units_per_em = 2048
+
+[file_metrics."Arial"."Italic".metrics]
+hhea = [1854, -434, 67]
+typo = [1491, -425, 307]
+win = [1854, 434]
+use_typo_metrics = false
+average_width = 904
+strikeout = [530, 102]
+underline = [-217, 150]
+subscript = [1434, 1331, 30, 283]
+superscript = [1434, 1331, 90, 977]
+east_asian = false
+panose = [2, 11, 6, 4, 2, 2, 2, 9, 2, 4]
+
+[file_metrics."Arial"."Regular"]
+postscript_name = "ArialMT"
+version = "Version 7.06"
+units_per_em = 2048
+
+[file_metrics."Arial"."Regular".metrics]
+hhea = [1854, -434, 67]
+typo = [1491, -431, 307]
+win = [1854, 434]
+use_typo_metrics = false
+average_width = 904
+strikeout = [530, 102]
+underline = [-217, 150]
+subscript = [1434, 1331, 0, 283]
+superscript = [1434, 1331, 0, 977]
+east_asian = false
+panose = [2, 11, 6, 4, 2, 2, 2, 2, 2, 4]
+
+[file_metrics."Batang"."Regular"]
+postscript_name = "Batang"
+version = "Version 5.03;O365"
+units_per_em = 1024
+
+[file_metrics."Batang"."Regular".metrics]
+hhea = [879, -145, 0]
+typo = [879, -145, 152]
+win = [879, 145]
+use_typo_metrics = false
+average_width = 512
+strikeout = [265, 51]
+underline = [-100, 45]
+subscript = [717, 665, 0, 141]
+superscript = [717, 665, 0, 488]
+east_asian = true
+panose = [2, 3, 6, 0, 0, 1, 1, 1, 1, 1]
+
+[file_metrics."Calibri"."Bold"]
+postscript_name = "Calibri-Bold"
+version = "Version 6.27"
+units_per_em = 2048
+
+[file_metrics."Calibri"."Bold".metrics]
+hhea = [1536, -512, 452]
+typo = [1536, -512, 452]
+win = [1950, 550]
+use_typo_metrics = false
+average_width = 1098
+strikeout = [512, 186]
+underline = [-232, 134]
+subscript = [1433, 1331, 0, 286]
+superscript = [1433, 1331, 0, 976]
+east_asian = false
+panose = [2, 15, 7, 2, 3, 4, 4, 3, 2, 4]
+
+[file_metrics."Calibri"."Bold Italic"]
+postscript_name = "Calibri-BoldItalic"
+version = "Version 6.27"
+units_per_em = 2048
+
+[file_metrics."Calibri"."Bold Italic".metrics]
+hhea = [1536, -512, 452]
+typo = [1536, -512, 452]
+win = [1950, 550]
+use_typo_metrics = false
+average_width = 1099
+strikeout = [512, 186]
+underline = [-232, 134]
+subscript = [1433, 1331, 0, 286]
+superscript = [1433, 1331, 0, 976]
+east_asian = false
+panose = [2, 15, 7, 2, 3, 4, 4, 10, 2, 4]
+
+[file_metrics."Calibri"."Italic"]
+postscript_name = "Calibri-Italic"
+version = "Version 6.27"
+units_per_em = 2048
+
+[file_metrics."Calibri"."Italic".metrics]
+hhea = [1536, -512, 452]
+typo = [1536, -512, 452]
+win = [1950, 550]
+use_typo_metrics = false
+average_width = 1067
+strikeout = [512, 134]
+underline = [-232, 134]
+subscript = [1433, 1331, 0, 286]
+superscript = [1433, 1331, 0, 976]
+east_asian = false
+panose = [2, 15, 5, 2, 2, 2, 4, 10, 2, 4]
+
+[file_metrics."Calibri"."Regular"]
+postscript_name = "Calibri"
+version = "Version 6.27"
+units_per_em = 2048
+
+[file_metrics."Calibri"."Regular".metrics]
+hhea = [1536, -512, 452]
+typo = [1536, -512, 452]
+win = [1950, 550]
+use_typo_metrics = false
+average_width = 1067
+strikeout = [512, 134]
+underline = [-232, 134]
+subscript = [1433, 1331, 0, 286]
+superscript = [1433, 1331, 0, 976]
+east_asian = false
+panose = [2, 15, 5, 2, 2, 2, 4, 3, 2, 4]
+
+[file_metrics."Cambria"."Bold"]
+postscript_name = "Cambria-Bold"
+version = "Version 6.98"
+units_per_em = 2048
+
+[file_metrics."Cambria"."Bold".metrics]
+hhea = [1946, -455, 0]
+typo = [1593, -455, 353]
+win = [1946, 455]
+use_typo_metrics = false
+average_width = 1228
+strikeout = [510, 102]
+underline = [-105, 156]
+subscript = [1434, 1331, 0, 156]
+superscript = [1434, 1331, 0, 503]
+east_asian = false
+panose = [2, 4, 8, 3, 5, 4, 6, 3, 2, 4]
+
+[file_metrics."Cambria"."Bold Italic"]
+postscript_name = "Cambria-BoldItalic"
+version = "Version 6.98"
+units_per_em = 2048
+
+[file_metrics."Cambria"."Bold Italic".metrics]
+hhea = [1946, -455, 0]
+typo = [1593, -455, 353]
+win = [1946, 455]
+use_typo_metrics = false
+average_width = 1198
+strikeout = [510, 102]
+underline = [-105, 156]
+subscript = [1434, 1331, 0, 156]
+superscript = [1434, 1331, 0, 503]
+east_asian = false
+panose = [2, 4, 8, 3, 5, 4, 6, 10, 2, 4]
+
+[file_metrics."Cambria"."Italic"]
+postscript_name = "Cambria-Italic"
+version = "Version 6.98"
+units_per_em = 2048
+
+[file_metrics."Cambria"."Italic".metrics]
+hhea = [1946, -455, 0]
+typo = [1593, -455, 353]
+win = [1946, 455]
+use_typo_metrics = false
+average_width = 1111
+strikeout = [510, 102]
+underline = [-125, 116]
+subscript = [1434, 1331, 0, 156]
+superscript = [1434, 1331, 0, 503]
+east_asian = false
+panose = [2, 4, 5, 3, 5, 4, 6, 10, 2, 4]
+
+[file_metrics."Cambria"."Regular"]
+postscript_name = "Cambria"
+version = "Version 6.99"
+units_per_em = 2048
+
+[file_metrics."Cambria"."Regular".metrics]
+hhea = [1946, -455, 0]
+typo = [1593, -455, 353]
+win = [1946, 455]
+use_typo_metrics = false
+average_width = 1260
+strikeout = [510, 102]
+underline = [-125, 116]
+subscript = [1434, 1331, 0, 156]
+superscript = [1434, 1331, 0, 503]
+east_asian = false
+panose = [2, 4, 5, 3, 5, 4, 6, 3, 2, 4]
+
+[file_metrics."Cambria Math"."Regular"]
+postscript_name = "CambriaMath"
+version = "Version 6.99"
+units_per_em = 2048
+
+[file_metrics."Cambria Math"."Regular".metrics]
+hhea = [1595, -455, 353]
+typo = [1593, -455, 353]
+win = [6383, 5045]
+use_typo_metrics = true
+average_width = 1260
+strikeout = [510, 102]
+underline = [-125, 116]
+subscript = [1434, 1331, 0, 156]
+superscript = [1434, 1331, 0, 503]
+east_asian = false
+panose = [2, 4, 5, 3, 5, 4, 6, 3, 2, 4]
+
+[file_metrics."Courier New"."Bold"]
+postscript_name = "CourierNewPS-BoldMT"
+version = "Version 6.95"
+units_per_em = 2048
+
+[file_metrics."Courier New"."Bold".metrics]
+hhea = [1705, -615, 0]
+typo = [1297, -428, 0]
+win = [1705, 615]
+use_typo_metrics = false
+average_width = 1229
+strikeout = [530, 102]
+underline = [-477, 205]
+subscript = [1434, 1331, 0, 285]
+superscript = [1434, 1331, 0, 865]
+east_asian = false
+panose = [2, 7, 6, 9, 2, 2, 5, 2, 4, 4]
+
+[file_metrics."Courier New"."Bold Italic"]
+postscript_name = "CourierNewPS-BoldItalicMT"
+version = "Version 6.95"
+units_per_em = 2048
+
+[file_metrics."Courier New"."Bold Italic".metrics]
+hhea = [1705, -615, 0]
+typo = [1297, -428, 0]
+win = [1705, 615]
+use_typo_metrics = false
+average_width = 1229
+strikeout = [530, 102]
+underline = [-477, 205]
+subscript = [1434, 1331, 30, 285]
+superscript = [1434, 1331, 80, 865]
+east_asian = false
+panose = [2, 7, 6, 9, 2, 2, 5, 9, 4, 4]
+
+[file_metrics."Courier New"."Italic"]
+postscript_name = "CourierNewPS-ItalicMT"
+version = "Version 6.95"
+units_per_em = 2048
+
+[file_metrics."Courier New"."Italic".metrics]
+hhea = [1705, -615, 0]
+typo = [1255, -386, 0]
+win = [1705, 615]
+use_typo_metrics = false
+average_width = 1229
+strikeout = [530, 102]
+underline = [-477, 84]
+subscript = [1434, 1331, 30, 285]
+superscript = [1434, 1331, 80, 865]
+east_asian = false
+panose = [2, 7, 4, 9, 2, 2, 5, 9, 4, 4]
+
+[file_metrics."Courier New"."Regular"]
+postscript_name = "CourierNewPSMT"
+version = "Version 6.95"
+units_per_em = 2048
+
+[file_metrics."Courier New"."Regular".metrics]
+hhea = [1705, -615, 0]
+typo = [1255, -386, 0]
+win = [1705, 615]
+use_typo_metrics = false
+average_width = 1229
+strikeout = [530, 102]
+underline = [-477, 84]
+subscript = [1434, 1331, 0, 285]
+superscript = [1434, 1331, 0, 865]
+east_asian = false
+panose = [2, 7, 3, 9, 2, 2, 5, 2, 4, 4]
+
+[file_metrics."MS Gothic"."Regular"]
+postscript_name = "MS-Gothic"
+version = "Version 5.32"
+units_per_em = 256
+
+[file_metrics."MS Gothic"."Regular".metrics]
+hhea = [220, -36, 0]
+typo = [220, -36, 0]
+win = [220, 36]
+use_typo_metrics = false
+average_width = 128
+strikeout = [66, 13]
+underline = [-17, 19]
+subscript = [128, 128, 0, 92]
+superscript = [128, 128, 0, 220]
+east_asian = true
+panose = [2, 11, 6, 9, 7, 2, 5, 8, 2, 4]
+
+[file_metrics."MS Mincho"."Regular"]
+postscript_name = "MS-Mincho"
+version = "Version 5.32;O365"
+units_per_em = 256
+
+[file_metrics."MS Mincho"."Regular".metrics]
+hhea = [220, -36, 0]
+typo = [220, -36, 0]
+win = [220, 36]
+use_typo_metrics = false
+average_width = 128
+strikeout = [66, 13]
+underline = [-24, 12]
+subscript = [128, 128, 0, 92]
+superscript = [128, 128, 0, 220]
+east_asian = true
+panose = [2, 2, 6, 9, 4, 2, 5, 8, 3, 4]
+
+[file_metrics."Malgun Gothic"."Bold"]
+postscript_name = "MalgunGothicBold"
+version = "Version 6.69"
+units_per_em = 2048
+
+[file_metrics."Malgun Gothic"."Bold".metrics]
+hhea = [2229, -495, 0]
+typo = [1638, -410, 0]
+win = [2229, 495]
+use_typo_metrics = false
+average_width = 1000
+strikeout = [627, 102]
+underline = [-400, 119]
+subscript = [1434, 1331, 0, 285]
+superscript = [1434, 1331, 0, 700]
+east_asian = true
+panose = [2, 11, 8, 3, 2, 0, 0, 2, 0, 4]
+
+[file_metrics."Malgun Gothic"."Regular"]
+postscript_name = "MalgunGothic"
+version = "Version 6.69"
+units_per_em = 2048
+
+[file_metrics."Malgun Gothic"."Regular".metrics]
+hhea = [2229, -495, 0]
+typo = [1638, -410, 0]
+win = [2229, 495]
+use_typo_metrics = false
+average_width = 949
+strikeout = [627, 102]
+underline = [-400, 119]
+subscript = [1434, 1331, 0, 285]
+superscript = [1434, 1331, 0, 700]
+east_asian = true
+panose = [2, 11, 5, 3, 2, 0, 0, 2, 0, 4]
+
+[file_metrics."Mangal"."Bold"]
+postscript_name = "Mangal-Bold"
+version = "Version 6.91;O365"
+units_per_em = 2048
+
+[file_metrics."Mangal"."Bold".metrics]
+hhea = [2542, -898, 0]
+typo = [2542, -898, 0]
+win = [2542, 898]
+use_typo_metrics = false
+average_width = 1196
+strikeout = [530, 120]
+underline = [-133, 120]
+subscript = [1434, 1331, 0, 293]
+superscript = [1434, 1331, 0, 928]
+east_asian = false
+panose = [2, 4, 5, 3, 5, 2, 3, 3, 2, 2]
+
+[file_metrics."Mangal"."Regular"]
+postscript_name = "Mangal"
+version = "Version 6.91;O365"
+units_per_em = 2048
+
+[file_metrics."Mangal"."Regular".metrics]
+hhea = [2542, -898, 0]
+typo = [2542, -898, 0]
+win = [2542, 898]
+use_typo_metrics = false
+average_width = 1190
+strikeout = [530, 120]
+underline = [-133, 120]
+subscript = [1434, 1331, 0, 293]
+superscript = [1434, 1331, 0, 928]
+east_asian = false
+panose = [2, 4, 5, 3, 5, 2, 3, 3, 2, 2]
+
+[file_metrics."Microsoft JhengHei"."Bold"]
+postscript_name = "MicrosoftJhengHeiBold"
+version = "Version 6.15"
+units_per_em = 2048
+
+[file_metrics."Microsoft JhengHei"."Bold".metrics]
+hhea = [2203, -521, 0]
+typo = [1823, -225, 0]
+win = [2203, 521]
+use_typo_metrics = false
+average_width = 987
+strikeout = [512, 102]
+underline = [-178, 119]
+subscript = [1434, 1331, 0, 287]
+superscript = [1434, 1331, 0, 977]
+east_asian = true
+panose = [2, 11, 8, 3, 2, 5, 4, 4, 2, 4]
+
+[file_metrics."Microsoft JhengHei"."Regular"]
+postscript_name = "MicrosoftJhengHeiRegular"
+version = "Version 6.15"
+units_per_em = 2048
+
+[file_metrics."Microsoft JhengHei"."Regular".metrics]
+hhea = [2203, -521, 0]
+typo = [1823, -225, 0]
+win = [2203, 521]
+use_typo_metrics = false
+average_width = 959
+strikeout = [512, 102]
+underline = [-178, 119]
+subscript = [1434, 1331, 0, 287]
+superscript = [1434, 1331, 0, 977]
+east_asian = true
+panose = [2, 11, 6, 4, 3, 5, 4, 4, 2, 4]
+
+[file_metrics."Nirmala UI"."Bold"]
+postscript_name = "NirmalaUI-Bold"
+version = "Version 1.46"
+units_per_em = 2048
+
+[file_metrics."Nirmala UI"."Bold".metrics]
+hhea = [2210, -514, 0]
+typo = [1491, -431, 269]
+win = [2210, 514]
+use_typo_metrics = false
+average_width = 2178
+strikeout = [530, 102]
+underline = [-178, 72]
+subscript = [1434, 1331, 0, 283]
+superscript = [1434, 1331, 0, 977]
+east_asian = false
+panose = [2, 11, 8, 2, 4, 2, 4, 2, 2, 3]
+
+[file_metrics."Nirmala UI"."Regular"]
+postscript_name = "NirmalaUI"
+version = "Version 1.46"
+units_per_em = 2048
+
+[file_metrics."Nirmala UI"."Regular".metrics]
+hhea = [2210, -514, 0]
+typo = [1491, -431, 269]
+win = [2210, 514]
+use_typo_metrics = false
+average_width = 1991
+strikeout = [530, 102]
+underline = [-178, 72]
+subscript = [1434, 1331, 0, 283]
+superscript = [1434, 1331, 0, 977]
+east_asian = false
+panose = [2, 11, 5, 2, 4, 2, 4, 2, 2, 3]
+
+[file_metrics."Segoe UI Emoji"."Regular"]
+postscript_name = "SegoeUIEmoji"
+version = "Version 1.70"
+units_per_em = 2048
+
+[file_metrics."Segoe UI Emoji"."Regular".metrics]
+hhea = [1491, -431, 269]
+typo = [1491, -431, 269]
+win = [2210, 514]
+use_typo_metrics = false
+average_width = 2786
+strikeout = [530, 102]
+underline = [-178, 119]
+subscript = [1434, 1331, 0, 283]
+superscript = [1434, 1331, 0, 977]
+east_asian = false
+panose = [2, 11, 5, 2, 4, 2, 4, 2, 2, 3]
+
+[file_metrics."Segoe UI Symbol"."Regular"]
+postscript_name = "SegoeUISymbol"
+version = "Version 6.24"
+units_per_em = 2048
+
+[file_metrics."Segoe UI Symbol"."Regular".metrics]
+hhea = [2210, -514, 0]
+typo = [1491, -431, 269]
+win = [2210, 514]
+use_typo_metrics = false
+average_width = 1444
+strikeout = [530, 102]
+underline = [-178, 119]
+subscript = [1434, 1331, 0, 283]
+superscript = [1434, 1331, 0, 977]
+east_asian = false
+panose = [2, 11, 5, 2, 4, 2, 4, 2, 2, 3]
+
+[file_metrics."SimSun"."Regular"]
+postscript_name = "SimSun"
+version = "Version 5.24"
+units_per_em = 256
+
+[file_metrics."SimSun"."Regular".metrics]
+hhea = [220, -36, 36]
+typo = [220, -36, 36]
+win = [220, 36]
+use_typo_metrics = false
+average_width = 128
+strikeout = [65, 12]
+underline = [-22, 12]
+subscript = [128, 128, 0, 16]
+superscript = [128, 128, 0, 128]
+east_asian = true
+panose = [2, 1, 6, 0, 3, 1, 1, 1, 1, 1]
+
+[file_metrics."Times New Roman"."Bold"]
+postscript_name = "TimesNewRomanPS-BoldMT"
+version = "Version 7.12"
+units_per_em = 2048
+
+[file_metrics."Times New Roman"."Bold".metrics]
+hhea = [1825, -443, 87]
+typo = [1387, -442, 307]
+win = [1825, 443]
+use_typo_metrics = false
+average_width = 874
+strikeout = [530, 102]
+underline = [-223, 195]
+subscript = [1434, 1331, 0, 293]
+superscript = [1434, 1331, 0, 928]
+east_asian = false
+panose = [2, 2, 8, 3, 7, 5, 5, 2, 3, 4]
+
+[file_metrics."Times New Roman"."Bold Italic"]
+postscript_name = "TimesNewRomanPS-BoldItalicMT"
+version = "Version 7.12"
+units_per_em = 2048
+
+[file_metrics."Times New Roman"."Bold Italic".metrics]
+hhea = [1825, -443, 87]
+typo = [1387, -442, 307]
+win = [1825, 443]
+use_typo_metrics = false
+average_width = 844
+strikeout = [530, 102]
+underline = [-223, 195]
+subscript = [1434, 1331, 44, 293]
+superscript = [1434, 1331, 76, 928]
+east_asian = false
+panose = [2, 2, 7, 3, 6, 5, 5, 9, 3, 4]
+
+[file_metrics."Times New Roman"."Italic"]
+postscript_name = "TimesNewRomanPS-ItalicMT"
+version = "Version 7.12"
+units_per_em = 2048
+
+[file_metrics."Times New Roman"."Italic".metrics]
+hhea = [1825, -443, 87]
+typo = [1422, -442, 307]
+win = [1825, 443]
+use_typo_metrics = false
+average_width = 823
+strikeout = [530, 102]
+underline = [-223, 100]
+subscript = [1434, 1331, 44, 293]
+superscript = [1434, 1331, 76, 928]
+east_asian = false
+panose = [2, 2, 5, 3, 5, 4, 5, 9, 3, 4]
+
+[file_metrics."Times New Roman"."Regular"]
+postscript_name = "TimesNewRomanPSMT"
+version = "Version 7.12"
+units_per_em = 2048
+
+[file_metrics."Times New Roman"."Regular".metrics]
+hhea = [1825, -443, 87]
+typo = [1420, -442, 307]
+win = [1825, 443]
+use_typo_metrics = false
+average_width = 821
+strikeout = [530, 102]
+underline = [-223, 100]
+subscript = [1434, 1331, 0, 293]
+superscript = [1434, 1331, 0, 928]
+east_asian = false
+panose = [2, 2, 6, 3, 5, 4, 5, 2, 3, 4]
+
+[file_metrics."Yu Gothic"."Bold"]
+postscript_name = "YuGothic-Bold"
+version = "Version 1.95"
+units_per_em = 2048
+
+[file_metrics."Yu Gothic"."Bold".metrics]
+hhea = [1802, -455, 1024]
+typo = [1802, -246, 1024]
+win = [2024, 612]
+use_typo_metrics = false
+average_width = 1975
+strikeout = [858, 94]
+underline = [-205, 104]
+subscript = [1024, 1579, 0, 307]
+superscript = [1024, 1579, 0, 0]
+east_asian = true
+panose = [2, 11, 7, 0, 0, 0, 0, 0, 0, 0]
+
+[file_metrics."Yu Gothic"."Regular"]
+postscript_name = "YuGothic-Regular"
+version = "Version 1.95"
+units_per_em = 2048
+
+[file_metrics."Yu Gothic"."Regular".metrics]
+hhea = [1802, -455, 1024]
+typo = [1802, -246, 1024]
+win = [2017, 619]
+use_typo_metrics = false
+average_width = 1972
+strikeout = [858, 94]
+underline = [-205, 104]
+subscript = [1024, 1579, 0, 307]
+superscript = [1024, 1579, 0, 0]
+east_asian = true
+panose = [2, 11, 4, 0, 0, 0, 0, 0, 0, 0]

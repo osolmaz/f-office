@@ -3,7 +3,7 @@
  * Real Vite 8 consumer bundler smoke test against packed @f-office/core, @f-office/docs, and
  * @f-office/docs-react tarballs (zero src/ aliases). Verifies:
  *   1. Clean Vite 8 + React 19 production build
- *   2. Content-hashed WASM (< 9 MiB), lazy dictionaries.postcard (> 2 MiB), worker JS, and CSS emitted
+ *   2. Content-hashed WASM (< 10 MiB), lazy dictionaries.postcard (> 2 MiB), worker JS, and CSS emitted
  *   3. Zero unresolved bare "@f-office/core" or "@f-office/docs" specifiers in emitted JS bundles
  */
 import assert from "node:assert/strict";
@@ -153,9 +153,10 @@ if (root) {
 
   const wasmSize = statSync(path.join(assetsDir, wasmFile)).size;
   const dictSize = statSync(path.join(assetsDir, dictFile)).size;
-  // Keep optimized WASM well below the ~11+ MiB threshold that would indicate dictionaries.postcard
-  // or extended hyphenation tables leaked into the bundle.
-  assert.ok(wasmSize < 9 * 1024 * 1024, `expected optimized WASM < 9 MiB, got ${wasmSize}`);
+  // The optimized WASM measured 8.88 MiB in 0.5.2 and 9.19 MiB for 0.6.0, which adds the
+  // redline, layout, chart and hyphenation code. A bundle that holds dictionaries.postcard or the
+  // extended hyphenation tables is 11 MiB or more, so 10 MiB still catches such a leak.
+  assert.ok(wasmSize < 10 * 1024 * 1024, `expected optimized WASM < 10 MiB, got ${wasmSize}`);
   assert.ok(dictSize > 2 * 1024 * 1024, `expected dictionaries.postcard > 2 MiB, got ${dictSize}`);
 
   for (const jsFile of jsFiles) {

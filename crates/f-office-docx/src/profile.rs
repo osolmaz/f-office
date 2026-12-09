@@ -21,7 +21,7 @@ use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
-use crate::font_choice::SymbolFonts;
+use crate::font_choice::{SymbolFonts, TargetFileMetrics};
 use f_office_fonts::environment::{EnvironmentError, FontEnvironment};
 use f_office_paint::{
     AlphaMix, JpegQuality, JpegSample, JpegShare, LinearLimit, PaletteDensity, PictureCrop,
@@ -575,6 +575,9 @@ pub struct Profile {
     environment: Arc<FontEnvironment>,
     /// Word's numbers of the symbol fonts, from the font environment's `symbol_font` tables.
     symbol_fonts: Arc<SymbolFonts>,
+    /// The metrics of the target's own files of some families, from the font environment's
+    /// `file_metrics` tables.
+    file_metrics: Arc<TargetFileMetrics>,
     /// The time zone of the machine in minutes east of UTC (`zone_minutes`), or none when no
     /// layer gives one.
     zone_minutes: Option<i32>,
@@ -752,6 +755,8 @@ impl Profile {
             .ok_or(Error::Missing("fonts.environment"))?;
         let environment = environment(target, &merged, built_in, &environment_name)?;
         let symbol_fonts = Arc::new(SymbolFonts::of(&own.fonts.symbol_font).map_err(Error::Value)?);
+        let file_metrics =
+            Arc::new(TargetFileMetrics::of(&own.fonts.file_metrics).map_err(Error::Value)?);
         let text = |value: &Option<String>, key| value.clone().ok_or(Error::Missing(key));
         Ok(Self {
             id: text(&own.id, "id")?,
@@ -771,6 +776,7 @@ impl Profile {
             quirks,
             environment,
             symbol_fonts,
+            file_metrics,
             zone_minutes,
             proofing_languages,
             sea_line_break,
@@ -952,6 +958,11 @@ impl Profile {
     /// Word's numbers of the symbol fonts that the font environment holds, shared.
     pub(crate) fn symbol_fonts(&self) -> Arc<SymbolFonts> {
         Arc::clone(&self.symbol_fonts)
+    }
+
+    /// The metrics of the target's files that the font environment holds, shared.
+    pub(crate) fn file_metrics(&self) -> Arc<TargetFileMetrics> {
+        Arc::clone(&self.file_metrics)
     }
 
     /// The font families that the configuration adds to the fonts of Word's machine

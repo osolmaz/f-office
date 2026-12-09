@@ -637,6 +637,46 @@ async fn writes_two_files_into_one_folder_at_the_same_time() {
     client.cancel().await.unwrap();
 }
 
+/// The body of tables nested `depth` deep, each of one cell, around a paragraph of one letter.
+fn nested_tables(depth: usize) -> String {
+    let mut body = String::from("<w:p><w:r><w:t>x</w:t></w:r></w:p>");
+    for _ in 0..depth {
+        body = format!(
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>{body}<w:p/></w:tc></w:tr></w:tbl>"#
+        );
+    }
+    body + "<w:p/>"
+}
+
+/// The server's tools lay out the deepest nesting of tables that the reader takes, one table
+/// deeper being refused, on the threads of the server's own runtime.
+#[test]
+fn converts_the_deepest_nesting_of_tables_that_the_reader_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let deepest = write_docx(dir.path(), "deepest.docx", &nested_tables(83));
+    let deeper = write_docx(dir.path(), "deeper.docx", &nested_tables(84));
+    let runtime = crate::mcp::runtime().unwrap();
+    runtime.block_on(async {
+        let client = connect(context(&[]), false).await;
+        let converted = call(
+            &client,
+            "convert",
+            json!({"file": text(&deepest), "to": "pdf", "outdir": text(dir.path())}),
+        )
+        .await;
+        let converted = reply(&converted);
+        assert_eq!(converted["page_count"], 1, "{converted}");
+        let refused = call(
+            &client,
+            "convert",
+            json!({"file": text(&deeper), "to": "pdf", "outdir": text(dir.path())}),
+        )
+        .await;
+        assert!(error(&refused).contains("too deep"), "{}", error(&refused));
+        client.cancel().await.unwrap();
+    });
+}
+
 /// Notes that cancel the call after its first page.
 #[derive(Default)]
 struct CancelAfterFirstPage {

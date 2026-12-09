@@ -9,16 +9,16 @@
 use std::collections::BTreeMap;
 
 use f_office_fonts::{
-    Decoration, FaceClassification, FamilyName, FontDb, FontId, FontMetrics, LineMetrics,
-    Os2Metrics, OutlineError, PathCommand, Point, ScriptMetrics, ShapeDirection, ShapeRequest,
-    ShapedGlyph, SymbolFont, plain_device_width,
+    FaceClassification, FamilyName, FontDb, FontId, FontMetrics, OutlineError, PathCommand, Point,
+    ShapeDirection, ShapeRequest, ShapedGlyph, SymbolFont, plain_device_width,
 };
 use f_office_paint::{DisplayList, GlyphRun, Item, Turn};
 use f_office_units::Length;
 use f_office_units::scale::THOUSANDTHS;
 
+use super::file_metrics::font_metrics;
 use super::{FontChoice, apply_line, font_units, metrics_of};
-use crate::profile::fonts::{SymbolFileMetrics, SymbolFontEntry};
+use crate::profile::fonts::SymbolFontEntry;
 use crate::{ChosenFace, OutlineCommand};
 
 /// Symbol-font metrics defined by the target's font environment.
@@ -161,7 +161,7 @@ impl SymbolWidths {
         Ok(Self {
             postscript_name: entry.postscript_name.clone().ok_or("postscript_name")?,
             version: entry.version.clone().ok_or("version")?,
-            metrics: file_metrics(units_per_em, file),
+            metrics: font_metrics(units_per_em, file),
             classification: FaceClassification {
                 panose: file.panose,
                 east_asian: file.east_asian,
@@ -264,44 +264,6 @@ fn in_order(sizes: &[u16]) -> Option<Vec<u16>> {
         .windows(2)
         .all(|pair| matches!(pair, [before, after] if before < after))
         .then(|| sizes.to_vec())
-}
-
-/// The metrics of a symbol font's file of `units_per_em` from the values of its tables.
-fn file_metrics(units_per_em: u16, file: &SymbolFileMetrics) -> FontMetrics {
-    let line = |[ascender, descender, line_gap]: [i16; 3]| LineMetrics {
-        ascender,
-        descender,
-        line_gap,
-    };
-    let script = |[x_size, y_size, x_offset, y_offset]: [i16; 4]| ScriptMetrics {
-        x_size,
-        y_size,
-        x_offset,
-        y_offset,
-    };
-    let decoration = |[position, thickness]: [i16; 2]| Decoration {
-        position,
-        thickness,
-    };
-    let [win_ascent, win_descent] = file.win;
-    FontMetrics {
-        units_per_em,
-        hhea: line(file.hhea),
-        os2: Some(Os2Metrics {
-            average_width: file.average_width,
-            typo: line(file.typo),
-            win_ascent,
-            win_descent,
-            use_typo_metrics: file.use_typo_metrics,
-            x_height: None,
-            cap_height: None,
-            strikeout: decoration(file.strikeout),
-            subscript: script(file.subscript),
-            superscript: script(file.superscript),
-            east_asian: file.east_asian,
-        }),
-        underline: Some(decoration(file.underline)),
-    }
 }
 
 /// The face of the font database that draws the codes of the symbol stand-in faces, with its

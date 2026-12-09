@@ -46,17 +46,24 @@ impl Device {
     }
 
     /// The top of a paragraph's top border `border` as its stacked lines are drawn, under
-    /// `TopBorderPlace::FromContentStart`, from the place `y` before it: the place after the
-    /// border's width and space rounded up to a dot, less the lines and gaps as drawn, `parts`,
-    /// and the border's space rounded down to a dot. `None` under the other variant.
+    /// `TopBorderPlace::RoundedApart`, below the place `start` where the paragraph starts and its
+    /// own space before `before`: `start` rounded to the nearest dot, plus `before` and the
+    /// border's width and space rounded together to the nearest dot, less the lines and gaps as
+    /// drawn, `parts`, and the border's space rounded down to a dot. `None` under the other
+    /// variant.
     #[must_use]
-    pub fn content_start_top(self, y: Length, border: Border, parts: &[Length]) -> Option<Length> {
-        // quirk: TopBorderPlace::FromContentStart (src/quirks.rs)
-        if self.quirks.top_border_place != TopBorderPlace::FromContentStart {
+    pub fn rounded_apart_top(
+        self,
+        (start, before): (Length, Length),
+        border: Border,
+        parts: &[Length],
+    ) -> Option<Length> {
+        // quirk: TopBorderPlace::RoundedApart (src/quirks.rs)
+        if self.quirks.top_border_place != TopBorderPlace::RoundedApart {
             return None;
         }
         let room = parts.iter().copied().sum::<Length>() + self.floor(border.space);
-        Some(self.ceil(y + border.total_width() + border.space) - room)
+        Some(self.snap(start) + self.snap(before + border.total_width() + border.space) - room)
     }
 
     /// The top of a paragraph's bottom border of `parts` lines and gaps when its lines are

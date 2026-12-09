@@ -12,6 +12,9 @@ use f_office_units::Length;
 use f_office_units::scale::{FULL_TURN, QUARTER_TURN};
 use f_office_xml::{Document, NodeId};
 
+use crate::authors::{
+    AuthorMarkup, AuthorOrder, AuthorPalette, ChangeLine, ChangeMark, InlineChange,
+};
 use crate::body::{BufferOnly, NoteId, ParagraphIds, Section, Updates};
 use crate::chart::{
     AutomaticTitle, BarColorMode, BarStacking, CategoryCrossing, ChartGroup, Columns, Crossing,
@@ -21,24 +24,27 @@ use crate::chart::{
 use crate::configuration::NumberSeparators;
 use crate::numbering::{Form, Format};
 use crate::params::{
-    A4_PAGE_SIZE, BUILT_IN_LIST_INDENT, FIRST_LEVEL_OCTET, LIST_LEVELS, TEXT_BUFFER_MARK_LENGTH,
-    UNNUMBERED_LEVEL_OCTETS, VML_PICTURE_SCALE_STEPS, VML_ROOM_PIXELS_PER_INCH,
+    A4_PAGE_SIZE, AUTHOR_COLORS, BALLOON_FILL, BALLOON_LINE, BUILT_IN_LIST_INDENT,
+    FIRST_LEVEL_OCTET, FNV_32, LIST_LEVELS, MOVE_COLOR, ORDERED_AUTHOR_COLORS,
+    ORDERED_AUTHOR_FILLS, SMALLEST_PAGE_SIDE, TEXT_BUFFER_MARK_LENGTH, UNNUMBERED_LEVEL_OCTETS,
+    VML_PICTURE_SCALE_STEPS, VML_ROOM_PIXELS_PER_INCH,
 };
 use crate::picture::Shape;
 use crate::properties::SavingApplication;
 use crate::props::{Gap, LineSpacing, LineStyle, ListLevel, ParaProps};
 use crate::quirks::{
-    ArtPageBorders, AutomaticHyphenation, BodyFieldResults, BuiltInList, ChartAutomaticTitle,
-    ChartAxisCrossings, ChartAxisTitles, ChartBarVaryColors, ChartBlankPoints, ChartColumns3D,
-    ChartComboCharts, ChartDeletedAxis, ChartDoughnuts, ChartHorizontalBars, ChartLabelFormats,
-    ChartLabelKeys, ChartLineStrokes, ChartLowLabels, ChartMarkerLooks, ChartMissingFlags,
-    ChartPieExplosion, ChartPies, ChartPies3D, ChartPlotArea, ChartPointLabels, ChartScatter,
-    ChartSmoothLines, ChartStackedBars, ChartStyleLook, ChartTitlePlaceholder, ChartTitleText,
-    CommentBuffer, ContinuousSectionEnd, FieldBuffer, FourComponentInks, HeaderFieldResults,
-    InlineVmlSize, InsertionRevision, LargeGapBorders, LinkedStyles, ListLevelReading, Markup,
-    NumberForms, OwnSeparatorSpacing, PageWithoutSection, ParagraphStyleReference, PictureAspect,
-    PicturePageBorders, PictureTurns, Quirks, RepeatedNoteId, SavedDateWithoutPicture,
-    TemplateFonts, TocLinkStyle, VmlPictureRoom, VmlPreviewRoom, VmlTextPath,
+    ArtPageBorders, AuthorColors, AutomaticHyphenation, BodyFieldResults, BuiltInList,
+    ChartAutomaticTitle, ChartAxisCrossings, ChartAxisTitles, ChartBarVaryColors, ChartBlankPoints,
+    ChartColumns3D, ChartComboCharts, ChartDeletedAxis, ChartDoughnuts, ChartHorizontalBars,
+    ChartLabelFormats, ChartLabelKeys, ChartLineStrokes, ChartLowLabels, ChartMarkerLooks,
+    ChartMissingFlags, ChartPieExplosion, ChartPies, ChartPies3D, ChartPlotArea, ChartPointLabels,
+    ChartScatter, ChartSmoothLines, ChartStackedBars, ChartStyleLook, ChartTitlePlaceholder,
+    ChartTitleText, CommentBuffer, ContinuousSectionEnd, FieldBuffer, FourComponentInks,
+    HeaderFieldResults, InlineVmlSize, InsertionRevision, LargeGapBorders, LinkedStyles,
+    ListLevelReading, Markup, MoveMarks, NumberForms, OwnSeparatorSpacing, PageWithoutSection,
+    ParagraphStyleReference, PictureAspect, PicturePageBorders, PictureTurns, Quirks,
+    RepeatedNoteId, SavedDateWithoutPicture, SmallPageSides, TemplateFonts, TocLinkStyle,
+    VmlPictureRoom, VmlPreviewRoom, VmlTextPath, ZeroFontSize,
 };
 use crate::reader::PartReader;
 use crate::styles::{Styles, TemplateStyles, Theme};
@@ -58,8 +64,10 @@ pub(crate) struct ReaderSettings {
     template_fonts: TemplateFonts,
     number_formats: NumberFormats,
     vml_sizes: VmlSizes,
+    font_sizes: FontSizes,
     border_styles: BorderStyles,
     page_without_section: PageWithoutSection,
+    small_page_sides: SmallPageSides,
     repeated_note_id: RepeatedNoteId,
     body_field_results: BodyFieldResults,
     header_field_results: HeaderFieldResults,
@@ -72,6 +80,8 @@ pub(crate) struct ReaderSettings {
     own_separator_spacing: OwnSeparatorSpacing,
     saved_date_without_picture: SavedDateWithoutPicture,
     turned_pictures: TurnedPictures,
+    author_colors: AuthorColors,
+    move_marks: MoveMarks,
 }
 
 /// Word's built-in list as a target numbers with it: decimal labels such as "1." and a tab,
@@ -102,8 +112,10 @@ impl ReaderSettings {
             template_fonts: quirks.template_fonts,
             number_formats: NumberFormats::of(quirks),
             vml_sizes: VmlSizes::of(quirks),
+            font_sizes: FontSizes::of(quirks),
             border_styles: BorderStyles::of(quirks),
             page_without_section: quirks.page_without_section,
+            small_page_sides: quirks.small_page_sides,
             repeated_note_id: quirks.repeated_note_id,
             body_field_results: quirks.body_field_results,
             header_field_results: quirks.header_field_results,
@@ -116,6 +128,8 @@ impl ReaderSettings {
             own_separator_spacing: quirks.own_separator_spacing,
             saved_date_without_picture: quirks.saved_date_without_picture,
             turned_pictures: TurnedPictures::of(quirks),
+            author_colors: quirks.author_colors,
+            move_marks: quirks.move_marks,
         }
     }
 
@@ -133,6 +147,17 @@ impl ReaderSettings {
     #[cfg(test)]
     pub(crate) fn base() -> Self {
         Self::of(&crate::grid::base_quirks())
+    }
+
+    /// The settings with the quirks `AuthorColors` as `colors` and `MoveMarks` as `moves`, as
+    /// the tests choose them.
+    #[cfg(test)]
+    pub(crate) const fn with_author_marks(self, colors: AuthorColors, moves: MoveMarks) -> Self {
+        Self {
+            author_colors: colors,
+            move_marks: moves,
+            ..self
+        }
     }
 
     /// The settings with the quirk `FieldBuffer` as `fields`, as the tests choose it.
@@ -208,6 +233,15 @@ impl ReaderSettings {
         }
     }
 
+    /// The settings with the quirk `SmallPageSides` as `value`, as the tests choose it.
+    #[cfg(test)]
+    pub(crate) const fn with_small_page_sides(self, value: SmallPageSides) -> Self {
+        Self {
+            small_page_sides: value,
+            ..self
+        }
+    }
+
     /// The settings with the quirk `RepeatedNoteId` as `value`, as the tests choose it.
     #[cfg(test)]
     pub(crate) const fn with_repeated_notes(self, value: RepeatedNoteId) -> Self {
@@ -244,6 +278,11 @@ impl ReaderSettings {
     /// How the target sizes an inline VML shape.
     pub(crate) const fn vml_sizes(self) -> VmlSizes {
         self.vml_sizes
+    }
+
+    /// How the target reads a run's font size.
+    pub(crate) const fn font_sizes(self) -> FontSizes {
+        self.font_sizes
     }
 
     /// How the reader reads the line style of a border side.
@@ -311,6 +350,16 @@ impl ReaderSettings {
                     ..section
                 }
             }
+        }
+    }
+
+    /// The smallest page side that the target prints, to which it raises a smaller side:
+    /// `SMALLEST_PAGE_SIDE` under `SmallPageSides::Raised`, none under `AsWritten`.
+    pub(crate) const fn smallest_page_side(self) -> Option<Length> {
+        match self.small_page_sides {
+            SmallPageSides::AsWritten => None,
+            // quirk: SmallPageSides::Raised (src/quirks.rs)
+            SmallPageSides::Raised => Some(SMALLEST_PAGE_SIDE),
         }
     }
 
@@ -390,6 +439,16 @@ impl ReaderSettings {
         }
     }
 
+    /// The languages whose words the target hyphenates under the configured `proofing`
+    /// languages, as the quirk `AutomaticHyphenation` says: none where it hyphenates nothing.
+    pub(crate) fn hyphenated_languages(
+        self,
+        proofing: Option<&[f_office_hyphenate::Language]>,
+    ) -> &[f_office_hyphenate::Language] {
+        // quirk: AutomaticHyphenation::EnglishFrenchSpanish (src/quirks.rs)
+        self.automatic_hyphenation.languages(proofing)
+    }
+
     /// Whether the empty paragraph that ends a section of `columns` columns before a continuous
     /// section keeps its part in the spacing without a line, after a paragraph of its section:
     /// under `ContinuousSectionEnd::KeepsSpacesWithoutLine`, in a section of one column.
@@ -415,6 +474,84 @@ impl ReaderSettings {
             crate::revisions::MarkupMode::AllMarkup
         } else {
             crate::revisions::MarkupMode::NoMarkup
+        }
+    }
+
+    /// The markup colors of a document's authors. Under `AuthorColors::InOrderMet`, when the
+    /// target prints the markup (`MarkupMode::AllMarkup`), they take the document's author order,
+    /// which `read` reads; otherwise the reader reads no order.
+    pub(crate) fn author_palette(self, read: impl FnOnce() -> AuthorOrder) -> AuthorPalette {
+        let order = match self.author_colors {
+            // quirk: AuthorColors::InOrderMet (src/quirks.rs)
+            AuthorColors::InOrderMet if self.prints_comments() => read(),
+            AuthorColors::ByName | AuthorColors::InOrderMet => AuthorOrder::default(),
+        };
+        AuthorPalette::new(self, order)
+    }
+
+    /// The colors of the markup of `author`, whom the document's author order numbers
+    /// `number`. Under `AuthorColors::ByName`, its tracked changes take one of
+    /// `AUTHOR_COLORS` by an FNV-1a hash of its name, and its balloons `BALLOON_LINE` and
+    /// `BALLOON_FILL`. Under `InOrderMet`, the color of `ORDERED_AUTHOR_COLORS` at `number`
+    /// marks its changes and lines its balloons, and the fill of `ORDERED_AUTHOR_FILLS` at
+    /// `number` fills them, from the first again after the last.
+    pub(crate) fn author_markup(self, author: &str, number: usize) -> AuthorMarkup {
+        match self.author_colors {
+            AuthorColors::ByName => {
+                let (basis, prime) = FNV_32;
+                let hash = author.bytes().fold(basis, |hash, byte| {
+                    (hash ^ u32::from(byte)).wrapping_mul(prime)
+                });
+                let index = usize::try_from(hash).unwrap_or(0) % AUTHOR_COLORS.len();
+                AuthorMarkup {
+                    text: AUTHOR_COLORS.get(index).copied().unwrap_or_default(),
+                    line: BALLOON_LINE,
+                    fill: BALLOON_FILL,
+                }
+            }
+            // quirk: AuthorColors::InOrderMet (src/quirks.rs)
+            AuthorColors::InOrderMet => {
+                let index = number % ORDERED_AUTHOR_COLORS.len();
+                let color = ORDERED_AUTHOR_COLORS
+                    .get(index)
+                    .copied()
+                    .unwrap_or_default();
+                AuthorMarkup {
+                    text: color,
+                    line: color,
+                    fill: ORDERED_AUTHOR_FILLS.get(index).copied().unwrap_or_default(),
+                }
+            }
+        }
+    }
+
+    /// The color and the line of the runs of the tracked change `change` of an author whose
+    /// markup is `markup`: the author's color, a line through removed text and under added
+    /// text. Under `MoveMarks::DoubleLinesInGreen`, a move's text takes `MOVE_COLOR` with two
+    /// lines through where it left and two lines under where it arrived.
+    pub(crate) const fn change_mark(
+        self,
+        change: InlineChange,
+        markup: AuthorMarkup,
+    ) -> ChangeMark {
+        match (self.move_marks, change) {
+            // quirk: MoveMarks::DoubleLinesInGreen (src/quirks.rs)
+            (MoveMarks::DoubleLinesInGreen, InlineChange::MovedAway) => ChangeMark {
+                color: MOVE_COLOR,
+                line: ChangeLine::DoubleThrough,
+            },
+            (MoveMarks::DoubleLinesInGreen, InlineChange::MovedHere) => ChangeMark {
+                color: MOVE_COLOR,
+                line: ChangeLine::DoubleUnder,
+            },
+            (MoveMarks::AsChanges | MoveMarks::DoubleLinesInGreen, _) => ChangeMark {
+                color: markup.text,
+                line: if change.removed() {
+                    ChangeLine::Through
+                } else {
+                    ChangeLine::Under
+                },
+            },
         }
     }
 
@@ -1500,6 +1637,44 @@ impl BorderStyles {
                 | LineStyle::ThinThickThin(Gap::Large),
             ) => LineStyle::Single,
             _ => style,
+        }
+    }
+}
+
+/// How the reader reads a run's font size on a target, made from its resolved quirks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FontSizes {
+    zero: ZeroFontSize,
+}
+
+impl FontSizes {
+    /// The sizes of a target under the resolved quirks `quirks`.
+    pub(crate) const fn of(quirks: &Quirks) -> Self {
+        Self {
+            zero: quirks.zero_font_size,
+        }
+    }
+
+    /// The sizes of a target whose quirk `ZeroFontSize` is `zero`, as the tests choose it.
+    #[cfg(test)]
+    pub(crate) const fn with_zero(zero: ZeroFontSize) -> Self {
+        Self { zero }
+    }
+
+    /// The size in half points of a run whose size reads as `half_points`: the smallest size
+    /// for a size of 0 where the target lays it out at that size, and the size as read
+    /// otherwise.
+    pub(crate) const fn size(self, half_points: i64) -> i64 {
+        match self.zero {
+            ZeroFontSize::DefaultSize => half_points,
+            // quirk: ZeroFontSize::SmallestSize (src/quirks.rs)
+            ZeroFontSize::SmallestSize => {
+                if half_points == 0 {
+                    crate::params::SMALLEST_FONT_SIZE
+                } else {
+                    half_points
+                }
+            }
         }
     }
 }

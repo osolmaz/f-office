@@ -83,6 +83,7 @@ fn margin_story(section: &Section) -> Section {
         line_pitch: None,
         spacing_line_pitch: None,
         char_pitch: None,
+        indent_char_space: None,
         columns: crate::body::Columns::default(),
         ..*section
     }
@@ -333,6 +334,7 @@ impl<'a> Layout<'a> {
             line_pitch: None,
             spacing_line_pitch: None,
             char_pitch: None,
+            indent_char_space: None,
             ..self.section
         };
         let context = self.context;
@@ -727,6 +729,7 @@ impl<'a> Layout<'a> {
         section.line_pitch = None;
         section.spacing_line_pitch = None;
         section.char_pitch = None;
+        section.indent_char_space = None;
         section.line_numbers = None;
         section.right_to_left = false;
         section.top = Length::ZERO;

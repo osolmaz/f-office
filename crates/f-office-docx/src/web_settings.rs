@@ -171,15 +171,7 @@ impl<'p> HtmlDivs<'p> {
                 return Ok((BTreeMap::new(), warnings));
             };
             let role = (Role::WebSettings, Some(name.clone()));
-            let mut reading = parts::Reading {
-                warnings: &mut warnings,
-                ids,
-                settings: *settings,
-                notes: None,
-                colors: f_office_drawingml::color::SchemeColors::default(),
-                styles: None,
-                small_frac: crate::props::SmallFractions::Off,
-            };
+            let mut reading = parts::Reading::new(&mut warnings, ids, *settings);
             parts::read(package, role, &mut reading, read_divs).map(|divs| (divs, warnings))
         })
     }

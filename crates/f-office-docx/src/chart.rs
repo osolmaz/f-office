@@ -301,7 +301,7 @@ impl Columns {
             .is_some_and(|units| units.label);
         let primary_ok = !primary_shows
             || (matches!(self.axis_titles, AxisTitles::Drawn { .. })
-                && !matches!(self.group, ChartGroup::Bars { .. })
+                && !self.group.is_horizontal_bars()
                 && self.unit_label.is_some());
         let secondary_ok = !secondary_shows
             || self
@@ -547,7 +547,7 @@ impl AxisTitles {
         let Self::Drawn { value, category } = self else {
             return None;
         };
-        if matches!(group, ChartGroup::Bars { .. }) {
+        if group.is_horizontal_bars() {
             Some((category.as_deref(), value.as_deref()))
         } else {
             Some((value.as_deref(), category.as_deref()))
@@ -735,12 +735,14 @@ pub enum ChartGroup {
         /// How far the series and each point's slice are pulled out (`c:explosion`).
         explosion: PieExplosion,
     },
-    /// Clustered, stacked, or 100%-stacked columns of box shape in 3-D (`c:bar3DChart` with
-    /// `c:barDir val="col"`), seen with right-angle axes, on a target that draws them
-    /// (`PlotRules::draws_columns_3d`): each series' columns side by side or stacked as
-    /// [`ChartGroup::Columns`] places their fronts, with their depth, on a floor between walls,
-    /// all in one picture.
+    /// Clustered, stacked, or 100%-stacked columns or horizontal bars of box shape in 3-D
+    /// (`c:bar3DChart` with `c:barDir` `col` or `bar`), seen with right-angle axes, on a target
+    /// that draws them (`PlotRules::draws_columns_3d`): each series' columns or bars side by side
+    /// or stacked as [`ChartGroup::Columns`] / [`ChartGroup::Bars`] place their fronts, with
+    /// their depth, on a floor between walls, all in one picture.
     Columns3D {
+        /// Whether the bars run horizontally (`c:barDir val="bar"`) instead of vertically (`col`).
+        horizontal: bool,
         /// The gap between the clusters, as a percentage of a column's width (`c:gapWidth`).
         gap: i64,
         /// The gap in depth in front of and behind the columns, as a percentage of a
@@ -836,6 +838,19 @@ impl ChartGroup {
     /// Whether category points lie at tick edges (`midCat`) rather than band centers (`between`).
     pub(crate) const fn is_mid_cat(&self) -> bool {
         matches!(*self, Self::Areas { mid_cat: true, .. })
+    }
+
+    /// Whether this group draws horizontal bars (`ChartGroup::Bars` or horizontal `Columns3D`)
+    /// with category labels on the left and value labels along the bottom.
+    pub(crate) const fn is_horizontal_bars(&self) -> bool {
+        matches!(
+            *self,
+            Self::Bars { .. }
+                | Self::Columns3D {
+                    horizontal: true,
+                    ..
+                }
+        )
     }
 
     /// Index of the first secondary-group series in `Columns::series` for a two-group chart
@@ -6382,7 +6397,10 @@ fn resolve_categories_and_data_table(
         && matches!(
             group,
             ChartGroup::Columns { .. }
-                | ChartGroup::Columns3D { .. }
+                | ChartGroup::Columns3D {
+                    horizontal: false,
+                    ..
+                }
                 | ChartGroup::Lines { .. }
                 | ChartGroup::Areas { .. }
                 | ChartGroup::Combo { .. }
@@ -7370,7 +7388,7 @@ fn drawn_axes(
                 | ChartGroup::Scatter { .. }
                 | ChartGroup::Combo { .. }
         );
-    let swapped = matches!(group, ChartGroup::Bars { .. });
+    let swapped = group.is_horizontal_bars();
     let mut warnings = Warnings::new();
     let titles = axis_titles(
         (category_axis.title.take(), value_axis.title.take()),

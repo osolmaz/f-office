@@ -108,16 +108,21 @@ pub struct Context<'a> {
     pub zone_minutes: i32,
     /// What an earlier pass found, or nothing in a first pass.
     pub earlier: EarlierPass,
-    /// The paragraph ID of the label that the balloon of each deleted table cell shows, which
-    /// the layout builds: one ID of the document, as each balloon shows a copy of one label.
-    pub deleted_cell_label: ParagraphId,
+    /// The paragraph ID of the text that the layout builds for a balloon that shows no
+    /// comment: the label of a deleted table cell and the words of a change of formatting. One
+    /// ID of the document serves them all, as no record keeps a balloon's lines.
+    pub balloon_label: ParagraphId,
     /// The pictures of the art page borders that the caller gives.
     pub art: &'a crate::ArtPictures,
     /// Active markup display mode for this layout pass.
     pub markup_mode: crate::revisions::MarkupMode,
+    /// The markup colors of the document's authors, which their balloons and deleted cells take.
+    pub authors: &'a crate::authors::AuthorPalette,
     /// Configured proofing languages for automatic hyphenation, or `None` to use the target's
     /// default language set.
     pub proofing_languages: Option<&'a [f_office_hyphenate::Language]>,
+    /// The hyphenation patterns of the options, by which automatic hyphenation breaks words.
+    pub hyphenation_patterns: &'a f_office_hyphenate::HyphenationPatterns,
 }
 
 impl Context<'_> {
@@ -280,16 +285,49 @@ impl Stories {
     }
 }
 
-/// A paragraph's properties after the cascade, and its list label.
+/// A paragraph's properties after the cascade, and its list label. Paragraphs whose cascade
+/// gives equal properties share them ([`ResolvedReuse`]): a change copies them first
+/// ([`Rc::make_mut`]).
 struct Resolved {
-    props: ParaProps,
-    run: RunProps,
-    label: Option<Label>,
+    props: Rc<ParaProps>,
+    run: Rc<RunProps>,
+    label: Option<Box<Label>>,
     /// How far the label starts before the start of the first line: its width when it ends
     /// there, half of it when it is centered there.
     label_shift: Length,
     /// Whether the paragraph is a run-on lead or a run-on paragraph.
     run_on: paragraph::RunOn,
+}
+
+/// The properties that the cascade gave the last paragraph whose cascade another paragraph may
+/// share, with the inputs that gave them: the paragraph's direct properties, the style of its
+/// table cell and the line pitch of its section. A paragraph with the same inputs gets the
+/// same properties, which it then shares.
+struct ResolvedReuse {
+    direct: Rc<ParaProps>,
+    cell: Option<Rc<TableStyle>>,
+    line_pitch: Option<Length>,
+    props: Rc<ParaProps>,
+    run: Rc<RunProps>,
+}
+
+impl ResolvedReuse {
+    /// Whether a paragraph with the direct properties `direct`, in a cell of the style `cell`
+    /// and a section of the line pitch `line_pitch`, gets this entry's properties.
+    fn fits(
+        &self,
+        direct: &Rc<ParaProps>,
+        cell: Option<&Rc<TableStyle>>,
+        line_pitch: Option<Length>,
+    ) -> bool {
+        Rc::ptr_eq(&self.direct, direct)
+            && match (&self.cell, cell) {
+                (None, None) => true,
+                (Some(kept), Some(cell)) => Rc::ptr_eq(kept, cell),
+                _ => false,
+            }
+            && self.line_pitch == line_pitch
+    }
 }
 
 /// The page number text of each bookmark, by its name.
@@ -789,7 +827,8 @@ pub enum StepsStart {
 
 /// A line of the body, a header, a footer, a footnote or a text box that the layout placed,
 /// outside tables or in a table cell, with the exact values before the page rounds its
-/// baseline. Every line keeps one, which table rows move with its items.
+/// baseline. Every line keeps one, which table rows move with its items. The records that only
+/// some lines have are boxed, so that a layout of many lines stays small.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacedLine {
     /// The paragraph whose line it is, which a text block finds its pages by.
@@ -842,10 +881,10 @@ pub struct PlacedLine {
     /// The paragraph's own space before above it, on a first line that keeps it.
     pub before: Length,
     /// The decision that kept its last word on it.
-    pub kept: Option<crate::lines::Fit>,
+    pub kept: Option<Box<crate::lines::Fit>>,
     /// For a line that ends before a word that does not fit, the decision that moved the word
     /// to the next line.
-    pub wrapped: Option<crate::lines::Fit>,
+    pub wrapped: Option<Box<crate::lines::Fit>>,
     /// Whether its paragraph is justified.
     pub justified: bool,
     /// How the line itself is aligned, after the last line of a justified paragraph and
@@ -876,13 +915,14 @@ pub struct PlacedLine {
     /// The left edge of the page's column that holds the line's column.
     pub column_origin: Length,
     /// For a line of an upright table cell, the parts of the cell's text edge.
-    pub cell_edge: Option<CellEdgeParts>,
+    pub cell_edge: Option<Box<CellEdgeParts>>,
     /// For a centered or a right-aligned line that starts on a dot, how it found its start.
-    pub aligned: Option<AlignedParts>,
-    /// When its page prints with the markup area, the scale of that print in steps of 1/300
-    /// (`MARKUP_SCALE_STEPS`). Its top and baseline are then those of the printed page, and
-    /// its heights those of the layout.
-    pub markup_scale: Option<i64>,
+    pub aligned: Option<Box<AlignedParts>>,
+    /// When its page prints with the markup area, the scale of that print as a fraction, its
+    /// numerator and its denominator. Its top, baseline and height and the places of its text
+    /// across are then those of the printed page, and its other lengths, such as its ascent,
+    /// its descent and its edges, those of the layout.
+    pub markup_scale: Option<(i64, i64)>,
     /// The text that it shows, with the edges of its clusters on the page.
     pub text: LineText,
 }
@@ -1576,6 +1616,8 @@ pub struct Layout<'a> {
     /// For each glyph of the line being drawn whose run is written, the index of its piece
     /// and its drawn place; empty between lines.
     glyph_places: Vec<(usize, Length)>,
+    /// The cascade's last result that a paragraph with the same inputs shares.
+    resolved_reuse: Option<ResolvedReuse>,
     /// The own space before of the paragraph being laid out, until its first line is placed:
     /// a drawing that moves that line down keeps this space above it.
     own_space_before: Length,
@@ -1761,6 +1803,10 @@ impl<'a> Layout<'a> {
     }
 
     /// Makes a layout that fills `sections` from the first, with the lists of `numbering`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one line for each field of the layout"
+    )]
     fn with_sections(
         (context, stories): (&'a Context<'a>, &'a Context<'a>),
         sections: Cow<'a, Sections<SectionLayout>>,
@@ -1849,6 +1895,7 @@ impl<'a> Layout<'a> {
             east_asian_axis: None,
             aligned_parts: None,
             glyph_places: Vec::new(),
+            resolved_reuse: None,
             own_space_before: Length::ZERO,
             first_space_before: Length::ZERO,
             held_borders: HeldBorders::NONE,
@@ -1890,7 +1937,9 @@ impl<'a> Layout<'a> {
         } else {
             BodyEastAsian::Absent
         };
-        self.output.styled = Some(style_refs::Record::default());
+        // Only the headers and footers read the styled text of the pages.
+        self.output.styled =
+            crate::stories_read_styled_text(&self.sections).then(style_refs::Record::default);
         if self.settings.side_margins != SideMargins::Section {
             // The first page takes the side margins of its side.
             let section = self.section_of(SectionIndex::FIRST);
@@ -2026,7 +2075,7 @@ impl<'a> Layout<'a> {
                         let more = goes_on(table, next);
                         match joined.as_mut() {
                             Some(whole) => whole.rows.extend(table.rows.iter().cloned()),
-                            None if more => joined = Some(table.clone()),
+                            None if more => joined = Some(Table::clone(table)),
                             None => self.table(table, rest),
                         }
                         if let Some(whole) = joined.take_if(|_| !more) {

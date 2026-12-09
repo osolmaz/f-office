@@ -9,6 +9,7 @@ use f_office_xml::{Document, NodeId};
 
 use super::links::{Hyperlink, LinkMark};
 use super::{BufferOnly, Content, InlineDrawing, NoteId, Paragraph, Run, shown_branch};
+use crate::authors::{ChangeLine, ChangeMark, InlineChange};
 use crate::ns::{MC, R, W, W14, W16SE, WP, XML};
 use crate::numbers;
 use crate::on_off;
@@ -54,7 +55,7 @@ fn collect_deleted_paragraphs(reader: &mut PartReader, node: NodeId, out: &mut V
                     }
                     out.push(Paragraph {
                         id: reader.paragraph_id(),
-                        props,
+                        props: reader.shared_paragraph_properties(props),
                         runs,
                         source: SourceSpan::of(doc, child),
                     });
@@ -69,6 +70,149 @@ fn collect_deleted_paragraphs(reader: &mut PartReader, node: NodeId, out: &mut V
 fn is_autofit_deleted(doc: &Document, node: NodeId) -> bool {
     doc.attribute(node, Some(crate::ns::NOTE), "autofit_del")
         .is_some()
+}
+
+fn is_indent_deleted(doc: &Document, node: NodeId) -> bool {
+    doc.attribute(node, Some(crate::ns::NOTE), "indent_del")
+        .is_some()
+}
+
+/// Whether `local` is a WordprocessingML run text element (`w:t` or `w:delText`).
+pub(crate) fn is_run_text(local: &str) -> bool {
+    matches!(local, "t" | "delText")
+}
+
+/// Captures a leading deleted run (`note:indent_del` or `note:autofit_del`), if `child` is one.
+fn capture_deleted_indent(
+    reader: &mut PartReader,
+    child: NodeId,
+) -> Option<Box<crate::props::CapturedIndentRun>> {
+    let doc = reader.doc;
+    if let Some(mode) = doc.attribute(child, Some(crate::ns::NOTE), "indent_del") {
+        let del_run = doc.child(child, W, "r")?;
+        let (style, props) = read_rpr_of_node(reader, del_run);
+        return Some(Box::new(crate::props::CapturedIndentRun {
+            style,
+            props,
+            include_spacing: mode == "text",
+        }));
+    }
+    if !is_autofit_deleted(doc, child) {
+        return None;
+    }
+    let (del_run, include_spacing) = crate::revisions::first_deleted_cp_run(doc, child)?;
+    let (style, props) = read_rpr_of_node(reader, del_run);
+    Some(Box::new(crate::props::CapturedIndentRun {
+        style,
+        props,
+        include_spacing,
+    }))
+}
+
+enum LeadingRunSymbol {
+    Empty,
+    Symbol(Box<crate::props::CapturedIndentRun>),
+    Other,
+}
+
+/// Checks a `<w:r>` child at CP 0 to distinguish empty runs, leading `<w:sym>` (`fSpec == 1`),
+/// and other CP content.
+fn inspect_leading_run_symbol(reader: &mut PartReader, run_node: NodeId) -> LeadingRunSymbol {
+    let doc = reader.doc;
+    for item in doc.child_elements(run_node) {
+        if doc.is(item, W, "rPr") || (doc.is(item, W, "t") && doc.text_content(item).is_empty()) {
+            continue;
+        }
+        if doc.is(item, W, "sym") {
+            let valid = doc
+                .attribute(item, Some(W), "char")
+                .and_then(|hex| u32::from_str_radix(hex.trim(), crate::params::HEX_RADIX).ok())
+                .and_then(char::from_u32)
+                .is_some();
+            if valid {
+                let (style, props) = read_rpr_of_node(reader, run_node);
+                return LeadingRunSymbol::Symbol(Box::new(crate::props::CapturedIndentRun {
+                    style,
+                    props,
+                    include_spacing: false,
+                }));
+            }
+            continue;
+        }
+        return LeadingRunSymbol::Other;
+    }
+    LeadingRunSymbol::Empty
+}
+
+/// Reads a leading deleted run (`note:indent_del` or `note:autofit_del`) or leading `<w:sym>`
+/// (`fSpec == 1`) standing at CP 0 of `paragraph_node`, if any, for resolving `w:firstLineChars`
+/// and `w:hangingChars`.
+fn leading_deleted_indent(
+    reader: &mut PartReader,
+    paragraph_node: NodeId,
+) -> Option<Box<crate::props::CapturedIndentRun>> {
+    let doc = reader.doc;
+    for child in doc.child_elements(paragraph_node) {
+        if crate::revisions::is_paragraph_meta(doc, child) {
+            continue;
+        }
+        if let Some(captured) = capture_deleted_indent(reader, child) {
+            return Some(captured);
+        }
+        if doc.is(child, W, "r") {
+            match inspect_leading_run_symbol(reader, child) {
+                LeadingRunSymbol::Empty => continue,
+                LeadingRunSymbol::Symbol(captured) => return Some(captured),
+                LeadingRunSymbol::Other => return None,
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Captures a leading complex-field boundary run (`FieldBegin` / `FieldCode` / `FieldSeparate` /
+/// `FieldEnd`) before field resolution removes the `begin` run and replaces `separate`/`end` with
+/// [`Content::FieldMark`].
+fn leading_field_indent(runs: &[Run]) -> Option<Box<crate::props::CapturedIndentRun>> {
+    for run in runs {
+        for content in &run.content {
+            match content {
+                Content::Text(t) if t.is_empty() => {}
+                Content::Bookmark(_)
+                | Content::RemovedEdge
+                | Content::CommentAnchor(_)
+                | Content::FieldLock
+                | Content::DropDown(_)
+                | Content::DropDownMark(_) => {}
+                Content::FieldBegin
+                | Content::FieldCode(_)
+                | Content::FieldSeparate
+                | Content::FieldEnd => {
+                    return Some(Box::new(crate::props::CapturedIndentRun {
+                        style: run.style.clone(),
+                        props: run.props.clone(),
+                        include_spacing: false,
+                    }));
+                }
+                _ => return None,
+            }
+        }
+    }
+    None
+}
+
+fn read_rpr_of_node(reader: &mut PartReader, run_node: NodeId) -> (Option<String>, RunProps) {
+    let doc = reader.doc;
+    let Some(rpr) = doc.child(run_node, W, "rPr") else {
+        return (None, RunProps::default());
+    };
+    let style = doc
+        .child(rpr, W, "rStyle")
+        .and_then(|s| doc.attribute(s, Some(W), "val"))
+        .map(str::to_owned);
+    let props = RunProps::read(&mut reader.again(), rpr);
+    (style, props)
 }
 
 fn has_autofit_deleted(doc: &Document, node: NodeId) -> bool {
@@ -186,8 +330,8 @@ struct DeferredEquation {
     /// Per-line display alignment when this equation stands alone on a `w:br`-delimited line
     /// inside a mixed paragraph.
     display_align: Option<DisplayLineAlign>,
-    /// Enclosing tracked-change wrappers `(author, removed)` in application order (innermost first).
-    changes: Vec<(String, bool)>,
+    /// The marks of the enclosing tracked changes, in application order (innermost first).
+    changes: Vec<ChangeMark>,
     /// Nesting depth of enclosing `w:sdt` content controls (for `buffer_only.open` / `held`).
     control_depth: usize,
 }
@@ -202,7 +346,7 @@ enum ParagraphSlot {
 /// equation adjacency is computed once from [`run_draws_content`] without per-run heap boxing.
 #[derive(Default)]
 struct ParagraphSlots {
-    runs: Vec<Option<Run>>,
+    runs: Vec<Run>,
     items: Vec<ParagraphSlot>,
 }
 
@@ -213,13 +357,13 @@ impl ParagraphSlots {
 
     fn push_run(&mut self, run: Run) {
         let index = self.runs.len();
-        self.runs.push(Some(run));
+        self.runs.push(run);
         self.items.push(ParagraphSlot::Run(index));
     }
 
     fn insert_run(&mut self, pos: usize, run: Run) {
         let index = self.runs.len();
-        self.runs.push(Some(run));
+        self.runs.push(run);
         self.items.insert(pos, ParagraphSlot::Run(index));
     }
 
@@ -234,10 +378,15 @@ impl ParagraphSlots {
     }
 
     fn draws_run(&self, index: usize) -> bool {
-        self.runs
-            .get(index)
-            .and_then(Option::as_ref)
-            .is_some_and(run_draws_content)
+        self.runs.get(index).is_some_and(run_draws_content)
+    }
+
+    /// Whether the slots are the runs alone, in the order of the list of runs.
+    fn runs_in_order(&self) -> bool {
+        self.items.len() == self.runs.len()
+            && (self.items.iter().enumerate()).all(
+                |(position, slot)| matches!(slot, ParagraphSlot::Run(index) if *index == position),
+            )
     }
 }
 
@@ -317,13 +466,17 @@ fn next_inline_equations(slots: &ParagraphSlots) -> Vec<Option<usize>> {
 
 /// Marks a paragraph and all of its runs for margin change-bar rendering under
 /// [`crate::MarkupMode::SimpleMarkup`].
-fn apply_simple_changed_flag(doc: &Document, node: NodeId, paragraph: &mut Paragraph) {
+fn apply_simple_changed_flag(
+    doc: &Document,
+    node: NodeId,
+    (props, runs): (&mut ParaProps, &mut [Run]),
+) {
     if doc
         .attribute(node, Some(crate::ns::NOTE), "simple_changed")
         .is_some()
     {
-        paragraph.props.mark.changed = Some(true);
-        for run in &mut paragraph.runs {
+        props.mark.changed = Some(true);
+        for run in runs {
             run.props.changed = Some(true);
         }
     }
@@ -332,21 +485,17 @@ fn apply_simple_changed_flag(doc: &Document, node: NodeId, paragraph: &mut Parag
 /// Reads a `w:p` element.
 pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> Paragraph {
     let doc = reader.doc;
-    let mut paragraph = Paragraph {
-        id: reader.paragraph_id(),
-        props: ParaProps::default(),
-        runs: Vec::new(),
-        source: SourceSpan::of(doc, node),
-    };
+    let id = reader.paragraph_id();
+    let mut props = ParaProps::default();
     for ppr in doc
         .child_elements(node)
         .filter(|child| doc.is(*child, W, "pPr"))
     {
-        paragraph.props.read_into(reader, ppr);
+        props.read_into(reader, ppr);
         // A paragraph's properties belong to its mark, so a tracked change of them marks the
         // paragraph's last line, as a formatting change of the mark does.
         if doc.child(ppr, W, "pPrChange").is_some() {
-            paragraph.props.mark.changed = Some(true);
+            props.mark.changed = Some(true);
         }
     }
     // A paragraph that holds only equations (`m:oMath` or `m:oMathPara`) is a display, unless
@@ -354,10 +503,7 @@ pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> Paragraph
     // text or a `w:sdt` content control) or a list label is present, every direct equation,
     // including `m:oMathPara`, is set inline and keeps the paragraph's own alignment and indents.
     let display = crate::math::holds_only_equations(doc, node);
-    let has_list = reader
-        .list_of(&paragraph.props)
-        .and_then(ListRef::id)
-        .is_some();
+    let has_list = reader.list_of(&props).and_then(ListRef::id).is_some();
     let labeled = display && has_list;
     let equations = if labeled {
         Equations::Inline
@@ -366,21 +512,31 @@ pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> Paragraph
     } else {
         Equations::AsWritten { has_list }
     };
-    collect_runs(reader, node, equations, &mut paragraph.runs);
-    apply_simple_changed_flag(doc, node, &mut paragraph);
+    props.first_cp_indent = leading_deleted_indent(reader, node);
+    let mut runs = collect_runs(reader, node, equations);
+    if props.first_cp_indent.is_none() {
+        props.first_cp_indent = leading_field_indent(&runs);
+    }
+    apply_simple_changed_flag(doc, node, (&mut props, &mut runs));
     // Word centers a display of equations, whatever the paragraph's alignment, unless the
     // display's justification puts it at the left or the right indent. A display stands
     // between the left and right indents, without the first-line or hanging indent.
     if display && !labeled {
         let (alignment, center_group) = crate::math::display_alignment(reader, node);
-        paragraph.props.alignment = Some(alignment);
-        paragraph.props.internal.set_display_equation();
+        props.alignment = Some(alignment);
+        props.internal.set_display_equation();
         if center_group {
-            paragraph.props.internal.set_center_group();
+            props.internal.set_center_group();
         }
-        paragraph.props.indent_first = Some(Length::ZERO);
+        props.indent_first = Some(Length::ZERO);
+        props.char_indents.clear_first_line();
     }
-    paragraph
+    Paragraph {
+        id,
+        props: reader.shared_paragraph_properties(props),
+        runs,
+        source: SourceSpan::of(doc, node),
+    }
 }
 
 /// A run that holds the start of a named bookmark (`w:bookmarkStart`).
@@ -424,27 +580,35 @@ impl Equations {
 /// Collects runs, also from inside hyperlinks, smart tags and content controls. The equations
 /// directly in `node` start as `equations` says, and those further in as written. An equation
 /// right after another one, with nothing drawn between them, goes on from it.
-fn collect_runs(reader: &mut PartReader, node: NodeId, equations: Equations, runs: &mut Vec<Run>) {
+fn collect_runs(reader: &mut PartReader, node: NodeId, equations: Equations) -> Vec<Run> {
     let mut slots = ParagraphSlots::default();
     collect_slots(reader, node, equations, &mut slots);
-    resolve_slots(reader, slots, runs);
+    resolve_slots(reader, slots)
 }
 
-fn resolve_slots(reader: &mut PartReader, mut slots: ParagraphSlots, runs: &mut Vec<Run>) {
+/// The runs of a paragraph from its slots, with the runs of its equations in their places. A
+/// paragraph whose slots are its runs in order keeps the list of its runs as it is, so that a
+/// paragraph of many runs never holds them twice.
+fn resolve_slots(reader: &mut PartReader, slots: ParagraphSlots) -> Vec<Run> {
+    if slots.runs_in_order() {
+        return slots.runs;
+    }
     let next_inline = next_inline_equations(&slots);
-    let parsed: Vec<Option<crate::math::ParsedEquation>> = slots
-        .items
-        .iter()
+    let parsed: Vec<Option<Box<crate::math::ParsedEquation>>> = (slots.items.iter())
         .map(|slot| match slot {
-            ParagraphSlot::Equation(eq) => Some(crate::math::parse(reader, eq.node, eq.script)),
+            ParagraphSlot::Equation(eq) => {
+                Some(Box::new(crate::math::parse(reader, eq.node, eq.script)))
+            }
             ParagraphSlot::Run(_) => None,
         })
         .collect();
+    let mut runs = Vec::with_capacity(slots.runs.len());
+    let mut slot_runs: Vec<Option<Run>> = slots.runs.into_iter().map(Some).collect();
     let mut chain = crate::math::EquationChain::default();
     for (slot_index, (slot, next_slot)) in slots.items.into_iter().zip(next_inline).enumerate() {
         match slot {
             ParagraphSlot::Run(index) => {
-                if let Some(run) = slots.runs.get_mut(index).and_then(Option::take) {
+                if let Some(run) = slot_runs.get_mut(index).and_then(Option::take) {
                     if run_draws_content(&run) {
                         chain.reset();
                     }
@@ -452,10 +616,10 @@ fn resolve_slots(reader: &mut PartReader, mut slots: ParagraphSlots, runs: &mut 
                 }
             }
             ParagraphSlot::Equation(eq) => {
-                if let Some(parsed_eq) = parsed.get(slot_index).and_then(Option::as_ref) {
-                    let next_eq = next_slot.and_then(|n| parsed.get(n).and_then(Option::as_ref));
+                if let Some(parsed_eq) = parsed.get(slot_index).and_then(Option::as_deref) {
+                    let next_eq = next_slot.and_then(|n| parsed.get(n).and_then(Option::as_deref));
                     let start = runs.len();
-                    crate::math::emit_equation(parsed_eq, &mut chain, next_eq, runs);
+                    crate::math::emit_equation(parsed_eq, &mut chain, next_eq, &mut runs);
                     apply_equation_wrappers(&eq, runs.get_mut(start..).unwrap_or_default());
                 }
                 if !eq.inline_equation {
@@ -464,12 +628,13 @@ fn resolve_slots(reader: &mut PartReader, mut slots: ParagraphSlots, runs: &mut 
             }
         }
     }
+    runs
 }
 
 fn apply_equation_wrappers(eq: &DeferredEquation, runs: &mut [Run]) {
     for run in runs {
-        for (author, removed) in &eq.changes {
-            mark_change(&mut run.props, author, *removed);
+        for mark in &eq.changes {
+            mark_change(&mut run.props, *mark);
         }
         run.buffer_only.open += eq.control_depth;
         run.buffer_only.held += eq.control_depth;
@@ -488,7 +653,7 @@ fn collect_slots(
     reader.with_xml_space(node, |reader| {
         let doc = reader.doc;
         for child in doc.child_elements(node) {
-            if !is_autofit_deleted(doc, child) {
+            if !is_autofit_deleted(doc, child) && !is_indent_deleted(doc, child) {
                 collect_slot_child(reader, (node, child), equations, slots);
             }
         }
@@ -577,10 +742,21 @@ fn collect_wrapped(
     let doc = reader.doc;
     let control = local == "sdt";
     if control {
-        slots.push_run(Run {
+        let mut edge = Run {
             content: vec![Content::ControlEdge],
             ..mark_run(TEXT_BUFFER_MARK_LENGTH, 1)
-        });
+        };
+        if let Some(rpr) = doc
+            .child(node, W, "sdtPr")
+            .and_then(|sdt_pr| doc.child(sdt_pr, W, "rPr"))
+        {
+            edge.style = doc
+                .child(rpr, W, "rStyle")
+                .and_then(|s| doc.attribute(s, Some(W), "val"))
+                .map(str::to_owned);
+            edge.props = RunProps::read(&mut reader.again(), rpr);
+        }
+        slots.push_run(edge);
     }
     let start = slots.len();
     collect_slots(
@@ -589,9 +765,9 @@ fn collect_wrapped(
         Equations::AsWritten { has_list: false },
         slots,
     );
-    if let RunWrapper::Change { removed } = wrapper {
+    if let RunWrapper::Change(change) = wrapper {
         let author = doc.attribute(node, Some(W), "author").unwrap_or("");
-        mark_slots_change(slots, start, author, removed);
+        mark_slots_change(slots, start, reader.change_mark(change, author));
     }
     mark_hyperlink_edges(doc, (node, local), start, slots);
     if control {
@@ -603,15 +779,19 @@ fn collect_wrapped(
     }
 }
 
-fn mark_slots_change(slots: &mut ParagraphSlots, start: usize, author: &str, removed: bool) {
+fn mark_slots_change(slots: &mut ParagraphSlots, start: usize, mark: ChangeMark) {
     for slot in slots.items.get_mut(start..).unwrap_or_default() {
         match slot {
             ParagraphSlot::Run(index) => {
-                if let Some(run) = slots.runs.get_mut(*index).and_then(Option::as_mut) {
-                    mark_change(&mut run.props, author, removed);
+                if let Some(run) = slots.runs.get_mut(*index) {
+                    mark_change(&mut run.props, mark);
+                    // Word shows no balloon for a change of the formatting of removed text.
+                    if mark.line.removes() {
+                        run.format_change = None;
+                    }
                 }
             }
-            ParagraphSlot::Equation(eq) => eq.changes.push((author.to_owned(), removed)),
+            ParagraphSlot::Equation(eq) => eq.changes.push(mark),
         }
     }
 }
@@ -620,7 +800,7 @@ fn mark_slots_control(slots: &mut ParagraphSlots, start: usize) {
     for slot in slots.items.get_mut(start..).unwrap_or_default() {
         match slot {
             ParagraphSlot::Run(index) => {
-                if let Some(run) = slots.runs.get_mut(*index).and_then(Option::as_mut) {
+                if let Some(run) = slots.runs.get_mut(*index) {
                     run.buffer_only.open += 1;
                     run.buffer_only.held += 1;
                 }
@@ -735,10 +915,10 @@ fn hyperlink_field_start(doc: &Document, node: NodeId) -> BufferOnly {
 /// An element around runs that a reader enters (a run wrapper).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunWrapper {
-    /// A tracked change: an insertion or content moved here (`w:ins`, `w:moveTo`), or a
-    /// deletion or content moved away (`w:del`, `w:moveFrom`) when `removed`. Word prints
-    /// tracked changes inline and marks them, so deleted and moved text is laid out too.
-    Change { removed: bool },
+    /// A tracked change: an insertion, a deletion, or content moved away or here (`w:ins`,
+    /// `w:del`, `w:moveFrom`, `w:moveTo`). Word prints tracked changes inline and marks them,
+    /// so deleted and moved text is laid out too.
+    Change(InlineChange),
     /// A hyperlink, a smart tag, custom XML, a content control or the content of one, which
     /// only holds its runs.
     Container,
@@ -747,41 +927,28 @@ pub(crate) enum RunWrapper {
 impl RunWrapper {
     /// The run wrapper that an element of the local name `local` is, if it is one.
     pub(crate) fn of(local: &str) -> Option<Self> {
+        if let Some(change) = InlineChange::of(local) {
+            return Some(Self::Change(change));
+        }
         match local {
-            "ins" | "del" | "moveFrom" | "moveTo" => Some(Self::Change {
-                removed: crate::revisions::REMOVED.contains(&local),
-            }),
             "hyperlink" | "smartTag" | "customXml" | "sdt" | "sdtContent" => Some(Self::Container),
             _ => None,
         }
     }
 }
 
-use crate::params::{AUTHOR_COLORS, FNV_32};
-
-/// Marks a run of a tracked change in its author's color: removed text with a line through
-/// it, added text with a line under it. Word picks each author's color for its own session,
-/// so F-Office picks one from the author's name.
-pub(crate) fn mark_change(props: &mut RunProps, author: &str, removed: bool) {
-    props.color = Some(Color::Rgb(author_color(author)));
+/// Marks a run of a tracked change with `mark`: its color, and its line under or through the
+/// text.
+pub(crate) fn mark_change(props: &mut RunProps, mark: ChangeMark) {
+    props.color = Some(Color::Rgb(mark.color));
     props.underline_color = Some(Color::Auto);
     props.changed = Some(true);
-    if removed {
-        props.strike = Some(Strike::Single);
-    } else {
-        props.underline = Some(Underline::Single);
+    match mark.line {
+        ChangeLine::Under => props.underline = Some(Underline::Single),
+        ChangeLine::DoubleUnder => props.underline = Some(Underline::Double),
+        ChangeLine::Through => props.strike = Some(Strike::Single),
+        ChangeLine::DoubleThrough => props.strike = Some(Strike::Double),
     }
-}
-
-/// The color of an author's tracked changes, one of Word's colors picked by the author's name.
-pub(crate) fn author_color(author: &str) -> [u8; 3] {
-    // FNV-1a, so that the same name always gets the same color.
-    let (basis, prime) = FNV_32;
-    let hash = author.bytes().fold(basis, |hash, byte| {
-        (hash ^ u32::from(byte)).wrapping_mul(prime)
-    });
-    let index = usize::try_from(hash).unwrap_or(0) % AUTHOR_COLORS.len();
-    AUTHOR_COLORS.get(index).copied().unwrap_or_default()
 }
 
 /// Reads a run. A symbol (`w:sym`) becomes a run of its own with the symbol's font, between
@@ -883,6 +1050,7 @@ fn read_run_props(reader: &mut PartReader, child: NodeId, runs: &mut Vec<Run>, r
     }
     run.props.read_into(reader, child);
     run.record.read_into(doc, child);
+    run.format_change = super::RunChange::read(reader, child, &run.props);
     if let Some(style) = doc
         .child(child, W, "rStyle")
         .and_then(|s| doc.attribute(s, Some(W), "val"))
@@ -913,7 +1081,7 @@ fn read_run_child(reader: &mut PartReader, child: NodeId, runs: &mut Vec<Run>, r
                 });
             }
             "rPr" => read_run_props(reader, child, runs, run),
-            "t" | "delText" => read_text(reader, child, run),
+            local if is_run_text(local) => read_text(reader, child, run),
             "noBreakHyphen" => push_text(run, &crate::text::NON_BREAKING_HYPHEN.to_string()),
             "softHyphen" => push_text(run, &crate::text::SOFT_HYPHEN.to_string()),
             "tab" => run.content.push(Content::Tab),
@@ -1321,8 +1489,8 @@ mod tests {
     use f_office_units::Length;
     use f_office_xml::{Document, Limits};
 
-    use super::{read_inline, read_paragraph};
-    use crate::body::Content;
+    use super::{ParagraphSlots, read_inline, read_paragraph, resolve_slots};
+    use crate::body::{Content, Run};
     use crate::ns::{W, WP};
     use crate::props::{Alignment, ListLevel, ListRef};
     use crate::reader::PartReader;
@@ -1462,5 +1630,53 @@ mod tests {
         };
         assert_eq!(width, Length::from_emus(most).unwrap() * 3);
         assert_eq!(height, Length::from_emus(914_400).unwrap());
+    }
+
+    /// The text of each run of `runs`, which holds one text alone.
+    fn texts(runs: &[Run]) -> Vec<String> {
+        (runs.iter())
+            .map(|run| match run.content.as_slice() {
+                [Content::Text(text)] => text.clone(),
+                other => panic!("not one text: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A run of the text `text` alone.
+    fn text_run(text: &str) -> Run {
+        Run {
+            content: vec![Content::Text(text.into())],
+            ..Run::default()
+        }
+    }
+
+    #[test]
+    fn keeps_the_list_of_the_runs_of_a_paragraph_without_equations() {
+        let doc = Document::parse(
+            format!(r#"<w:p xmlns:w="{W}"/>"#).as_bytes(),
+            &Limits::default(),
+        )
+        .unwrap();
+        let mut slots = ParagraphSlots::default();
+        slots.push_run(text_run("a"));
+        slots.push_run(text_run("b"));
+        let list = slots.runs.as_ptr();
+        let runs = resolve_slots(&mut PartReader::new(&doc), slots);
+        assert_eq!(runs.as_ptr(), list);
+        assert_eq!(texts(&runs), ["a", "b"]);
+    }
+
+    #[test]
+    fn orders_the_runs_by_their_slots_where_a_run_is_inserted_before_another() {
+        let doc = Document::parse(
+            format!(r#"<w:p xmlns:w="{W}"/>"#).as_bytes(),
+            &Limits::default(),
+        )
+        .unwrap();
+        let mut slots = ParagraphSlots::default();
+        slots.push_run(text_run("b"));
+        slots.insert_run(0, text_run("a"));
+        let runs = resolve_slots(&mut PartReader::new(&doc), slots);
+        assert_eq!(texts(&runs), ["a", "b"]);
     }
 }

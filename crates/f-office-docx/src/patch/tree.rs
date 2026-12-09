@@ -145,10 +145,13 @@ impl<'t> Tree<'t> {
 
     /// The span of `node`, or the fault of a part that has no spans.
     pub(super) fn checked_span(&self, node: NodeId) -> Result<Range<usize>, PatchFault> {
-        self.doc.span(node).map_err(|error| match error {
-            XmlError::NotUtf8(encoding) => PatchFault::PartNotUtf8(encoding),
-            other => PatchFault::PartNotXml(other),
-        })
+        self.doc.span(node).map_err(span_fault)
+    }
+
+    /// The span of the start tag of the element `node`, or the fault of a part that has no
+    /// spans.
+    pub(super) fn start_tag(&self, node: NodeId) -> Result<Range<usize>, PatchFault> {
+        self.doc.start_tag_span(node).map_err(span_fault)
     }
 
     /// The section break (`w:sectPr`) of the section that holds the block `node`: the first
@@ -181,5 +184,13 @@ impl<'t> Tree<'t> {
             .filter(|(at, _)| *at >= start)
             .min_by_key(|(at, _)| *at)
             .map(|(_, section)| section)
+    }
+}
+
+/// The fault of a span that the parsed part does not give.
+fn span_fault(error: XmlError) -> PatchFault {
+    match error {
+        XmlError::NotUtf8(encoding) => PatchFault::PartNotUtf8(encoding),
+        other => PatchFault::PartNotXml(other),
     }
 }

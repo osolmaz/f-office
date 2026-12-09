@@ -205,6 +205,22 @@ fn reads_no_file_whose_faces_are_not_loaded() {
 }
 
 #[test]
+fn answers_which_characters_a_face_maps_from_its_character_map_alone() {
+    let folder = Folder::new("charmap", &[("a.ttf", CARLITO)]);
+    let db = folder.database();
+    let id = FontId::from_index(0);
+    assert!(db.maps_character(id, 'a'));
+    assert!(!db.maps_character(id, '\u{4E2D}'));
+    // The answers read the character map alone: the file's bytes never loaded, and the map
+    // answers again after the file is gone.
+    fs::remove_file(folder.file("a.ttf")).unwrap();
+    assert!(db.maps_character(id, 'b'));
+    let missing = NotReadCause::Unreadable(ErrorKind::NotFound);
+    assert_eq!(db.load(id).map_err(|not_read| not_read.cause), Err(missing));
+    assert!(!db.maps_character(FontId::from_index(1), 'a'));
+}
+
+#[test]
 fn the_faces_of_a_collection_share_one_load() {
     let file = collection(2);
     let folder = Folder::new("collection", &[("a.ttc", &file)]);

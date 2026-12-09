@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FOfficeDocsElement } from "@f-office/docs";
 import {
@@ -10,6 +10,9 @@ import {
   type View,
 } from "@f-office/docs/chrome";
 import { zoomOptions } from "../src/chrome.js";
+import { DocsCanvas } from "../src/docs-canvas.js";
+import { DocsProvider } from "../src/docs-provider.js";
+import { DocsPageControls } from "../src/header.js";
 import { KEEP_NOTES, Keeper } from "../src/keep.js";
 import { MemorySlots, must } from "./fake.js";
 import { files, leavePage, shown } from "./page-mount.js";
@@ -88,6 +91,9 @@ describe("DocsApp", () => {
   it("syncs page, zoom, and outline between element events, header, and View menu", async () => {
     const { viewer, menu, user, open } = shown();
     const setZoom = vi.spyOn(FOfficeDocsElement.prototype, "setZoom");
+    const goToPage = vi
+      .spyOn(FOfficeDocsElement.prototype, "goToPage")
+      .mockImplementation(() => undefined);
     const zoomStep = vi.spyOn(FOfficeDocsElement.prototype, "zoomStep");
     const outline = vi.spyOn(
       FOfficeDocsElement.prototype,
@@ -121,8 +127,10 @@ describe("DocsApp", () => {
       headings: 1,
       complete: false,
     });
-    expect(await screen.findByText("Page 1 of 1…")).toBeDefined();
-    expect(screen.getByRole("progressbar")).toBeDefined();
+    expect(await screen.findByRole("progressbar")).toBeDefined();
+    expect(screen.queryByRole("combobox", { name: "Zoom" })).toBeNull();
+    expect(screen.queryByTestId("page-hud")).toBeNull();
+    expect(screen.queryByTestId("zoom-hud")).toBeNull();
     tell("pageschange", { pageCount: 5, headings: 2, complete: true });
     await waitFor(() => {
       expect(screen.queryByRole("progressbar")).toBeNull();
@@ -132,12 +140,28 @@ describe("DocsApp", () => {
     await user.click(screen.getByRole("button", { name: "Show outline" }));
     expect(outline).toHaveBeenCalledWith(true);
     tell("outlinechange", { open: true });
-    expect(await screen.findByText("Page 3 of 5")).toBeDefined();
+    const pageHud = await screen.findByTestId("page-hud");
+    expect(pageHud.textContent).toContain("Page 3");
+    expect(pageHud.textContent).toContain("of 5");
+    await user.click(
+      screen.getByRole("button", {
+        name: "Page 3 of 5. Click to enter a page number",
+      }),
+    );
+    const pageInput = screen.getByRole("textbox", { name: "Go to page" });
+    await user.clear(pageInput);
+    await user.type(pageInput, "4{Enter}");
+    expect(goToPage).toHaveBeenLastCalledWith(3);
     expect(screen.queryByRole("button", { name: "Show outline" })).toBeNull();
-    const zoom = screen.getByRole("combobox", { name: "Zoom" });
-    expect((zoom as HTMLSelectElement).value).toBe("fixed:2");
-    fireEvent.change(zoom, { target: { value: "fit-page" } });
-    expect(setZoom).toHaveBeenLastCalledWith("fit-page", 1);
+    const zoomHud = await screen.findByTestId("zoom-hud");
+    expect(zoomHud.textContent).toContain("200%");
+    await user.click(
+      screen.getByRole("button", {
+        name: "Zoom 200%. Click to enter a zoom level",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "150%" }));
+    expect(setZoom).toHaveBeenLastCalledWith("fixed", 1.5);
     await user.click(screen.getByRole("menuitem", { name: "View" }));
     await user.click(
       await screen.findByRole("menuitemcheckbox", { name: "Outline" }),
@@ -164,6 +188,42 @@ describe("DocsApp", () => {
       expect(setZoom).toHaveBeenLastCalledWith("fixed", 0.5);
     });
     await menu("File", "Open…");
+  });
+
+  it("still supports optional DocsPageControls when mounted explicitly", async () => {
+    const open = vi
+      .spyOn(FOfficeDocsElement.prototype, "open")
+      .mockResolvedValue(1);
+    const setZoom = vi.spyOn(FOfficeDocsElement.prototype, "setZoom");
+    render(
+      <DocsProvider keeper={null} readUrlParams={false}>
+        <DocsPageControls className="custom-controls" />
+        <DocsCanvas />
+      </DocsProvider>,
+    );
+    expect(screen.queryByRole("combobox", { name: "Zoom" })).toBeNull();
+    const viewer = must(
+      document.querySelector<FOfficeDocsElement>("f-office-docs"),
+    );
+    fireEvent.drop(viewer, { dataTransfer: { files: files("a.docx") } });
+    await waitFor(() => {
+      expect(open).toHaveBeenCalled();
+    });
+    viewer.dispatchEvent(
+      new CustomEvent("open", {
+        detail: {
+          pageCount: 1,
+          zoomSteps: [0.5, 1, 2],
+          headings: 0,
+          complete: false,
+        },
+      }),
+    );
+    expect(await screen.findByText("Page 1 of 1…")).toBeDefined();
+    fireEvent.change(screen.getByRole("combobox", { name: "Zoom" }), {
+      target: { value: "fit-page" },
+    });
+    expect(setZoom).toHaveBeenLastCalledWith("fit-page", 1);
   });
 
   it("opens the page context menu and runs link/copy/select-all actions", async () => {

@@ -22,6 +22,45 @@ fn two_pages(renderer: &Renderer) -> Document {
 }
 
 #[test]
+fn loads_hyphenation_patterns_into_its_own_layouts_only() {
+    use f_office::{HyphenationLanguage, HyphenationLoadError, HyphenationPatterns};
+    let embedded = HyphenationPatterns::embedded();
+    let mut renderer = Renderer::new();
+    let other = Renderer::new();
+    // A load of a language that the build embeds changes nothing.
+    let tex = "\\patterns{\n1ge\n}\n";
+    let german = embedded.has(HyphenationLanguage::German);
+    assert_eq!(
+        renderer.load_hyphenation_language("de-DE", tex),
+        Ok(!german)
+    );
+    assert_eq!(renderer.load_hyphenation_language("de", tex), Ok(false));
+    assert_eq!(
+        renderer.load_hyphenation_language("ja", tex),
+        Err(Error::HyphenationLanguage("ja".to_owned()))
+    );
+    let italian = embedded.has(HyphenationLanguage::Italian);
+    assert_eq!(
+        renderer.load_hyphenation_language("it", "% no patterns\n"),
+        if italian {
+            Ok(false)
+        } else {
+            Err(Error::Hyphenation(HyphenationLoadError::Empty))
+        }
+    );
+    // The renderer's patterns replace those of the options, and another renderer keeps its own.
+    let mut options = Options::default();
+    options.hyphenation_patterns = HyphenationPatterns::empty();
+    assert!(
+        renderer
+            .with_patterns(&options)
+            .hyphenation_patterns
+            .has(HyphenationLanguage::German)
+    );
+    assert_eq!(other.with_patterns(&options).hyphenation_patterns, embedded);
+}
+
+#[test]
 fn adds_every_face_of_a_font() {
     let mut renderer = with_carlito();
     assert_eq!(renderer.add_font(CARLITO), Ok(1));
@@ -230,11 +269,9 @@ fn errors_read_as_sentences() {
         .unwrap_err();
     assert_eq!(docx.to_string(), "cannot open the DOCX file");
     let text = f_office::error_chain(&docx);
-    assert!(
-        text.starts_with(
-            "cannot open the DOCX file: the package could not be read: unreadable ZIP package: "
-        ),
-        "{text}"
+    assert_eq!(
+        text,
+        "cannot open the DOCX file: the package could not be read: not a ZIP package"
     );
 }
 

@@ -158,6 +158,34 @@ value = 131072
 [quirks.Markup]
 value = "PrintsMarkupArea"
 
+# An author's tracked changes take a color by a hash of the author's name, and the balloons one
+# blue line and one pale blue fill.
+[quirks.AuthorColors]
+value = "ByName"
+
+# A move marks its text as an insertion or a deletion does.
+[quirks.MoveMarks]
+value = "AsChanges"
+
+# A print with markup fits the page and its markup area on the page itself, in whole steps of
+# 1/300 within a margin.
+[quirks.MarkupPaper]
+value = "PageInSteps"
+
+# A tracked change of formatting shows no balloon.
+[quirks.FormatBalloons]
+value = "Hidden"
+
+# A print with markup draws each balloon as a square box of one-dot lines, with a solid line from
+# the text column's right edge to it.
+[quirks.BalloonShape]
+value = "Square"
+
+# The line along a run's glyphs whose solid fill names a color of the theme is yellow, whatever
+# the color.
+[quirks.TextOutlineColor]
+value = "Yellow"
+
 [quirks.GridAdvances]
 value = "RoundToPdfSteps"
 
@@ -380,6 +408,12 @@ value = "ExactTop"
 [quirks.BoxLastLine]
 value = "Spaced"
 
+[quirks.AreaShare]
+value = "AsWritten"
+
+[quirks.ShareSize]
+value = "Exact"
+
 # A line of a SmartArt shape's text below single spacing takes the baseline of Word's own text,
 # whose ascent the spacing scales.
 [quirks.SmartArtLowSpacing]
@@ -471,6 +505,15 @@ value = "OnlyBlockKeepsLine"
 # at the top of the new page.
 [quirks.PageBreakBeforeSpace]
 value = "KeepsSpaceBefore"
+
+# Before Word 2013 mode, the text after the page breaks that start a paragraph starts its page at
+# the top: the paragraph's space before stays above the line of the first break.
+[quirks.LeadingBreakSpace]
+value = "AboveBreak"
+
+# A run or paragraph mark of the font size 0 takes the default size of 10 pt.
+[quirks.ZeroFontSize]
+value = "DefaultSize"
 
 [quirks.SavedDateWithoutPicture]
 value = "KeepsStoredResult"
@@ -619,6 +662,10 @@ value = "Italic"
 [quirks.MissingComplexFont]
 value = "Arial"
 
+# The other characters of such a run take the face of its complex script letters.
+[quirks.MissingComplexOthers]
+value = "LettersFace"
+
 # Only an East Asian character that the East Asian face lacks changes face, by the East Asian
 # list.
 [quirks.SubstituteFaces]
@@ -642,6 +689,10 @@ value = "RunLanguage"
 # Word for Mac gives a document whose body has no section properties at all a US Letter page.
 [quirks.PageWithoutSection]
 value = "Letter"
+
+# Each page side as the section gives it.
+[quirks.SmallPageSides]
+value = "AsWritten"
 
 # The theme of Word for Mac's default template has Aptos and Aptos Display: a document without
 # default run properties and without a theme part draws its text in Aptos. Word for Windows,
@@ -893,6 +944,11 @@ value = "RowBefore"
 [quirks.FloatingTableBreaks]
 value = "Whole"
 
+# A floating table placed from the page or the margin that breaks across pages starts at its
+# offset.
+[quirks.FloatingBreakTop]
+value = "AtOffset"
+
 # The last paragraph of a header or a footer that shows something keeps its space after when
 # its mark is hidden.
 [quirks.HiddenHeaderFooterEnd]
@@ -920,6 +976,16 @@ value = "Whole"
 [quirks.CellBoxLines]
 value = "Inward"
 
+# A table with cell spacing paints all of its own lines beside a row after the lines of the
+# row's cells.
+[quirks.SpacedOutlineOrder]
+value = "AfterCells"
+
+# The own box of a cell in a table with cell spacing paints each of its lines whole, the top and
+# bottom lines first and the side lines over the corners.
+[quirks.SpacedBoxPieces]
+value = "WholeLines"
+
 # A merged cell whose content is centered or at the bottom moves its content, laid out at its
 # top, down as one block by the shift rounded to the dot.
 [quirks.MergedCellLines]
@@ -927,6 +993,21 @@ value = "MovedAsBlock"
 
 [quirks.TableIndent]
 value = "FirstMargin"
+
+# Where an explicit indent fixes the first cell's text start before mode 15, half the first
+# cell's left line takes exactly half the line left of the indent.
+[quirks.IndentLineRoom]
+value = "Exact"
+
+# A table of automatic layout with percent cells and other columns rounds the share of each
+# percent column of the table's width to the nearest twip on its own.
+[quirks.PercentCellRounding]
+value = "EachCell"
+
+# Before mode 15, a cell whose left margin is less than half its left line starts its text
+# exactly half the line right of its left grid line.
+[quirks.HalfLineText]
+value = "Exact"
 
 # From mode 15, a right-to-left table at its leading edge lies in by half the line between its
 # first two cells.
@@ -1308,6 +1389,10 @@ value = "WholeWidth"
 [quirks.LastPageBalance]
 value = "OnePage"
 
+# Before mode 15, balanced columns grow their limit by the smallest height, as from mode 15.
+[quirks.ColumnBalanceBefore15]
+value = "SmallestStep"
+
 # A paragraph that goes on at the top of the next column keeps its space before there.
 [quirks.ColumnTopSpace]
 value = "Stays"
@@ -1411,6 +1496,14 @@ value = "Unended"
 # A tab to a custom left stop past the line's end goes to the stop, and the line runs on.
 [quirks.LeftStopPastEnd]
 value = "ToStop"
+
+# Before mode 15, a line runs on past its end after a tab only up to the stop.
+[quirks.TabPastEndBefore15]
+value = "EndsAtStop"
+
+# From mode 15, text at an aligned stop at or past the line's end stays whole when a tab follows it.
+[quirks.AlignedTextPastEnd]
+value = "StaysWhole"
 
 # A tab leader steps by its character's advance, rounded to the leader step of the layout.
 [quirks.LeaderSteps]

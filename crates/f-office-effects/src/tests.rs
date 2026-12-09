@@ -1107,3 +1107,35 @@ fn encodes_and_draws_3d_pie_slice_linear_gradients() {
         "vertical gradient should brighten from top ({top_rgb:?}) to bottom ({low_rgb:?})"
     );
 }
+
+#[test]
+fn round_trips_and_draws_vertical_3d_bar_gridlines() {
+    let px = |v: i64| PixelLength::ratio(v, 1).unwrap();
+    let deg = |d: i64| Angle::from_sixty_thousandths(d * 60_000);
+    let mut chart = ColumnChart::new(
+        (deg(15), deg(20)),
+        (px(300), px(180)),
+        px(60),
+        (px(6), px(13)),
+    );
+    chart.vertical_gridlines = vec![
+        WallLine::new(px(100), px(3), [180, 180, 180]),
+        WallLine::new(px(200), px(3), [180, 180, 180]),
+    ];
+    let pic = Picture {
+        width: 340,
+        height: 220,
+        scene: Scene::Columns(chart),
+    };
+    let encoded = pic.encode();
+    assert_eq!(bytes::read(&encoded), Some(pic));
+    let rgba = draw(&encoded, u64::MAX).expect("vertical gridlines should draw");
+    assert!(
+        rgba.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 0 && p[0] == 180),
+        "vertical wall gridline pixels should be painted"
+    );
+}

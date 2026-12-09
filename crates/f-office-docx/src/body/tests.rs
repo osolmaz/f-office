@@ -3,7 +3,7 @@ use crate::enumerations::assert_names;
 use crate::ns::{A, PIC, R, V, W, WP};
 use crate::quirks::{
     BodyFieldResults, ContinuousSectionEnd, HeaderFieldResults, NumberForms, PageWithoutSection,
-    RepeatedNoteId, SavedDateWithoutPicture,
+    RepeatedNoteId, SavedDateWithoutPicture, SmallPageSides,
 };
 use crate::reader::PartReader;
 use crate::warnings::ReadAs;
@@ -323,9 +323,7 @@ fn placed_without_section(page: PageWithoutSection) -> Body {
     let mut without = body(TWO_PARAGRAPHS);
     assert!(without.without_section);
     without.place_pages(
-        &crate::reader::settings::ReaderSettings::base()
-            .with_page(page)
-            .template_section(),
+        crate::reader::settings::ReaderSettings::base().with_page(page),
         false,
     );
     without
@@ -361,12 +359,35 @@ fn gives_a_section_without_a_page_size_the_default_page_on_every_target() {
             let mut with = body(&xml);
             assert!(!with.without_section);
             with.place_pages(
-                &crate::reader::settings::ReaderSettings::base()
-                    .with_page(page)
-                    .template_section(),
+                crate::reader::settings::ReaderSettings::base().with_page(page),
                 false,
             );
             assert_eq!(with.sections.last().section, Section::default());
+        }
+    }
+}
+
+#[test]
+fn raises_each_page_side_below_the_smallest_that_the_target_prints() {
+    // A page of width 0 and height 100 twips with margins of 0, and one of width 156 and
+    // height 0: each side below 144 twips becomes 144 twips, a larger side stays, and the
+    // margins stay.
+    for (size, raised) in [((0, 100), (144, 144)), ((156, 0), (156, 144))] {
+        let xml = format!(
+            r#"{TWO_PARAGRAPHS}<w:sectPr><w:pgSz w:w="{}" w:h="{}"/><w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0"/></w:sectPr>"#,
+            size.0, size.1
+        );
+        for (sides, expected) in [
+            (SmallPageSides::AsWritten, size),
+            (SmallPageSides::Raised, raised),
+        ] {
+            let mut with = body(&xml);
+            let reader =
+                crate::reader::settings::ReaderSettings::base().with_small_page_sides(sides);
+            with.place_pages(reader, false);
+            let section = with.sections.last().section;
+            assert_eq!(page_twips(&section), expected);
+            assert_eq!((section.left, section.top), (Length::ZERO, Length::ZERO));
         }
     }
 }
@@ -940,6 +961,34 @@ fn reads_the_character_pitch_of_a_character_grid() {
     assert_eq!(added(zero), Some(Length::ZERO));
     let none = r#"<w:docGrid w:type="linesAndChars" w:linePitch="360"/>"#;
     assert_eq!(added(none), Some(Length::ZERO));
+    // `snapToChars` keeps `indent_char_space` for `*Chars` indents without turning on `char_pitch`.
+    let snap = last_section(
+        r#"<w:sectPr><w:docGrid w:type="snapToChars" w:linePitch="360" w:charSpace="40960"/></w:sectPr>"#,
+    );
+    assert_eq!(
+        (snap.char_pitch, snap.indent_char_space),
+        (None, Length::from_points(10))
+    );
+}
+
+#[test]
+fn preserves_sdt_rpr_on_opening_control_edge_run() {
+    let xml = format!(
+        concat!(
+            r#"<w:body xmlns:w="{W}"><w:p>"#,
+            r#"<w:sdt><w:sdtPr><w:rPr><w:sz w:val="24"/></w:rPr></w:sdtPr>"#,
+            r#"<w:sdtContent><w:r><w:t>x</w:t></w:r></w:sdtContent></w:sdt>"#,
+            r#"</w:p></w:body>"#,
+        ),
+        W = W
+    );
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let blocks = read_story(&mut PartReader::new(&doc), doc.root().unwrap());
+    let Block::Paragraph(para) = &blocks[0] else {
+        panic!("expected paragraph");
+    };
+    assert_eq!(para.runs[0].content, [Content::ControlEdge]);
+    assert_eq!(para.runs[0].props.size, Some(24));
 }
 
 #[test]
@@ -3156,6 +3205,7 @@ fn read_streamed_and_dom(
         xml.as_bytes(),
         &[crate::ns::W, crate::ns::W_STRICT],
         &crate::body::BodyWrapper::LOCALS,
+        &crate::revisions::TRACKED,
         &limits,
     )
     .unwrap()
@@ -3168,15 +3218,8 @@ fn read_streamed_and_dom(
 
     let mut dom_warnings = crate::Warnings::new();
     let dom_ids = crate::body::ParagraphIds::default();
-    let mut dom_reading = crate::parts::Reading {
-        warnings: &mut dom_warnings,
-        ids: &dom_ids,
-        settings: ReaderSettings::base(),
-        notes: None,
-        colors: f_office_drawingml::color::SchemeColors::default(),
-        styles: None,
-        small_frac: crate::props::SmallFractions::Off,
-    };
+    let mut dom_reading =
+        crate::parts::Reading::new(&mut dom_warnings, &dom_ids, ReaderSettings::base());
     let dom_body = crate::parts::read_with(
         &doc,
         ("word/document.xml", body_node),
@@ -3186,15 +3229,8 @@ fn read_streamed_and_dom(
 
     let mut stream_warnings = crate::Warnings::new();
     let stream_ids = crate::body::ParagraphIds::default();
-    let mut stream_reading = crate::parts::Reading {
-        warnings: &mut stream_warnings,
-        ids: &stream_ids,
-        settings: ReaderSettings::base(),
-        notes: None,
-        colors: f_office_drawingml::color::SchemeColors::default(),
-        styles: None,
-        small_frac: crate::props::SmallFractions::Off,
-    };
+    let mut stream_reading =
+        crate::parts::Reading::new(&mut stream_warnings, &stream_ids, ReaderSettings::base());
     let streamed_body = Body::read_streamed(
         xml.as_bytes(),
         &streamed_scan,

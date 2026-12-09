@@ -8,7 +8,7 @@ use crate::layout::testing::{
     passes_mode_on, table,
 };
 use crate::numbering::Numbering;
-use crate::quirks::FloatingTableBreaks;
+use crate::quirks::{FloatingBreakTop, FloatingTableBreaks};
 
 /// A floating table 3000 twips wide that hangs on the text, with the attributes `placement`
 /// of its `w:tblpPr` and one row for each of `labels`.
@@ -1168,4 +1168,54 @@ fn aligned_floating_table_uses_max_right_border_overhang_across_all_rows() {
             x_of(Some("center"), 4, 4, 4, 14),
         )
     );
+}
+
+/// A table of the body placed from the page, 9000 twips wide, `down` twips below the page's
+/// top, of 40 rows of exactly 20 pt: "a" in the first, "b" in the 28th, "c" in the 29th and "x"
+/// in the others; then the paragraph "z". Laid out in mode 15 with floating tables that break
+/// across pages and the top `top` of such a table.
+fn forty_rows(down: u32, top: FloatingBreakTop) -> f_office_paint::DisplayList {
+    use std::fmt::Write as _;
+    let mut rows = String::new();
+    for index in 0..40 {
+        let label = match index {
+            0 => 'a',
+            27 => 'b',
+            28 => 'c',
+            _ => 'x',
+        };
+        let _ = write!(
+            rows,
+            r#"<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="9000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>{label}</w:t></w:r></w:p></w:tc></w:tr>"#
+        );
+    }
+    let table = format!(
+        r#"<w:tbl><w:tblPr><w:tblpPr w:vertAnchor="page" w:horzAnchor="margin" w:tblpY="{down}"/><w:tblW w:w="9000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>{rows}</w:tbl>"#
+    );
+    passes_mode_on(&(table + &p("z")), Some(15), || {
+        on_base_with(|p| {
+            p.with_variant(FloatingTableBreaks::AcrossPages)
+                .with_variant(top)
+        })
+    })
+    .list
+}
+
+#[test]
+fn starts_a_table_that_breaks_no_lower_than_where_its_part_in_the_flow_ends_at_the_page_edge() {
+    // In the flow, from the body's top at 72 pt down to its end at 720 pt, the page holds 32
+    // rows (640 pt) of the table, so the table starts no lower than 792 - 640 = 152 pt: 48 pt
+    // above its offset of 200 pt, with 28 rows on its first page, two more than at its offset.
+    let kept = forty_rows(4000, FloatingBreakTop::FlowPartOnPage);
+    let offset = forty_rows(4000, FloatingBreakTop::AtOffset);
+    let (a, b, c) = (find(&kept, 'a'), find(&kept, 'b'), find(&kept, 'c'));
+    assert_eq!((a.0, b.0, c.0), (0, 0, 1));
+    assert_eq!((find(&offset, 'a').0, find(&offset, 'b').0), (0, 1));
+    assert_eq!((find(&offset, 'a').2 - a.2) * 540, (b.2 - a.2) * 48);
+    assert_eq!(kept.pages().len(), offset.pages().len());
+    // An offset above that place keeps the table at the offset.
+    let high = forty_rows(2000, FloatingBreakTop::FlowPartOnPage);
+    let at_offset = forty_rows(2000, FloatingBreakTop::AtOffset);
+    assert_eq!(find_all(&high, 'x'), find_all(&at_offset, 'x'));
+    assert_eq!(find(&high, 'a'), find(&at_offset, 'a'));
 }

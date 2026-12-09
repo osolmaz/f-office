@@ -125,6 +125,52 @@ fn puts_each_comment_in_a_balloon_with_its_label() {
 }
 
 #[test]
+fn shades_a_commented_range_where_the_page_prints_it() {
+    let text = format!("<w:r>{CARLITO_RUN}<w:t>marked</w:t></w:r>");
+    let plain = Document::open(
+        &docx(&format!("<w:p>{text}</w:p>"), Some(&comment("0", "unused"))),
+        &carlito(),
+        &Options::base(),
+    )
+    .unwrap()
+    .value;
+    let full_height = crate::suite::placed_lines(&plain)[0].height.units();
+    let body = format!(
+        r#"<w:p><w:commentRangeStart w:id="0"/>{text}<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:p>"#
+    );
+    let document = Document::open(
+        &docx(&body, Some(&comment("0", "note"))),
+        &carlito(),
+        &Options::base(),
+    )
+    .unwrap()
+    .value;
+    let page = &document.pages()[0];
+    let body_x = runs(page).iter().find(|r| r.0 == "marked").unwrap().1;
+    // The shade lies behind the text, in the author's pale color, from the left edge of the
+    // text as the paper shows it, and as high as the line on the paper, at 224/300; the
+    // balloons lie right of the text column, which ends at 540 pt on the page.
+    let column_end = 4 * DOT + 540 * POINT * 224 / 300;
+    let shade = page
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            Item::Rect(rect) if rect.width.units() > DOT && rect.x.units() < column_end => {
+                Some((rect.x.units(), rect.height.units()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let (shade_x, shade_height) = shade;
+    assert_eq!(shade_x, body_x);
+    assert!(
+        (shade_height - full_height * 224 / 300).abs() <= 1,
+        "{shade_height} {}",
+        full_height * 224 / 300
+    );
+}
+
+#[test]
 fn hides_a_comment_whose_range_ends_outside_a_paragraph() {
     let body = format!(
         r#"{}<w:commentRangeEnd w:id="0"/>{}"#,

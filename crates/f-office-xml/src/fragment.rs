@@ -58,7 +58,23 @@ impl Document {
         in_scope: &[(String, String)],
         limits: &Limits,
     ) -> Result<Fragment, Error> {
-        let fragment = Self::parse_fragment_with_aliases_at(bytes, in_scope, &[], 0, limits)?;
+        Self::parse_fragment_with_aliases(bytes, in_scope, &[], limits)
+    }
+
+    /// Parses `bytes` as [`Document::parse_fragment`] does, and resolves each namespace URI on
+    /// the left of an alias pair to the URI on the right, as [`Document::parse_with_aliases`]
+    /// does for a part: a fragment of a part reads as the part reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Document::parse_fragment`].
+    pub fn parse_fragment_with_aliases(
+        bytes: &[u8],
+        in_scope: &[(String, String)],
+        aliases: &[(&str, &str)],
+        limits: &Limits,
+    ) -> Result<Fragment, Error> {
+        let fragment = Self::parse_fragment_with_aliases_at(bytes, in_scope, aliases, 0, limits)?;
         if let Some(prefix) = fragment.document.undeclared_prefixes.first() {
             return Err(Error::UndeclaredPrefix(prefix.clone()));
         }

@@ -4,7 +4,7 @@ use f_office_fonts::{SymbolFont, plain_device_width};
 
 use super::{SymbolFonts, SymbolWidths, character};
 use crate::profile::Profile;
-use crate::profile::fonts::{SymbolFileMetrics, SymbolFontEntry};
+use crate::profile::fonts::{FileMetrics, SymbolFontEntry};
 
 /// An entry of one font of 2048 units per em, measured to 800 dots per em, with the codes F020
 /// and F041, F041 one dot wider at 57 and 900 dots per em and narrower at 58, written 700
@@ -16,11 +16,11 @@ fn entry() -> SymbolFontEntry {
         units_per_em: Some(2048),
         measured_sizes: Some(800),
         heights: vec![[8, 7, -2], [9, 8, -2]],
-        metrics: Some(SymbolFileMetrics {
+        metrics: Some(FileMetrics {
             hhea: [1800, -400, 0],
             win: [1800, 400],
             panose: [5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            ..SymbolFileMetrics::default()
+            ..FileMetrics::default()
         }),
         advance: [("F020".to_owned(), 512), ("F041".to_owned(), 1479)].into(),
         written: [("F041".to_owned(), 700)].into(),

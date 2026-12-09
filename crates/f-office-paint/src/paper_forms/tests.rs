@@ -4,6 +4,7 @@ use super::{
     ClassRule, DocumentedSide, FormSide, PaperForm, SizedRule, entry_steps, frame_side, page_entry,
 };
 use crate::Orientation;
+use f_office_units::Length;
 
 /// Word for Windows's writer: 16 parts of a step, 3,000 steps and 600 dots to the inch.
 const WRITER: (i64, i64, i64) = (16, 3_000, 600);
@@ -193,6 +194,31 @@ fn a_page_across_in_a_landscape_section_takes_its_upright_form_turned() {
     assert_eq!(taken((6_300, 4_350)), ("A4", turned(A4)));
     // A page that is not wider than high takes the form that the steps give it as it lies.
     assert_eq!(form((3_300, 5_100), landscape), "STATEMENT");
+}
+
+#[test]
+fn gives_the_documented_sides_of_the_paper_of_a_page() {
+    let points = |points: i64| Length::from_units(points * Length::UNITS_PER_POINT);
+    let paper = |(width, height), orientation| {
+        RULE.paper((points(width), points(height)), orientation, 600)
+    };
+    let (letter, a3, a4) = (
+        (LETTER.across.length(), LETTER.down.length()),
+        (A3.across.length(), A3.down.length()),
+        (A4.across.length(), A4.down.length()),
+    );
+    let portrait = Orientation::Portrait;
+    // Letter by its sides in thousandths of an inch, A4 and A3 by theirs in whole mm.
+    assert_eq!(letter, (points(612), points(792)));
+    assert_eq!(a4.0, Length::from_units(210 * 72_000));
+    assert_eq!(paper((612, 792), portrait), letter);
+    // A page 6 by 11 inches is held by A4, one 8.5 by 7 inches only by A3, and one 12 by 11
+    // inches by neither.
+    assert_eq!(paper((432, 792), portrait), a4);
+    assert_eq!(paper((612, 504), portrait), a3);
+    assert_eq!(paper((864, 792), portrait), letter);
+    // A page across in a landscape section takes its form turned.
+    assert_eq!(paper((842, 595), Orientation::Landscape), (a4.1, a4.0));
 }
 
 #[test]

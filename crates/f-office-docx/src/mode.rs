@@ -283,6 +283,14 @@ impl ModeRules {
         self.holds_from(params::COLUMN_BREAK_LINE_MODE)
     }
 
+    /// Whether the limit of balanced columns grows by the smallest height of the section, and
+    /// not by the mean height of a line where the target's quirk says so
+    /// (`SMALLEST_BALANCE_STEP_MODE`).
+    #[must_use]
+    pub fn balances_by_smallest_step(self) -> bool {
+        self.holds_from(params::SMALLEST_BALANCE_STEP_MODE)
+    }
+
     /// Whether a target whose multiple-spaced object-alone line scales the spacing above single
     /// spacing by its objects' runs (`ObjectLineMultiple::ObjectRun`) scales it so in this
     /// document: from `OBJECT_LINE_RUN_MODE`. Before it, the paragraph mark's line scales it.

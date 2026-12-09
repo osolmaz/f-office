@@ -361,7 +361,7 @@ fn paragraph(reader: &mut PartReader, p: NodeId, base: &Base, theme: &ShapeTheme
     };
     Paragraph {
         id,
-        props: ParaProps {
+        props: std::rc::Rc::new(ParaProps {
             alignment: Some(alignment),
             before: Some(spacing("spcBef")),
             after: Some(spacing("spcAft")),
@@ -372,7 +372,7 @@ fn paragraph(reader: &mut PartReader, p: NodeId, base: &Base, theme: &ShapeTheme
             contextual_spacing: Some(false),
             mark,
             ..ParaProps::default()
-        },
+        }),
         runs,
         source: crate::source_span::SourceSpan::NONE,
     }

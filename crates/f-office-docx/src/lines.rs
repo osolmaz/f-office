@@ -441,17 +441,34 @@ impl Line {
         self.end_of(self.written())
     }
 
-    /// The width that the fit test needs for the line: its width ([`Self::width`]) with what the
-    /// test counts beside the advances of its written pieces ([`counted`]).
+    /// The width that the line's alignment counts: its width ([`Self::width`]) with what the fit
+    /// test counts beside the advances of its written pieces, but the fit differences of their
+    /// glyphs ([`aligned_counted`]).
     #[must_use]
     pub fn fit_width(&self) -> Length {
         self.fit_end_of(self.written())
     }
 
-    /// Where the first `pieces` pieces of the line end with what the fit test counts beside their
-    /// advances since the last tab or the line's start ([`counted`]), from the line's start.
+    /// The width that the fit test needs for the line: its width ([`Self::width`]) with all that
+    /// the test counts beside the advances of its written pieces ([`counted`]), the fit
+    /// differences of their glyphs too. A line whose glyphs fit narrower than they draw can be
+    /// wider than this.
+    #[must_use]
+    pub fn tested_width(&self) -> Length {
+        self.end_counting(self.written(), counted)
+    }
+
+    /// Where the first `pieces` pieces of the line end with what the line's alignment counts
+    /// beside their advances since the last tab or the line's start ([`aligned_counted`]), from
+    /// the line's start.
     #[must_use]
     pub fn fit_end_of(&self, pieces: usize) -> Length {
+        self.end_counting(pieces, aligned_counted)
+    }
+
+    /// Where the first `pieces` pieces of the line end with what `beside` gives for each piece
+    /// since the last tab or the line's start, from the line's start.
+    fn end_counting(&self, pieces: usize, beside: fn(&Piece) -> Length) -> Length {
         let prefix = self.placed.get(..pieces).unwrap_or_default();
         let after_tab = prefix
             .iter()
@@ -466,7 +483,7 @@ impl Line {
             + prefix
                 .iter()
                 .skip(after_tab)
-                .map(|p| counted(&p.piece))
+                .map(|p| beside(&p.piece))
                 .sum()
     }
 
@@ -831,6 +848,57 @@ pub struct LineBreaking {
     /// What line breaking does with extra trailing spaces past the line width
     /// (`w:wrapTrailSpaces` below compatibility mode 15).
     pub trail_spaces: TrailSpaces,
+    /// How far a line runs on after a tab to a stop past its end, and where a tab after aligned
+    /// text goes whose next stop lies past the end.
+    pub past_end_tabs: PastEndTabs,
+    /// What a line does with text at a right, center or decimal stop at or past its end that
+    /// would end past its end, when a tab follows the text.
+    pub past_end_text: PastEndText,
+}
+
+/// What a line does with the text after a tab to a right, center or decimal stop at or past the
+/// line's end that would end past the line's end, when a tab follows the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PastEndText {
+    /// The text stays whole on the line: where it would end past its limit it ends there
+    /// instead ([`LineBreaking::ends_aligned_text`]), and the tab after it starts the next line.
+    #[default]
+    StaysWhole,
+    /// The line breaks at the text's last space: the rest of the text ends at its stop, or at
+    /// the line's end where the stop lies past it, and the text's last word starts the next
+    /// line with the tab and what follows it. Text without a space starts the next line whole,
+    /// with the tab before it.
+    Breaks,
+    /// As [`Self::Breaks`], where text that ends exactly at the line's end also counts as
+    /// ending past it.
+    BreaksAtEnd,
+}
+
+impl PastEndText {
+    /// This rule where text that ends exactly at the line's end counts as ending past it when
+    /// `ties` is true: [`Self::BreaksAtEnd`] in place of [`Self::Breaks`].
+    #[must_use]
+    pub fn with_ties(self, ties: bool) -> Self {
+        match self {
+            Self::Breaks if ties => Self::BreaksAtEnd,
+            other => other,
+        }
+    }
+}
+
+/// How far a line runs on after a tab to a stop past its end, and where a tab after aligned text
+/// goes whose next stop lies past the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PastEndTabs {
+    /// Up to the stop: a word after it that ends past the stop starts the next line, and a tab
+    /// to a default stop past the end starts the next line wherever it stands.
+    #[default]
+    EndAtStop,
+    /// With all its text up to [`PAST_END_LINE_LIMIT`](crate::params::PAST_END_LINE_LIMIT) from
+    /// the column edge, past which a word starts the next line; and a tab right after text that
+    /// a right or a decimal stop places goes to its next stop on its line also when that is a
+    /// default stop past the end.
+    RunOn,
 }
 
 /// What line breaking does with trailing spaces past the line width.
@@ -1688,6 +1756,8 @@ fn break_pieces(pieces: &[Piece], frame: &Frame) -> Vec<Line> {
         ends_at_point: false,
         implicit_decimal: ImplicitDecimal::Pending,
         active_border: None,
+        past_end_mark: None,
+        forced_break: None,
     };
     let mut i = 0;
     while i < pieces.len() {
@@ -1724,6 +1794,7 @@ enum ImplicitDecimal {
     Done,
 }
 
+#[derive(Clone)]
 struct Breaker<'a> {
     frame: &'a Frame,
     /// Whether the line, or the word that it tests, holds a Thai character.
@@ -1768,10 +1839,29 @@ struct Breaker<'a> {
     implicit_decimal: ImplicitDecimal,
     /// Currently open inline character border span on this line, if any.
     active_border: Option<(crate::text::RunBorderIndex, Length)>,
+    /// The breaker as it stood before the line's last tab, where that tab goes to a stop at or
+    /// past the line's end whose text would end past it ([`PastEndText`]), so that a tab after
+    /// the text can lay the text out again with a break in it.
+    past_end_mark: Option<PastEndMark<'a>>,
+    /// The index of the piece that starts the next line, where the breaker lays out such text
+    /// again.
+    forced_break: Option<usize>,
+}
+
+/// The state of a [`Breaker`] before a tab, with the tab's index in the paragraph's pieces and
+/// the number of lines that the breaker had finished.
+#[derive(Clone)]
+struct PastEndMark<'a> {
+    index: usize,
+    lines: usize,
+    state: Box<Breaker<'a>>,
 }
 
 impl Breaker<'_> {
     fn step(&mut self, pieces: &[Piece], i: usize) -> usize {
+        if self.forced_break == Some(i) {
+            self.finish(LineEnd::Wrap);
+        }
         match pieces.get(i) {
             Some(Piece::LineBreak(face)) => {
                 self.finish(LineEnd::Break(*face));
@@ -1786,15 +1876,7 @@ impl Breaker<'_> {
                 i + 1
             }
             Some(piece @ (Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..))) => {
-                self.close_active_border();
-                if matches!(piece, Piece::Tab(_)) {
-                    self.try_implicit_decimal(pieces, i);
-                }
-                if matches!(piece, Piece::Tab(_)) && self.stop_past_end() {
-                    self.finish(LineEnd::Wrap);
-                }
-                self.place_tab(*piece, pieces.get(i + 1..).unwrap_or(&[]));
-                i + 1
+                self.step_tab(*piece, pieces, i)
             }
             Some(
                 piece @ (Piece::Note(_, _)
@@ -1857,6 +1939,123 @@ impl Breaker<'_> {
         };
         self.implicit_decimal = ImplicitDecimal::Pending;
         self.active_border = None;
+        self.past_end_mark = None;
+        self.forced_break = None;
+    }
+
+    /// Places the tab `piece` at `i`. A tab right after text at a stop at or past the line's end
+    /// that [`Self::mark_past_end_text`] marked lays that text out again instead
+    /// ([`Self::break_past_end_text`]).
+    fn step_tab(&mut self, piece: Piece, pieces: &[Piece], i: usize) -> usize {
+        self.close_active_border();
+        let tab = matches!(piece, Piece::Tab(_));
+        if tab {
+            self.try_implicit_decimal(pieces, i);
+            if let Some(restart) = self.break_past_end_text(pieces, i) {
+                return restart;
+            }
+        }
+        if tab && self.stop_past_end() {
+            self.finish(LineEnd::Wrap);
+        }
+        let end = self
+            .forced_break
+            .filter(|&at| at > i)
+            .unwrap_or(pieces.len());
+        let after = pieces.get(i + 1..end).unwrap_or(&[]);
+        if tab {
+            self.mark_past_end_text(piece, i, after);
+        }
+        self.place_tab(piece, after);
+        i + 1
+    }
+
+    /// Keeps the breaker's state before the tab `piece` at `i` where the frame's
+    /// [`LineBreaking::past_end_text`] breaks text and the tab goes to a right, center or
+    /// decimal stop at or past the line's end whose text, `after`, would end past the line's
+    /// end, or at it where the rule counts that as past. No text, or spaces only, before the
+    /// next tab ends at the stop: it ends past the line's end only where the stop does and the
+    /// line holds text before the tab, since a line that holds only tabs keeps them, and it
+    /// never ties with the line's end.
+    fn mark_past_end_text(&mut self, piece: Piece, i: usize, after: &[Piece]) {
+        // quirk: AlignedTextPastEnd::Breaks (src/quirks.rs)
+        let ties = match self.frame.breaking.past_end_text {
+            PastEndText::StaysWhole => return,
+            PastEndText::Breaks => false,
+            PastEndText::BreaksAtEnd => true,
+        };
+        if self.forced_break.is_some() {
+            return;
+        }
+        let absolute = self.start() + self.x;
+        let end = self.start() + self.width();
+        let stop = self.stop_of(&piece, absolute, self.is_at_implicit_decimal(absolute), end);
+        if stop.kind == TabKind::Left || stop.position < end {
+            return;
+        }
+        let width = following_width(after, None);
+        if width <= Length::ZERO && !holds_text(&self.line.placed) {
+            return;
+        }
+        let text_end = absolute + self.at_stop(stop, stop.position - absolute, after) + width;
+        if text_end > end || (ties && text_end == end && width > Length::ZERO) {
+            self.past_end_mark = Some(PastEndMark {
+                index: i,
+                lines: self.lines.len(),
+                state: self.saved(),
+            });
+        }
+    }
+
+    /// A copy of the breaker without its finished lines and its mark.
+    fn saved(&mut self) -> Box<Self> {
+        let lines = std::mem::take(&mut self.lines);
+        self.past_end_mark = None;
+        let state = Box::new(self.clone());
+        self.lines = lines;
+        state
+    }
+
+    /// Where the line breaks when the tab at `i` follows text that [`Self::mark_past_end_text`]
+    /// marked on this line: the breaker goes back to its state before the text's tab, to lay
+    /// the text out again up to the start of its last word, where the line then ends. Where the
+    /// text is one word, the line ends before that tab, or, where the tab starts the line, after
+    /// it, so that the tab stays alone on its line. Returns the index to go on from, or `None`
+    /// where the line holds no such text.
+    fn break_past_end_text(&mut self, pieces: &[Piece], i: usize) -> Option<usize> {
+        let mark = self.past_end_mark.take()?;
+        let text = pieces.get(mark.index + 1..i)?;
+        if mark.lines != self.lines.len()
+            || text.iter().any(|piece| {
+                matches!(
+                    piece,
+                    Piece::Tab(_) | Piece::LabelTab(_) | Piece::PositionTab(..)
+                )
+            })
+        {
+            return None;
+        }
+        let mut word = mark.index + 1;
+        let mut next = word;
+        while next < i {
+            word = next;
+            next = word_end(pieces, next, self.frame).max(next + 1);
+        }
+        let at = if word > mark.index + 1 {
+            word
+        } else if mark.state.line.placed.is_empty() {
+            mark.index + 1
+        } else {
+            mark.index
+        };
+        if at >= i {
+            return None;
+        }
+        let lines = std::mem::take(&mut self.lines);
+        *self = *mark.state;
+        self.lines = lines;
+        self.forced_break = Some(at);
+        Some(mark.index)
     }
 
     fn width(&self) -> Length {
@@ -1956,7 +2155,47 @@ impl Breaker<'_> {
             self.room == Length::ZERO
         };
         let moves = default || self.left_stop_to_line_end(stop);
-        moves && !self.line.placed.is_empty() && past
+        moves && !self.line.placed.is_empty() && past && !self.keeps_tab_after_aligned_text()
+    }
+
+    /// Whether a tab here keeps its next stop past the line's end because the last tab of the
+    /// line placed its text at a right or a decimal stop, where the line runs on after a tab past
+    /// its end ([`PastEndTabs::RunOn`]). A tab after centered or left-aligned text does not.
+    fn keeps_tab_after_aligned_text(&self) -> bool {
+        // quirk: TabPastEndBefore15::RunsOn (src/quirks.rs)
+        self.frame.breaking.past_end_tabs == PastEndTabs::RunOn
+            && self
+                .line
+                .placed
+                .iter()
+                .rev()
+                .find(|placed| {
+                    matches!(
+                        placed.piece,
+                        Piece::Tab(_) | Piece::PositionTab(..) | Piece::LabelTab(_)
+                    )
+                })
+                .is_some_and(|placed| {
+                    matches!(placed.piece, Piece::Tab(_))
+                        && matches!(placed.tab, Some(TabKind::Right | TabKind::Decimal))
+                })
+    }
+
+    /// The stop that the tab `piece` at `absolute` goes to on a line ending at `end`, with
+    /// `at_implicit` where it stands at a cell's implicit decimal stop. A positional tab goes to
+    /// its own stop, whatever the tab stops of the paragraph.
+    fn stop_of(&self, piece: &Piece, absolute: Length, at_implicit: bool, end: Length) -> TabStop {
+        let stop = match piece {
+            Piece::PositionTab(_, stop) => *stop,
+            Piece::LabelTab(_) => self.frame.tabs.next_stop_from(absolute, true).0,
+            _ => {
+                self.frame
+                    .tabs
+                    .next_stop_for_tab(absolute, false, at_implicit)
+                    .0
+            }
+        };
+        self.stop_or_line_end(piece, stop, end)
     }
 
     /// The stop that a tab goes to: `stop`, or, for a tab to a custom left stop past the line's
@@ -1983,20 +2222,11 @@ impl Breaker<'_> {
             && self.frame.breaking.left_stops_to_line_end
     }
 
-    /// Computes the advance and updated overrun room for a tab moving from `absolute` to `stop`
-    /// on a line ending at `end`, given the pieces `after` the tab.
-    fn tab_advance(
-        &self,
-        stop: TabStop,
-        absolute: Length,
-        end: Length,
-        after: &[Piece],
-    ) -> (Length, Length) {
-        let gap = stop.position - absolute;
-        // The line may run on up to a stop that lies past its end, which lets the text after a
-        // right, center or decimal stop line up there.
-        let mut room = self.room.max(stop.position - end);
-        let at_stop = match stop.kind {
+    /// How far the text `after` a tab starts from the tab's start, placed at `stop` that lies
+    /// `gap` from it: by the text's width at a right stop, half of it at a center stop, and the
+    /// width before the decimal point at a decimal stop.
+    fn at_stop(&self, stop: TabStop, gap: Length, after: &[Piece]) -> Length {
+        match stop.kind {
             TabKind::Right => gap - following_width(after, None),
             TabKind::Center => gap - following_width(after, None).div_toward_zero(2),
             TabKind::Decimal => {
@@ -2009,7 +2239,28 @@ impl Breaker<'_> {
                 gap - offset
             }
             TabKind::Left => gap,
-        };
+        }
+    }
+
+    /// Computes the advance and updated overrun room for a tab moving from `absolute` to `stop`
+    /// on a line ending at `end`, given the pieces `after` the tab.
+    fn tab_advance(
+        &self,
+        stop: TabStop,
+        absolute: Length,
+        end: Length,
+        after: &[Piece],
+    ) -> (Length, Length) {
+        let gap = stop.position - absolute;
+        // The line may run on up to a stop that lies past its end, which lets the text after a
+        // right, center or decimal stop line up there, or, where the line runs on after such a
+        // tab, up to its limit from the column edge.
+        let mut room = self.room.max(stop.position - end);
+        if stop.position > end && self.frame.breaking.past_end_tabs == PastEndTabs::RunOn {
+            // quirk: TabPastEndBefore15::RunsOn (src/quirks.rs)
+            room = room.max(crate::params::PAST_END_LINE_LIMIT - end);
+        }
+        let at_stop = self.at_stop(stop, gap, after);
         // quirk: AlignedTabOverrun (src/quirks.rs)
         let advance = match stop.kind {
             TabKind::Right | TabKind::Center | TabKind::Decimal
@@ -2047,19 +2298,8 @@ impl Breaker<'_> {
         if self.implicit_decimal == ImplicitDecimal::Active {
             self.implicit_decimal = ImplicitDecimal::Done;
         }
-        // A positional tab goes to its own stop, whatever the tab stops of the paragraph.
-        let stop = match piece {
-            Piece::PositionTab(_, stop) => stop,
-            Piece::LabelTab(_) => self.frame.tabs.next_stop_from(absolute, true).0,
-            _ => {
-                self.frame
-                    .tabs
-                    .next_stop_for_tab(absolute, false, at_implicit)
-                    .0
-            }
-        };
         let end = self.start() + self.width();
-        let stop = self.stop_or_line_end(&piece, stop, end);
+        let stop = self.stop_of(&piece, absolute, at_implicit, end);
         let (advance, room) = self.tab_advance(stop, absolute, end, after);
         self.room = room;
         self.push(piece, advance);
@@ -2200,7 +2440,7 @@ impl Breaker<'_> {
             .fold(start, |ends, piece| EndSpaces {
                 width: ends.width + advance(piece) + counted(piece),
                 count: ends.count + 1,
-                shrink: ends.shrink + self.frame.shrink.of(advance(piece)),
+                shrink: ends.shrink + self.frame.shrink.of(advance(piece) + fit_difference(piece)),
                 ..ends
             })
     }
@@ -3070,7 +3310,7 @@ impl Breaker<'_> {
                 self.record_glyph_spacing(g);
             }
         } else if self.stretching {
-            self.record_stretched_space(piece, advance);
+            self.record_stretched_space(piece, advance + fit_difference(&piece));
         }
         self.counted += counted(&piece);
         if self.blank_counts(&piece) {
@@ -3089,7 +3329,8 @@ impl Breaker<'_> {
         }
     }
 
-    /// Accumulates stretched-space and pre-mode-15 space-shrink totals for an interior space piece.
+    /// Accumulates stretched-space and pre-mode-15 space-shrink totals for an interior space piece
+    /// of the width `advance` that the fit test counts.
     fn record_stretched_space(&mut self, piece: Piece, advance: Length) {
         if stretches_plain(&piece) {
             self.shrink += self.frame.shrink.of(advance);
@@ -3202,6 +3443,15 @@ fn word_end_with(pieces: &[Piece], i: usize, frame: &Frame, break_auto_hyphen: b
         }
     }
     trailing_spaces_end(pieces, i, j, frame.breaking.trail_spaces)
+}
+
+/// Whether `placed` holds text: a glyph other than a space, or an inline object.
+fn holds_text(placed: &[Placed]) -> bool {
+    placed.iter().any(|placed| match placed.piece {
+        piece @ Piece::Glyph(_) => !is_trailing_space(&piece),
+        Piece::Object { .. } | Piece::CheckBox { .. } | Piece::Rule { .. } => true,
+        _ => false,
+    })
 }
 
 /// The end of trailing spaces starting at `j` after a word starting at `i`. Under
@@ -3772,11 +4022,26 @@ pub(crate) fn following_width(after: &[Piece], decimal: Option<char>) -> Length 
     visible
 }
 
-/// What the fit test counts beside the advance of `piece`: a glyph's [`Glyph::counted`], and
-/// nothing for a hyphenation point or another piece.
-const fn counted(piece: &Piece) -> Length {
+/// What the fit test counts beside the advance of `piece`: a glyph's [`Glyph::counted`] and its
+/// [`Glyph::fit_difference`], and nothing for a hyphenation point or another piece.
+fn counted(piece: &Piece) -> Length {
+    aligned_counted(piece) + fit_difference(piece)
+}
+
+/// What the line's alignment counts beside the advance of `piece`: a glyph's
+/// [`Glyph::counted`], and nothing for a hyphenation point or another piece.
+const fn aligned_counted(piece: &Piece) -> Length {
     match piece {
         Piece::Glyph(g) if !is_hyphen_point(g.ch) => g.counted,
+        _ => Length::ZERO,
+    }
+}
+
+/// How much more the fit test counts for `piece` than its advance in the face that draws it: a
+/// glyph's [`Glyph::fit_difference`], and nothing for another piece.
+const fn fit_difference(piece: &Piece) -> Length {
+    match piece {
+        Piece::Glyph(g) => g.fit_difference,
         _ => Length::ZERO,
     }
 }
@@ -4121,7 +4386,8 @@ fn left_to_right(ch: char) -> bool {
 mod tests {
     use super::{
         EndHyphen, EndSpaceFit, Frame, Hyphenation, JointCounts, JointGaps, LeadingBreaks, Line,
-        LineBreaking, LineEnd, NoteNumber, Piece, Shrink, break_lines, following_width, is_space,
+        LineBreaking, LineEnd, NoteNumber, PastEndTabs, PastEndText, Piece, Shrink, break_lines,
+        following_width, is_space,
     };
     use crate::props::{TabKind, TabStop};
     use crate::quirks::{AlignedTabOverrun, LeftStopPastEnd, NoteReferenceBreak};
@@ -4511,6 +4777,26 @@ mod tests {
         assert_eq!(texts(&narrow), vec!["aa ", "bb-cc ", "dd"]);
         assert_eq!(lines[0].width(), Length::from_units(60));
         assert_eq!(lines[1].last_visible(), Some(4));
+    }
+
+    #[test]
+    fn fits_a_line_with_the_fit_differences_of_its_glyphs_but_aligns_it_without_them() {
+        // Spaces of 10 units that the fit test counts as 6: "aa bb cc" fits a width of 75 at
+        // 72 units, though it draws 80 units wide.
+        let mut narrow_spaces = glyphs("aa bb cc dd");
+        for piece in &mut narrow_spaces {
+            if let Piece::Glyph(glyph) = piece
+                && glyph.ch == ' '
+            {
+                glyph.fit_difference = Length::from_units(-4);
+            }
+        }
+        let plain = break_lines(&glyphs("aa bb cc dd"), &frame(75));
+        assert_eq!(texts(&plain), vec!["aa bb ", "cc dd"]);
+        let lines = break_lines(&narrow_spaces, &frame(75));
+        assert_eq!(texts(&lines), vec!["aa bb cc ", "dd"]);
+        assert_eq!(lines[0].fit_width(), Length::from_units(80));
+        assert_eq!(lines[0].tested_width(), Length::from_units(72));
     }
 
     #[test]
@@ -7208,6 +7494,184 @@ mod tests {
         };
         assert_eq!(break_lines(&pieces, &first_indented).len(), 1);
         assert_eq!(break_lines(&pieces, &left_indented).len(), 2);
+    }
+
+    /// The pieces of `text` in glyphs `glyph` twips wide, with `\t` for a tab.
+    fn tab_text(text: &str, glyph: i64) -> Vec<Piece> {
+        text.chars()
+            .map(|ch| {
+                if ch == '\t' {
+                    Piece::Tab(None)
+                } else {
+                    let mut g = Glyph::plain(FaceIndex::nth(0), ch);
+                    g.advance = Length::from_units(glyph * Length::UNITS_PER_TWIP);
+                    Piece::Glyph(g)
+                }
+            })
+            .collect()
+    }
+
+    /// A frame of lines 9,360 twips long with default stops every 720 twips, the custom stops
+    /// `stops` (place in twips and kind) and the line breaking `past_end_tabs`.
+    fn past_end_frame(stops: &[(i64, TabKind)], past_end_tabs: PastEndTabs) -> Frame {
+        let twips = |n: i64| Length::from_units(n * Length::UNITS_PER_TWIP);
+        let mut f = frame(9_360 * Length::UNITS_PER_TWIP);
+        f.tabs = Tabs::new(
+            stops.iter().map(|&(position, kind)| TabStop {
+                position: twips(position),
+                kind,
+                leader: None,
+            }),
+            twips(720),
+            None,
+        );
+        f.breaking.past_end_tabs = past_end_tabs;
+        f
+    }
+
+    #[test]
+    fn runs_a_line_on_after_a_stop_past_its_end_up_to_its_limit() {
+        let past = [(9_727, TabKind::Left)];
+        let run_on = past_end_frame(&past, PastEndTabs::RunOn);
+        let words = tab_text("x\tab cd ef", 120);
+        assert_eq!(texts(&break_lines(&words, &run_on)), vec!["x|ab cd ef"]);
+        assert!(break_lines(&words, &past_end_frame(&past, PastEndTabs::EndAtStop)).len() > 1);
+        // After the stop, "ab " ends at 10,087 twips, so a last word of 21,593 twips ends at the
+        // limit, 31,680 twips, and stays, and one a twip wider starts the next line.
+        let last_word = |width: i64| {
+            let mut pieces = tab_text("x\tab ", 120);
+            pieces.extend(tab_text("w", width));
+            texts(&break_lines(&pieces, &run_on))[0].clone()
+        };
+        assert_eq!(
+            (last_word(21_593), last_word(21_594)),
+            ("x|ab w".to_owned(), "x|ab ".to_owned())
+        );
+    }
+
+    #[test]
+    fn keeps_a_tab_past_the_end_after_right_or_decimal_text_only() {
+        // Four glyphs of 120 twips that end at the line's end, then a tab whose next stop is the
+        // default stop at 10,080 twips, past the end, and a word.
+        let lines = |stop: (i64, TabKind), past_end_tabs: PastEndTabs| {
+            texts(&break_lines(
+                &tab_text("\tdddd\tn", 120),
+                &past_end_frame(&[stop], past_end_tabs),
+            ))
+            .len()
+        };
+        let run_on = PastEndTabs::RunOn;
+        assert_eq!(
+            (
+                lines((9_360, TabKind::Right), run_on),
+                lines((9_360, TabKind::Decimal), run_on),
+                lines((9_120, TabKind::Center), run_on),
+                lines((8_880, TabKind::Left), run_on),
+                lines((9_360, TabKind::Right), PastEndTabs::EndAtStop),
+            ),
+            (1, 1, 2, 2, 2)
+        );
+    }
+
+    /// The lines of `text`, of glyphs 120 twips wide, on a frame of lines 9,360 twips long with
+    /// the custom stop `stop` (place in twips and kind), from mode 15, and the line breaking
+    /// `past_end_text`.
+    fn past_end_text_lines(
+        text: &str,
+        stop: (i64, TabKind),
+        past_end_text: PastEndText,
+    ) -> Vec<String> {
+        let mut f = past_end_frame(&[stop], PastEndTabs::EndAtStop);
+        f.breaking.past_end_text = past_end_text;
+        texts(&break_lines(&tab_text(text, 120), &f))
+    }
+
+    #[test]
+    fn breaks_aligned_text_past_the_line_end_at_its_last_space_when_a_tab_follows() {
+        // At a right stop at 9,480 twips, "ab cd" would end 120 twips past the line's end.
+        let right = (9_480, TabKind::Right);
+        let lines = |text, rule| past_end_text_lines(text, right, rule);
+        assert_eq!(
+            lines("x\tab cd\tn", PastEndText::StaysWhole),
+            vec!["x|ab cd", "|n"]
+        );
+        assert_eq!(
+            lines("x\tab cd\tn", PastEndText::Breaks),
+            vec!["x|ab ", "cd|n"]
+        );
+        // Without a tab after it, the text stays whole.
+        assert_eq!(lines("x\tab cd", PastEndText::Breaks), vec!["x|ab cd"]);
+    }
+
+    #[test]
+    fn counts_aligned_text_that_ends_at_the_line_end_as_past_it_only_with_ties() {
+        // At a right stop at the line's end, "ab cd" ends exactly there.
+        let lines = |rule| past_end_text_lines("x\tab cd\tn", (9_360, TabKind::Right), rule);
+        assert_eq!(lines(PastEndText::Breaks), vec!["x|ab cd", "|n"]);
+        assert_eq!(lines(PastEndText::BreaksAtEnd), vec!["x|ab ", "cd|n"]);
+    }
+
+    #[test]
+    fn moves_aligned_text_without_a_space_to_the_next_line_with_its_tab() {
+        let lines = |text| past_end_text_lines(text, (9_480, TabKind::Right), PastEndText::Breaks);
+        // After "x", the tab and "abcd" start the next line; where the tab starts its line, the
+        // tab stays alone on it. The tab after "abcd" then goes to the stop on the line of
+        // "abcd".
+        assert_eq!(lines("x\tabcd\tn"), vec!["x", "|", "abcd|n"]);
+        assert_eq!(lines("\tabcd\tn"), vec!["|", "abcd|n"]);
+    }
+
+    #[test]
+    fn breaks_before_a_tab_with_no_text_only_past_the_line_end_after_text() {
+        // As a footer of tabs and a page number: the second tab goes to a right stop with
+        // nothing, or spaces only, after it before the third.
+        let lines = |text: &str, right: i64, rule| {
+            let mut f = past_end_frame(
+                &[(4_680, TabKind::Center), (right, TabKind::Right)],
+                PastEndTabs::EndAtStop,
+            );
+            f.breaking.past_end_text = rule;
+            texts(&break_lines(&tab_text(text, 120), &f))
+        };
+        // At the line's end, no text ties with the end, and a line of tabs alone keeps them,
+        // also past the line's end.
+        for (text, right) in [
+            ("\t\t\t7", 9_360),
+            ("\t\t  \t7", 9_360),
+            ("x\t\t\t7", 9_360),
+            ("\t\t\t7", 9_480),
+            ("\t\t\t", 9_480),
+        ] {
+            assert_eq!(
+                lines(text, right, PastEndText::BreaksAtEnd),
+                lines(text, right, PastEndText::StaysWhole)
+            );
+        }
+        // After text, the tab to the stop past the line's end starts the next line.
+        assert_eq!(
+            (
+                lines("x\t\t\t7", 9_480, PastEndText::Breaks),
+                lines("x\t\t\t7", 9_480, PastEndText::StaysWhole)
+            ),
+            (
+                vec!["x|".to_owned(), "||7".to_owned()],
+                vec!["x||".to_owned(), "|7".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn keeps_aligned_text_whole_at_a_stop_before_the_line_end() {
+        // At a center stop at 9,240 twips, "ab cd" would end 180 twips past the line's end, but
+        // the stop lies before the end.
+        assert_eq!(
+            past_end_text_lines("x\tab cd\tn", (9_240, TabKind::Center), PastEndText::Breaks),
+            past_end_text_lines(
+                "x\tab cd\tn",
+                (9_240, TabKind::Center),
+                PastEndText::StaysWhole
+            )
+        );
     }
 
     #[test]

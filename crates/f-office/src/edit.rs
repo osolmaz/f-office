@@ -428,7 +428,7 @@ fn run_toc_passes(
 /// subject of which it has more than the file `before`, in the order of the check. Findings
 /// compare by their kind, part and subject only, because an edit can move the path of an old
 /// fault and change its message, such as when it adds the part that an old reference names.
-fn added_errors(
+pub(crate) fn added_errors(
     check: PackageCheck,
     (before, after): (&[u8], &[u8]),
     limits: &Limits,

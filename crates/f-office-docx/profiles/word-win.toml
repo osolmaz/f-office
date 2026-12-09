@@ -235,6 +235,10 @@ value = "LeftOut"
 [quirks.PageWithoutSection]
 value = "A4"
 
+# Word for Windows prints a page side below 0.1 in, also a side of 0, at 0.1 in.
+[quirks.SmallPageSides]
+value = "Raised"
+
 # Each glyph of a line goes one step after the glyph before: the distance between the two
 # plus 0.005 pt, rounded to the nearest dot. The glyph moves a dot when its right edge would
 # end more than 0.18 pt (1.5 dots) past its exact right edge, or 0.18 pt or more short of it.
@@ -340,6 +344,13 @@ value = "UprightForLanguage"
 # font's font table entry: its class and the complex script that it names.
 [quirks.MissingComplexFont]
 value = "ByFontTable"
+
+# The other characters of such a run, such as spaces, punctuation and digits, take the face of
+# the missing font's Latin text with the target's substitute of the family first, that of a font
+# without an entry for a name too long to read its entry, and in a list label whose font's entry
+# has a signature without the code page 1252, Times New Roman.
+[quirks.MissingComplexOthers]
+value = "LatinFallback"
 
 # A character that the face of its slot lacks takes the face of the target's table, by its
 # block and the face's family or PANOSE class; a character of the East Asian slot of a face
@@ -836,6 +847,14 @@ value = "NearestTwipTop"
 [quirks.BoxLastLine]
 value = "RoomBelow"
 
+# A drawing placed or sized by a share of an area of the page takes that share cut toward zero to
+# whole tenths of a percent, and a size from a share lies on the nearest whole twip.
+[quirks.AreaShare]
+value = "WholeTenths"
+
+[quirks.ShareSize]
+value = "NearestTwip"
+
 # A line of a SmartArt shape's text below single spacing keeps its text's full descent below its
 # baseline and loses all of its height above it.
 [quirks.SmartArtLowSpacing]
@@ -923,6 +942,11 @@ value = "TableTop"
 [quirks.FloatingTableBreaks]
 value = "AcrossPages"
 
+# Such a table placed from the page or the margin starts no lower than where the part of it
+# that its page holds, laid out from its place in the flow, ends at the page's bottom edge.
+[quirks.FloatingBreakTop]
+value = "FlowPartOnPage"
+
 # The last paragraph of a header or a footer that shows something drops its space after when
 # its mark is hidden, as when it joins an empty paragraph without space after.
 [quirks.HiddenHeaderFooterEnd]
@@ -954,6 +978,19 @@ value = "Cut"
 [quirks.CellBoxLines]
 value = "InnerEdges"
 
+# A table with cell spacing paints, for each row, the line above it and its side lines from the
+# row's top down to the row's text top before the lines of the row's cells, and the rest of its
+# own lines after them.
+[quirks.SpacedOutlineOrder]
+value = "RowTopFirst"
+
+# The own box of a cell in a table with cell spacing paints a square at each corner where its
+# single solid lines meet, the side line's color first where the two lines have one width, then
+# the top or bottom line's color, and the side lines between the top and bottom lines, so that
+# the top and bottom lines' color shows at the corners.
+[quirks.SpacedBoxPieces]
+value = "CornerSquares"
+
 # A merged cell whose content is centered or at the bottom lays its content out from its exact
 # aligned top once it ends, as a cell of one row does: each line takes its own dot.
 [quirks.MergedCellLines]
@@ -983,6 +1020,23 @@ value = "Ink"
 # cell spacing.
 [quirks.TableIndent]
 value = "SpacedTextStart"
+
+# There half the first cell's left line, where it is wider than the cell's left margin, takes
+# half the line rounded up to a whole twip, so that the first grid line lies on a whole twip.
+[quirks.IndentLineRoom]
+value = "UpToTwip"
+
+# A table of automatic layout with percent cells and other columns rounds the share of each
+# percent column of the table's width to the nearest twip, and gives the rounded total of the
+# shares less the sum of the rounded shares out one twip per percent column from the first.
+[quirks.PercentCellRounding]
+value = "SpreadFromFirst"
+
+# Before mode 15, a cell whose left margin is less than half its left line starts its text half
+# the line rounded down to a whole twip right of its left grid line: one twip less than half a
+# line of an odd number of whole twips.
+[quirks.HalfLineText]
+value = "DownToTwip"
 
 # From mode 15, a right-to-left table at its leading edge lies in from its place of mode 14 by half
 # the first cell's line at the leading edge plus half the last cell's line that the file calls
@@ -1065,6 +1119,17 @@ value = "NominalSum"
 # top of a section that starts a new page.
 [quirks.PageBreakBeforeSpace]
 value = "AboveSpaceAfter"
+
+# Before Word 2013 mode, the text after the page breaks that start a paragraph keeps the part of
+# the paragraph's space before that is larger than the space after of the paragraph before the
+# breaks, at the top of the page where the text starts, as with a page break before.
+[quirks.LeadingBreakSpace]
+value = "AboveSpaceAfter"
+
+# A run or paragraph mark of the font size 0 is laid out and drawn at the smallest size, half a
+# point.
+[quirks.ZeroFontSize]
+value = "SmallestSize"
 
 # The empty paragraph that ends a section of one column before a continuous section, after a
 # paragraph of its section, shows nothing but keeps its part in the spacing, and after a table
@@ -1422,11 +1487,13 @@ value = "Blocks"
 [quirks.BorderSpace]
 value = "Held"
 
-# A paragraph's top border line in the body that the rounded text edge does not place, above a
-# first line of exact or multiple spacing, lies from the start of the content below it: that place rounded up to a dot, less the
-# border's space and each of its lines and gaps rounded down to whole dots.
+# A paragraph's top border line, in every story, that the rounded text edge does not place, above
+# a first line of exact spacing, lies with the paragraph's start and the border's room rounded
+# apart: the place before the paragraph's own space before at its nearest dot, plus that space
+# before and the border's width and space rounded together to the nearest dot, less the border's
+# space and each of its lines and gaps rounded down to whole dots.
 [quirks.TopBorderPlace]
-value = "FromContentStart"
+value = "RoundedApart"
 
 # The top and bottom border lines of a paragraph of single or at-least spacing lie from the
 # rounded text edge, in every story: the paragraph's outer edge rounded to the nearest dot, and
@@ -1560,6 +1627,13 @@ value = "AsWrapped"
 [quirks.LastPageBalance]
 value = "LastPage"
 
+# Before mode 15, balanced columns grow their limit by the mean height of a line, with the line of
+# the paragraph that ends the section; the first column takes its first line in any case, a later
+# column takes no line that ends below the limit, and the last column's space after reaches no
+# lower than the limit.
+[quirks.ColumnBalanceBefore15]
+value = "MeanLine"
+
 # A paragraph that goes on at the top of a column whose top is the top of the page has no
 # space before there, as at the top of a page; below other text of the page it keeps it.
 [quirks.ColumnTopSpace]
@@ -1681,6 +1755,49 @@ value = "StopDot"
 # something, and ends at the line's end.
 [quirks.LeftStopPastEnd]
 value = "ToLineEnd"
+
+# Before mode 15, a line runs on past its end after a tab to a stop past it, with all its text up
+# to 22 inches from the column edge, and a tab after text at a right or decimal stop keeps its
+# next stop past the end.
+[quirks.TabPastEndBefore15]
+value = "RunsOn"
+
+# The authors take the colors of a list of 20 in the order in which Word meets them: the people
+# part, the body's changes, the headers' and footers', the comments part and the notes.
+[quirks.AuthorColors]
+value = "InOrderMet"
+
+# A move marks its text in green, struck through twice where it left and underlined twice where
+# it arrived.
+[quirks.MoveMarks]
+value = "DoubleLinesInGreen"
+
+# From mode 15, text at a right, center or decimal stop at or past the line's end that would end
+# past the end, with a tab after it, breaks at its last space; in the paragraphs of a header, a
+# footer and a footnote outside tables, text that ends at the line's end counts as past it.
+[quirks.AlignedTextPastEnd]
+value = "Breaks"
+
+# A print with markup fills the width of the page's paper form with the page and its markup
+# area, at the exact scale, and centers the page on the form's height.
+[quirks.MarkupPaper]
+value = "FormWidth"
+
+# A print with all markup shows each tracked change of formatting that changes what the text
+# shows in a balloon: "Formatted:" and Word's words for the change, in Segoe UI.
+[quirks.FormatBalloons]
+value = "Shown"
+
+# A print with markup draws each balloon with round corners and a line 0.48 pt wide, from 30.87 pt
+# right of the text column, and a dotted line from its anchor in the text to it; the gray markup
+# area starts 7.11 pt right of the text column.
+[quirks.BalloonShape]
+value = "Round"
+
+# The line along a run's glyphs whose solid fill names a color of the theme takes that color of
+# the document's theme, with its modifiers, as a text fill of the same color does.
+[quirks.TextOutlineColor]
+value = "Theme"
 
 # A tab leader of a face of the target's own steps by its character's device width at the size
 # in whole dots per em, as a glyph of text of a run without kerning.
@@ -1896,12 +2013,14 @@ duplicate-bookmark-id = "opens"
 "w:tc/w:p" = "refuses"
 "w:tr/w:tc" = "refuses"
 
-# A run directly in the body, a text element directly in a paragraph and a paragraph in a run
-# make Word refuse the file; a justification in run properties and a setting of an older
-# edition it passes over.
+# A run directly in the body, a text element or a carriage return directly in a paragraph and a
+# paragraph in a run make Word refuse the file; a tab directly in a paragraph, which it reads as
+# nothing, a justification in run properties and a setting of an older edition it passes over.
 [open_outcomes.subjects.child-unexpected]
 "w:body/w:r" = "refuses"
+"w:p/w:cr" = "refuses"
 "w:p/w:t" = "refuses"
+"w:p/w:tab" = "opens"
 "w:r/w:p" = "refuses"
 "w:rPr/w:jc" = "opens"
 "w:settings/w:uiCompat97To2003" = "opens"

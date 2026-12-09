@@ -113,9 +113,53 @@ pub(super) struct Merges {
     /// `start_flow_shift`, so its starting-page wrap ends at the broken part's bottom rather than
     /// blocking the entire rest of the page down to `body_bottom`.
     pub(super) start_part_bottom: Option<Length>,
+    /// Whether the rows go on past the end of the column or page where they start, or stop
+    /// there for a trial that measures the table's part there.
+    pub(super) first_part: FirstPart,
+}
+
+/// Whether the rows of a table go on past the end of the column or page where they start, as a
+/// table's rows do, or stop there for a trial that measures the table's part there, and where
+/// that part ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FirstPart {
+    /// The rows go on in the next column or on the next page.
+    #[default]
+    GoesOn,
+    /// The rows stop where their column or page ends, which they have not reached yet.
+    Measured,
+    /// Their column or page ended at this bottom of the table's part there, with the line that
+    /// closes it.
+    EndsAt(Length),
+}
+
+impl FirstPart {
+    /// Ends the part at `bottom` where the rows stop at the end of their first column or page,
+    /// and says whether they stop.
+    pub(super) fn ends_at(&mut self, bottom: Length) -> bool {
+        if *self == Self::Measured {
+            *self = Self::EndsAt(bottom);
+        }
+        self.stopped()
+    }
+
+    /// Whether the rows stopped at the end of their first column or page.
+    pub(super) const fn stopped(self) -> bool {
+        matches!(self, Self::EndsAt(_))
+    }
 }
 
 impl Merges {
+    /// Ends the table's part on its column or page at `bottom`, where the column ends above a
+    /// row: the bottom of the first part of a table whose start the flow shifts, and the end of
+    /// a trial that measures the part. Says whether the rows stop there, for the trial.
+    pub(super) fn part_ends_at(&mut self, bottom: Length) -> bool {
+        if self.start_flow_shift > Length::ZERO && self.start_part_bottom.is_none() {
+            self.start_part_bottom = Some(bottom);
+        }
+        self.first_part.ends_at(bottom)
+    }
+
     /// Ends the regions of turned text at a page break: no such region stays open over it, and
     /// each waits in `cut` for the end of the page.
     pub(super) fn cut_turned(&mut self) {

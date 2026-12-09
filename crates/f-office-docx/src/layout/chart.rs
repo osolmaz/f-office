@@ -1986,6 +1986,7 @@ impl Layout<'_> {
                     .flatten(),
             ),
             ChartGroup::Columns3D {
+                horizontal,
                 gap,
                 gap_depth,
                 stacking,
@@ -1994,7 +1995,11 @@ impl Layout<'_> {
             } => SpecialLayout::Handled(
                 allowed
                     .then(|| {
-                        self.columns_3d(chart, (*gap, *gap_depth, *stacking, *view, walls), frame)
+                        self.columns_3d(
+                            chart,
+                            (*horizontal, *gap, *gap_depth, *stacking, *view, walls),
+                            frame,
+                        )
                     })
                     .flatten(),
             ),
@@ -2673,11 +2678,16 @@ impl Layout<'_> {
     pub(super) fn left_labels_room(&mut self, chart: &Columns, axis: &ValueAxis) -> Option<Length> {
         let lines = self.label_lines(chart)?;
         let sides = self.plot_side_lines(chart, lines)?;
-        let widest = match chart.group {
-            ChartGroup::Bars { .. } if chart.axis_forms.category_hidden => None,
-            ChartGroup::Bars { .. } => self.widest_category(chart),
-            _ if chart.axis_forms.value_deleted => None,
-            _ => self.widest_label(chart, axis),
+        let widest = if chart.group.is_horizontal_bars() {
+            if chart.axis_forms.category_hidden {
+                None
+            } else {
+                self.widest_category(chart)
+            }
+        } else if chart.axis_forms.value_deleted {
+            None
+        } else {
+            self.widest_label(chart, axis)
         };
         match widest {
             Some(widest) => Some(widest + sides.left.label_gap()?),
@@ -2700,12 +2710,11 @@ impl Layout<'_> {
         }
         let lines = self.label_lines(chart)?;
         let sides = self.plot_side_lines(chart, lines)?;
-        let labels_below = match chart.group {
-            ChartGroup::Bars { .. } => !chart.axis_forms.value_deleted,
-            _ => {
-                !chart.axis_forms.category_hidden
-                    && (axis.crossing == axis.low || chart.axis_forms.low_labels)
-            }
+        let labels_below = if chart.group.is_horizontal_bars() {
+            !chart.axis_forms.value_deleted
+        } else {
+            !chart.axis_forms.category_hidden
+                && (axis.crossing == axis.low || chart.axis_forms.low_labels)
         };
         if labels_below {
             let (_, _, room) =
@@ -3537,15 +3546,16 @@ impl Layout<'_> {
     /// below, but for horizontal bars, whose category labels stand at the left.
     fn plot_side_lines(&mut self, chart: &Columns, category: LabelLines) -> Option<SideLines> {
         let value = self.value_lines(chart)?;
-        Some(match chart.group {
-            ChartGroup::Bars { .. } => SideLines {
+        Some(if chart.group.is_horizontal_bars() {
+            SideLines {
                 left: category,
                 below: value,
-            },
-            _ => SideLines {
+            }
+        } else {
+            SideLines {
                 left: value,
                 below: category,
-            },
+            }
         })
     }
 

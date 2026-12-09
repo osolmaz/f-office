@@ -10,7 +10,7 @@ npm install @f-office/docs-react @f-office/docs @f-office/core react react-dom
 
 ## Full UI (`<DocsApp />`)
 
-`<DocsApp />` and `<DocsCanvas />` stream long documents from Page 1, show a top progress bar (`role="progressbar"`) while loading, and display the growing page count (`Page 1 of N…`) until layout finishes:
+`<DocsApp />` and `<DocsCanvas />` stream long documents from Page 1, show a top progress bar (`role="progressbar"`) while loading, and display transient page and zoom HUDs (`<PageHud />` / `<ZoomHud />`) when paging or zooming:
 
 ```tsx
 import { DocsApp } from "@f-office/docs-react";
@@ -36,7 +36,6 @@ import {
   DocsMark,
   DocsOpenButton,
   DocsOutlineButton,
-  DocsPageControls,
   DocsProvider,
   DocsThemeButton,
   DocsTitle,
@@ -53,7 +52,6 @@ export function DocsRoute() {
           </a>
           <DocsOutlineButton />
           <DocsTitle />
-          <DocsPageControls />
           <DocsThemeButton />
           <DocsOpenButton />
         </header>

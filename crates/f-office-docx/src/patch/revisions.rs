@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use f_office_xml::{Document, Limits as XmlLimits, NodeId, NodeKind};
+use f_office_xml::{Document, Limits as XmlLimits, NodeId, NodeKind, escaped};
 
 use super::build::{
-    check_fragment, copy_children, end_tag_start, escaped, prefix, start_tag_end, wrap_empty,
+    self, check_fragment, copy_children, end_tag_start, prefix, start_tag_end, wrap_empty,
 };
 use super::node;
 use super::path::Selected;
@@ -557,12 +557,8 @@ fn tracked_node_add(
         Position::Before | Position::After => ctx.parent.ok_or(PatchFault::RootElement)?,
         Position::Prepend | Position::Append => ctx.target,
     };
-    let fragment = Document::parse_fragment(
-        value.as_bytes(),
-        &doc.namespaces_in_scope(scope),
-        ctx.limits,
-    )
-    .map_err(PatchFault::XmlNotValid)?;
+    let fragment = build::fragment(value, &doc.namespaces_in_scope(scope), ctx.limits)
+        .map_err(PatchFault::XmlNotValid)?;
     let parsed = fragment.document();
     let elements: Vec<NodeId> = fragment
         .nodes()
@@ -745,12 +741,8 @@ fn parse_replacement_element(
     let doc = ctx.tree.doc;
     let parent_node = ctx.parent.ok_or(PatchFault::RootElement)?;
     node::check_expect_element(doc, ctx.target, expect, ctx.limits)?;
-    let fragment = Document::parse_fragment(
-        value.as_bytes(),
-        &doc.namespaces_in_scope(parent_node),
-        ctx.limits,
-    )
-    .map_err(PatchFault::XmlNotValid)?;
+    let fragment = build::fragment(value, &doc.namespaces_in_scope(parent_node), ctx.limits)
+        .map_err(PatchFault::XmlNotValid)?;
     let parsed = fragment.document();
     let elems: Vec<NodeId> = fragment
         .nodes()
@@ -945,9 +937,27 @@ fn mark_inserted_paragraph(
     Ok(format!("{open_tag}{ppr_xml}{wrapped_content}{close_tag}"))
 }
 
+/// The run content that Word reads as nothing when it stands in a paragraph without a run: a tab.
+/// A change mark leaves it where it stands, since a mark holds no run content outside a run.
+const UNREAD_WITHOUT_RUN: [&str; 1] = ["tab"];
+
+/// Whether `node` is a break that stands in its paragraph without a run, which Word reads as a
+/// run of its own without properties.
+fn is_break_without_run(doc: &Document, node: NodeId) -> bool {
+    doc.is(node, W, "br")
+}
+
+/// The break `node`, which stands without a run, in a run of its own without properties.
+fn break_in_run(doc: &Document, bytes: &[u8], node: NodeId, w: &str) -> String {
+    let markup = slice_str(bytes, doc.span(node).unwrap_or(0..0));
+    format!("<{w}:r>{markup}</{w}:r>")
+}
+
 /// Wraps paragraph inline children in `<w:ins>` while keeping `<w:fldSimple>` and `<w:hyperlink>`
 /// at paragraph level (since ECMA-376 `CT_RunTrackChange` forbids them directly inside `<w:ins>`)
-/// and wrapping their inner content instead.
+/// and wrapping their inner content instead. A break that stands without a run goes into the
+/// insertion in a run of its own, and a tab that stands without a run, which Word reads as
+/// nothing, stays outside it.
 fn wrap_inserted_children(
     doc: &Document,
     bytes: &[u8],
@@ -986,6 +996,14 @@ fn wrap_inserted_children(
             let wrapped_inner =
                 wrap_inserted_children(doc, bytes, &inner_children, w, track, next_id, depth + 1)?;
             let _ = write!(out, "{open}{wrapped_inner}{close}");
+        } else if is_break_without_run(doc, child) {
+            run_buf.push_str(&break_in_run(doc, bytes, child, w));
+        } else if UNREAD_WITHOUT_RUN
+            .iter()
+            .any(|local| doc.is(child, W, local))
+        {
+            flush(&mut run_buf, &mut out, next_id)?;
+            out.push_str(slice_str(bytes, doc.span(child).unwrap_or(0..0)));
         } else {
             run_buf.push_str(slice_str(bytes, doc.span(child).unwrap_or(0..0)));
         }
@@ -1211,7 +1229,8 @@ fn mark_deleted_cell(
     Ok(out)
 }
 
-/// Converts a run or inline container inside a deleted paragraph or cell into tracked deletions.
+/// Converts a run or inline container inside a deleted paragraph or cell into tracked deletions,
+/// and a break that stands without a run into a deletion of a run of its own.
 fn mark_deleted_content(
     doc: &Document,
     bytes: &[u8],
@@ -1259,6 +1278,12 @@ fn mark_deleted_content(
         let attrs = track_attrs(w, id, track);
         let converted = convert_run_to_deleted(doc, bytes, node, w);
         return Ok(format!("<{w}:del {attrs}>{converted}</{w}:del>"));
+    }
+    if is_break_without_run(doc, node) {
+        let id = next_id()?;
+        let attrs = track_attrs(w, id, track);
+        let run = break_in_run(doc, bytes, node, w);
+        return Ok(format!("<{w}:del {attrs}>{run}</{w}:del>"));
     }
     if [
         "hyperlink",
@@ -1467,8 +1492,7 @@ pub(super) fn wrap_inserted_paragraph_xml(
     limits: &XmlLimits,
     next_id: &mut dyn FnMut() -> Result<i64, PatchFault>,
 ) -> Result<String, PatchFault> {
-    let fragment =
-        Document::parse_fragment(xml.as_bytes(), doc_scope, limits).map_err(PatchFault::NewXml)?;
+    let fragment = build::fragment(xml, doc_scope, limits).map_err(PatchFault::NewXml)?;
     let parsed = fragment.document();
     let Some(&para) = fragment.nodes().iter().find(|&&n| parsed.is(n, W, "p")) else {
         return Ok(xml.to_owned());

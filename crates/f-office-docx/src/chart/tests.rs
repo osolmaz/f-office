@@ -1241,15 +1241,11 @@ fn gives_a_chart_in_a_footnote_its_part() {
         &image_loader,
         Some("word/footnotes.xml".to_owned()),
         (&styles, &theme),
-        &mut crate::parts::Reading {
-            warnings: &mut crate::Warnings::new(),
-            ids: &crate::body::TEST_PARAGRAPH_IDS,
-            settings: reader,
-            notes: None,
-            colors: f_office_drawingml::color::SchemeColors::default(),
-            styles: None,
-            small_frac: crate::props::SmallFractions::Off,
-        },
+        &mut crate::parts::Reading::new(
+            &mut crate::Warnings::new(),
+            &crate::body::TEST_PARAGRAPH_IDS,
+            reader,
+        ),
     )
     .unwrap();
     assert!(
@@ -2930,6 +2926,7 @@ fn reads_clustered_3d_columns_of_box_shape_seen_with_right_angle_axes() {
     assert_eq!(
         picture(&xml),
         Ok(ChartGroup::Columns3D {
+            horizontal: false,
             gap: 219,
             gap_depth: 80,
             stacking: super::BarStacking::Clustered,
@@ -2943,6 +2940,7 @@ fn reads_clustered_3d_columns_of_box_shape_seen_with_right_angle_axes() {
     assert_eq!(
         picture(&columns_3d_chart(defaults, "", "")),
         Ok(ChartGroup::Columns3D {
+            horizontal: false,
             gap: 219,
             gap_depth: 150,
             stacking: super::BarStacking::Clustered,
@@ -7056,5 +7054,66 @@ fn reads_numeric_date_axis_scaling_and_1904_epoch() {
     assert_eq!(
         d1904.columns.empty_date_slots,
         vec![vec![false, true, false]]
+    );
+}
+
+#[test]
+fn reads_horizontal_3d_bar_charts_and_gates_on_quirks() {
+    use crate::quirks::{ChartColumns3D, ChartHorizontalBars, ChartStackedBars, ChartStyleLook};
+
+    let read = |xml: &str, horiz: ChartHorizontalBars| {
+        let doc = parse(xml);
+        super::read(
+            &mut PartReader::new(&doc),
+            doc.root().unwrap(),
+            crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+                .with_columns_3d(ChartColumns3D::Picture)
+                .with_horizontal_bars(horiz)
+                .with_stacked_bars(ChartStackedBars::Stacked)
+                .with_style_look(ChartStyleLook::StyleTwo),
+        )
+    };
+    let horiz_xml = columns_3d_chart(RIGHT_ANGLE_VIEW, "", "")
+        .replaced(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#)
+        .replacen(r#"<c:axPos val="b"/>"#, r#"<c:axPos val="L_TMP"/>"#, 1)
+        .replacen(r#"<c:axPos val="l"/>"#, r#"<c:axPos val="b"/>"#, 1)
+        .replacen(r#"<c:axPos val="L_TMP"/>"#, r#"<c:axPos val="l"/>"#, 1);
+
+    let part = read(&horiz_xml, ChartHorizontalBars::Turned).expect("horizontal 3-D bars");
+    assert!(matches!(
+        part.columns.group,
+        ChartGroup::Columns3D {
+            horizontal: true,
+            stacking: super::BarStacking::Clustered,
+            ..
+        }
+    ));
+    assert_eq!(
+        read(&horiz_xml, ChartHorizontalBars::Unknown).err(),
+        Some(ChartReason::OtherGroup)
+    );
+
+    let stacked_xml = horiz_xml.replaced(
+        r#"<c:grouping val="clustered"/>"#,
+        r#"<c:grouping val="stacked"/>"#,
+    );
+    let stacked = read(&stacked_xml, ChartHorizontalBars::Turned).expect("stacked 3-D bars");
+    assert!(matches!(
+        stacked.columns.group,
+        ChartGroup::Columns3D {
+            horizontal: true,
+            stacking: super::BarStacking::Stacked,
+            ..
+        }
+    ));
+
+    // Horizontal 3-D bars reject data tables cleanly.
+    let dtable_xml = horiz_xml.replaced(
+        "</c:plotArea>",
+        r#"<c:dTable><c:showHorzBorder val="1"/></c:dTable></c:plotArea>"#,
+    );
+    assert_eq!(
+        read(&dtable_xml, ChartHorizontalBars::Turned).err(),
+        Some(ChartReason::DataTable)
     );
 }

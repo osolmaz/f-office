@@ -41,9 +41,14 @@ describe("DocsMenuBar and keyboard commands", () => {
     });
     expect(key(theme, ctrl("f"))).toBe(true);
     expect(find).toHaveBeenCalledTimes(1);
-    const zoom = screen.getByRole("combobox", { name: "Zoom" });
-    expect(key(zoom, ctrl("f"))).toBe(false);
-    expect(key(zoom, ctrl("o"))).toBe(true);
+    const select = document.createElement("select");
+    document.body.appendChild(select);
+    try {
+      expect(key(select, ctrl("f"))).toBe(false);
+      expect(key(select, ctrl("o"))).toBe(true);
+    } finally {
+      select.remove();
+    }
     expect(click).toHaveBeenCalledTimes(2);
     await menu("Tools", "Advanced settings…");
     const dialog = await screen.findByRole("dialog");

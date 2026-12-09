@@ -470,15 +470,12 @@ pub(crate) fn serve(
     context.layered()?;
     context.fonts(out)?;
     let server = Server::new(Arc::new(context))?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| {
-            Failure::new(
-                ErrorKind::Usage,
-                format!("the server cannot start: {error}"),
-            )
-        })?;
+    let runtime = runtime().map_err(|error| {
+        Failure::new(
+            ErrorKind::Usage,
+            format!("the server cannot start: {error}"),
+        )
+    })?;
     let outcome = runtime.block_on(async {
         let service = match server.serve(rmcp::transport::stdio()).await {
             Ok(service) => service,
@@ -500,6 +497,15 @@ pub(crate) fn serve(
     });
     runtime.shutdown_timeout(SHUTDOWN_WAIT);
     outcome.map(|()| 0)
+}
+
+/// The runtime of the server: the protocol on the calling thread, and each tool's work on a
+/// thread of its blocking pool, with the stack of a document's work.
+pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .thread_stack_size(crate::WORK_STACK)
+        .build()
 }
 
 #[cfg(feature = "serve")]

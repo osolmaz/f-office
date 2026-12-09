@@ -68,6 +68,91 @@ fn legacy_explicit_indent_fixes_the_text_start_after_its_border_minimum() {
 }
 
 #[test]
+fn an_indent_with_a_wide_line_puts_the_first_grid_line_on_a_whole_twip_where_the_target_does() {
+    use crate::layout::testing::target_at;
+    use crate::quirks::{IndentLineRoom, TableIndent};
+    use f_office_paint::Item;
+    use f_office_units::Length;
+    // Mode 14 at 600 dots an inch, an indent of 2 twips, no cell margins and a left line of
+    // 0.75 pt (15 twips), so that the first cell's text starts at 1,442 twips and half the line
+    // is 7.5 twips, wider than the margin. Exactly half the line puts the first grid line at
+    // 1,434.5 twips and the line's left edge at 1,427, which rounds to dot 595; half the line
+    // rounded up to 8 twips puts the grid line at 1,434 and the edge at 1,426.5, dot 594. The
+    // text stays at the indent under both.
+    let props = concat!(
+        r#"<w:tblInd w:w="2" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#,
+        r#"<w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#,
+        r#"<w:tblBorders><w:left w:val="single" w:sz="6"/></w:tblBorders>"#
+    );
+    let body = table(props, &[4000], &[("", &[&p("n")])]);
+    let place = |room: IndentLineRoom| {
+        let target = target_at(600, |p| {
+            p.with_variant(CellTextRoom::CombinedBorderMinimum)
+                .with_variant(TableIndent::ExplicitTextStart)
+                .with_variant(room)
+        });
+        let pass = pass_with(&body, ("", Some(14)), None, Numbering::default(), target);
+        let line = pass.list.pages()[0]
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Rect(r) if r.height.units() > 4 * r.width.units() => Some(r.x.units()),
+                _ => None,
+            })
+            .min()
+            .unwrap();
+        (find_all(&pass.list, 'n')[0].1, line)
+    };
+    let (exact_text, exact_line) = place(IndentLineRoom::Exact);
+    let (whole_text, whole_line) = place(IndentLineRoom::UpToTwip);
+    assert_eq!(whole_text, exact_text);
+    let dot = Length::UNITS_PER_TWIP * 1440 / 600;
+    assert_eq!(exact_line, 595 * dot);
+    assert_eq!(whole_line, 594 * dot);
+}
+
+#[test]
+fn a_cell_without_a_margin_starts_its_text_half_its_line_down_to_a_twip_before_mode_15() {
+    use crate::layout::testing::target_at;
+    use crate::quirks::{HalfLineText, IndentLineRoom, TableIndent};
+    use f_office_units::Length;
+    // Mode 14 at 600 dots an inch, an indent of 2 twips, no cell margins and left lines of
+    // 0.75 pt (15 twips) on both cells: half the line is 7.5 twips, wider than the margin, and
+    // the first grid line lies 8 twips left of the indent, at 1,434 twips, the second 2,004
+    // twips further right. Exactly half the line starts the texts at 1,441.5 and 3,445.5 twips,
+    // dots 601 and 1,436; half the line rounded down to 7 twips starts them at 1,441 and 3,445,
+    // dots 600 and 1,435. From mode 15 the rule does not hold.
+    let props = concat!(
+        r#"<w:tblInd w:w="2" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#,
+        r#"<w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar>"#,
+        r#"<w:tblBorders><w:left w:val="single" w:sz="6"/>"#,
+        r#"<w:insideV w:val="single" w:sz="6"/></w:tblBorders>"#
+    );
+    let body = table(props, &[2004, 2000], &[("", &[&p("n"), &p("m")])]);
+    let starts = |text: HalfLineText, mode: u32| {
+        let target = target_at(600, |p| {
+            p.with_variant(CellTextRoom::CombinedBorderMinimum)
+                .with_variant(TableIndent::ExplicitTextStart)
+                .with_variant(IndentLineRoom::UpToTwip)
+                .with_variant(text)
+        });
+        let pass = pass_with(&body, ("", Some(mode)), None, Numbering::default(), target);
+        (
+            find_all(&pass.list, 'n')[0].1,
+            find_all(&pass.list, 'm')[0].1,
+        )
+    };
+    let dot = Length::UNITS_PER_TWIP * 1440 / 600;
+    let dots = |(first, second): (i64, i64)| (first / dot, second / dot);
+    assert_eq!(dots(starts(HalfLineText::Exact, 14)), (601, 1436));
+    assert_eq!(dots(starts(HalfLineText::DownToTwip, 14)), (600, 1435));
+    assert_eq!(
+        starts(HalfLineText::DownToTwip, 15),
+        starts(HalfLineText::Exact, 15)
+    );
+}
+
+#[test]
 fn a_side_margin_that_nothing_sets_takes_the_default_where_the_target_gives_one() {
     use crate::quirks::{TableIndent, UnsetCellMargins};
     // A cell of 4,000 twips whose table sets side lines of `size` eighths of a point and no

@@ -131,7 +131,8 @@ impl Layout<'_> {
         }
         let placed = self.output.placed.get_mut(lines..).unwrap_or_default();
         for line in placed {
-            line.text.turn = Some(turn_frame(line.text.turn, (from, origin), turn));
+            let own = line.text.turn.as_deref().copied();
+            line.text.turn = Some(Box::new(turn_frame(own, (from, origin), turn)));
         }
     }
 

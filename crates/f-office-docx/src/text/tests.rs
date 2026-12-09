@@ -13,6 +13,7 @@ use crate::props::{
 };
 use crate::quirks::{
     DisplayFractionRoom, LineHeight, MirroredBracketText, ScriptRoom, ShapedGlyphText, SymbolText,
+    TextOutlineColor,
 };
 
 /// One dot of a layout device with `dots` per inch.
@@ -830,6 +831,64 @@ fn draws_east_asian_glyphs_that_the_font_lacks_with_the_fallback_fonts() {
     assert_eq!(drawn(&LatinFirst(&["Latin", "Microsoft JhengHei"])), [0, 1]);
 }
 
+/// Fonts with a Latin face without East Asian glyphs, and a face of another family that the
+/// caller gives for characters of the families that only the target has.
+struct WithStandIn;
+
+impl crate::Fonts for WithStandIn {
+    fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<crate::ChosenFace> {
+        LatinFirst(&["Latin"]).face(family, bold, italic)
+    }
+
+    fn glyph_stand_in(
+        &self,
+        family: &FamilyName,
+        _: char,
+        _: (Option<f_office_fonts::FaceClassification>, bool),
+        (bold, italic): (bool, bool),
+    ) -> Option<crate::ChosenFace> {
+        let fonts = Only(&["Latin", "Stand-in"]);
+        let stand_in = FamilyName::from_static("Stand-in");
+        family
+            .is("MS Mincho")
+            .then(|| fonts.face(&stand_in, bold, italic))
+            .flatten()
+    }
+
+    fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+        LatinFirst(&["Latin", "Stand-in"]).glyph(font, ch)
+    }
+
+    fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+        Only(&["Latin", "Stand-in"]).advance(font, glyph)
+    }
+}
+
+#[test]
+fn draws_east_asian_glyphs_of_fallback_fonts_that_the_caller_lacks_with_its_stand_in() {
+    use crate::props::FontRef;
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let latin = Some(FontRef::Name("Latin".into()));
+    let props = RunProps {
+        font_ascii: latin.clone(),
+        font_east_asia: latin.map(Box::new),
+        ..RunProps::default()
+    };
+    let mut shaper =
+        super::Shaper::new(&WithStandIn, &theme, &table, &super::ShaperSettings::base());
+    let mut glyphs = Vec::new();
+    shaper.measure(&props, "a\u{4E2D}", &mut glyphs);
+    let fonts = glyphs
+        .iter()
+        .map(|g| shaper.faces[g.face.0].font.index())
+        .collect::<Vec<_>>();
+    // MS Mincho, the first of the fallback fonts, is the family that the stand-in draws for.
+    assert_eq!(fonts, [0, 1]);
+}
+
 #[test]
 fn east_asian_glyph_fallback_is_sticky_until_reset() {
     use crate::props::FontRef;
@@ -1064,12 +1123,65 @@ fn draws_hinted_symbols_with_the_east_asian_font_unless_it_is_times_new_roman() 
     );
 }
 
+/// A theme whose minor Latin font is Calibri.
+fn calibri_theme() -> crate::styles::Theme {
+    crate::styles::Theme {
+        latin: crate::styles::MinorMajor {
+            minor: Some("Calibri".into()),
+            major: None,
+        },
+        ..crate::styles::Theme::default()
+    }
+}
+
+/// A font signature (`w:sig`) of the Basic Latin and Arabic Unicode ranges with the code pages
+/// `pages` (`w:csb0`).
+fn signature(pages: &str) -> String {
+    let mut sig = String::from(
+        r#"<w:sig w:usb0="00002001" w:usb1="00000000" w:usb2="00000000" w:usb3="00000000" w:csb0=""#,
+    );
+    sig.push_str(pages);
+    sig.push_str(r#"" w:csb1="00000000"/>"#);
+    sig
+}
+
+/// The font table of `entries`, each a font name and the XML of its entry's children.
+fn font_table(entries: &[(&str, String)]) -> crate::styles::FontTable {
+    use crate::ns::W;
+    use f_office_xml::{Document, Limits};
+    let mut xml = String::from(r#"<w:fonts xmlns:w=""#);
+    xml.push_str(W);
+    xml.push_str(r#"">"#);
+    for (name, parts) in entries {
+        xml.push_str(r#"<w:font w:name=""#);
+        xml.push_str(name);
+        xml.push_str(r#"">"#);
+        xml.push_str(parts);
+        xml.push_str("</w:font>");
+    }
+    xml.push_str("</w:fonts>");
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    crate::styles::FontTable::read(&doc, doc.root().unwrap())
+}
+
+/// An entry's children of the character set `charset` and the font class `class`, with the
+/// signature of `pages` when it is given.
+fn entry_parts(charset: &str, class: &str, pages: Option<&str>) -> String {
+    let mut parts = String::from(r#"<w:charset w:val=""#);
+    parts.push_str(charset);
+    parts.push_str(r#""/><w:family w:val=""#);
+    parts.push_str(class);
+    parts.push_str(r#""/>"#);
+    if let Some(pages) = pages {
+        parts.push_str(&signature(pages));
+    }
+    parts
+}
+
 #[test]
 fn draws_complex_script_text_of_a_missing_font_with_the_font_of_the_quirk() {
-    use crate::ns::W;
     use crate::props::FontRef;
     use crate::quirks::MissingComplexFont::{self, Arial, ByFontTable};
-    use f_office_xml::{Document, Limits};
     let fonts = Only(&[
         "Latin",
         "Arial",
@@ -1077,55 +1189,19 @@ fn draws_complex_script_text_of_a_missing_font_with_the_font_of_the_quirk() {
         "Times New Roman",
         "Sakkal Majalla",
     ]);
-    let theme = crate::styles::Theme {
-        latin: crate::styles::MinorMajor {
-            minor: Some("Calibri".into()),
-            major: None,
-        },
-        ..crate::styles::Theme::default()
-    };
+    let theme = calibri_theme();
     let long = "A Missing Font Name Of 32 Chars.";
     assert_eq!(long.len(), 32);
-    let entries = [
-        (
-            "Hebrew Swiss",
-            r#"<w:charset w:val="B1"/><w:family w:val="swiss"/>"#,
-        ),
-        (
-            "Arabic Roman",
-            r#"<w:charset w:val="B2"/><w:family w:val="roman"/>"#,
-        ),
-        (
-            "Paged Roman",
-            r#"<w:charset w:val="00"/><w:family w:val="roman"/><w:sig w:usb0="00002001" w:usb1="00000000" w:usb2="00000000" w:usb3="00000000" w:csb0="00000041" w:csb1="00000000"/>"#,
-        ),
-        (
-            "Paged Auto",
-            r#"<w:charset w:val="00"/><w:family w:val="auto"/><w:sig w:usb0="00002001" w:usb1="00000000" w:usb2="00000000" w:usb3="00000000" w:csb0="00000041" w:csb1="00000000"/>"#,
-        ),
-        (
-            "Ranged Auto",
-            r#"<w:charset w:val="00"/><w:family w:val="auto"/><w:sig w:usb0="00002001" w:usb1="00000000" w:usb2="00000000" w:usb3="00000000" w:csb0="00000001" w:csb1="00000000"/>"#,
-        ),
-        (
-            "Plain Roman",
-            r#"<w:charset w:val="00"/><w:family w:val="roman"/>"#,
-        ),
-        (long, r#"<w:charset w:val="B2"/><w:family w:val="swiss"/>"#),
-    ];
-    let table = entries
-        .iter()
-        .fold(String::new(), |mut table, (name, parts)| {
-            table.push_str(r#"<w:font w:name=""#);
-            table.push_str(name);
-            table.push_str(r#"">"#);
-            table.push_str(parts);
-            table.push_str("</w:font>");
-            table
-        });
-    let xml = format!(r#"<w:fonts xmlns:w="{W}">{table}</w:fonts>"#);
-    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
-    let table = crate::styles::FontTable::read(&doc, doc.root().unwrap());
+    let table = font_table(&[
+        ("Hebrew Swiss", entry_parts("B1", "swiss", None)),
+        ("Arabic Roman", entry_parts("B2", "roman", None)),
+        ("Paged Roman", entry_parts("00", "roman", Some("00000041"))),
+        ("Paged Auto", entry_parts("00", "auto", Some("00000041"))),
+        ("Ranged Auto", entry_parts("00", "auto", Some("00000001"))),
+        ("European Auto", entry_parts("00", "auto", Some("0000005F"))),
+        ("Plain Roman", entry_parts("00", "roman", None)),
+        (long, entry_parts("B2", "swiss", None)),
+    ]);
     let drawn = |quirk: MissingComplexFont, complex: &str| {
         let latin = RunProps {
             font_ascii: Some(FontRef::Name("Latin".into())),
@@ -1150,8 +1226,9 @@ fn draws_complex_script_text_of_a_missing_font_with_the_font_of_the_quirk() {
     // The Latin letter keeps its font. The Hebrew letter takes Arial whatever the entry says,
     // or, by the entry: Times New Roman without one or for a name too long to read it; Arial
     // for an entry of another class than roman that names a complex script by its character
-    // set or the code page 1256; Calibri for one that names none; and for a roman entry,
-    // Sakkal Majalla when it names the Arabic script and Times New Roman otherwise.
+    // set or the code page 1256; Calibri for one that names none, also by a signature with the
+    // four European code pages beside 1256; and for a roman entry, Sakkal Majalla when it names
+    // the Arabic script and Times New Roman otherwise.
     let cases = [
         ("Missing", 3),
         ("Hebrew Swiss", 1),
@@ -1159,6 +1236,7 @@ fn draws_complex_script_text_of_a_missing_font_with_the_font_of_the_quirk() {
         ("Paged Roman", 4),
         ("Paged Auto", 1),
         ("Ranged Auto", 2),
+        ("European Auto", 2),
         ("Plain Roman", 3),
         (long, 3),
     ];
@@ -1170,6 +1248,279 @@ fn draws_complex_script_text_of_a_missing_font_with_the_font_of_the_quirk() {
             "{missing}"
         );
     }
+}
+
+/// The families of the tests of the other characters of a missing complex script font, each as
+/// the font with its index.
+const OTHER_CHARACTER_FAMILIES: [&str; 8] = [
+    "Latin",
+    "Arial",
+    "Calibri",
+    "Times New Roman",
+    "Cambria",
+    "Courier New",
+    "Sakkal Majalla",
+    "Yu Gothic",
+];
+
+/// The font index of each glyph of the text "\u{05D0}-. \u{05D0}" in a right-to-left run whose
+/// complex script font is `complex`, whose Latin font is "Latin" and whose bidi language has the
+/// script `language`, measured as text or as a list label (`label`) under `quirk`, with the
+/// quirks that decide a missing font by the font table.
+fn other_character_fonts(
+    table: &crate::styles::FontTable,
+    quirk: crate::quirks::MissingComplexOthers,
+    (complex, language): (&crate::props::FontRef, Option<crate::props::BidiScript>),
+    label: bool,
+) -> Vec<u32> {
+    let fonts = Only(&OTHER_CHARACTER_FAMILIES);
+    other_character_glyphs(&fonts, table, quirk, (complex, language), label)
+        .into_iter()
+        .map(|(font, _)| font)
+        .collect()
+}
+
+/// Each glyph of the text of [`other_character_fonts`] with the index of its font, measured with
+/// `fonts`, which have the families [`OTHER_CHARACTER_FAMILIES`].
+fn other_character_glyphs(
+    fonts: &dyn crate::Fonts,
+    table: &crate::styles::FontTable,
+    quirk: crate::quirks::MissingComplexOthers,
+    (complex, language): (&crate::props::FontRef, Option<crate::props::BidiScript>),
+    label: bool,
+) -> Vec<(u32, super::Glyph)> {
+    use crate::props::FontRef;
+    use crate::quirks::MissingComplexFont::ByFontTable;
+    use crate::quirks::MissingFontFallback;
+    let theme = calibri_theme();
+    let props = RunProps {
+        font_ascii: Some(FontRef::Name("Latin".into())),
+        font_cs: Some(Box::new(complex.clone())),
+        rtl: Some(true),
+        bidi_script: language,
+        ..RunProps::default()
+    };
+    let settings = super::ShaperSettings::base_with(|p| {
+        p.with_variant(ByFontTable)
+            .with_variant(MissingFontFallback::ByFontTable)
+            .with_variant(quirk)
+    });
+    let mut shaper = super::Shaper::new(fonts, &theme, table, &settings);
+    let mut glyphs = Vec::new();
+    if label {
+        shaper.measure_label(&props, "\u{05D0}-. \u{05D0}", &mut glyphs);
+    } else {
+        shaper.measure(&props, "\u{05D0}-. \u{05D0}", &mut glyphs);
+    }
+    glyphs
+        .into_iter()
+        .map(|g| (shaper.faces[g.face.0].font.index(), g))
+        .collect()
+}
+
+#[test]
+fn draws_the_other_characters_of_a_missing_complex_font_in_the_face_of_its_latin_text() {
+    use crate::props::FontRef;
+    use crate::quirks::MissingComplexOthers::{LatinFallback, LettersFace};
+    let mut alternate = String::from(r#"<w:altName w:val="Courier New"/>"#);
+    alternate.push_str(&entry_parts("B2", "auto", Some("00000040")));
+    let table = font_table(&[
+        ("Roman Western", entry_parts("00", "roman", None)),
+        ("Roman Signed", entry_parts("00", "roman", Some("00000001"))),
+        ("Roman Arabic", entry_parts("00", "roman", Some("00000041"))),
+        (
+            "A Swiss Arabic Name Of Length 32",
+            entry_parts("B2", "swiss", Some("00000040")),
+        ),
+        (
+            "European Pages",
+            entry_parts("00", "auto", Some("0000005F")),
+        ),
+        ("Japanese Set", entry_parts("80", "swiss", None)),
+        ("Arabic Pages", entry_parts("B2", "auto", Some("00000040"))),
+        ("Latin Pages", entry_parts("B2", "auto", Some("00000041"))),
+        ("Alternate Pages", alternate),
+    ]);
+    // The letters keep the face of the rule for complex script text. The hyphen, the full stop
+    // and the space take the face of the missing font's Latin text: Cambria without an entry,
+    // for the roman class without a complex script and for a name too long to read its entry
+    // (beside Times New Roman letters), Calibri for a signature of the four European code pages,
+    // Sakkal Majalla, Arial or the alternate Courier New where that is the letters' face too.
+    // In a label, an entry whose signature lacks the code page 1252 gives them Times New Roman.
+    let cases = [
+        ("Missing", [3, 4, 4, 4, 3], [3, 4, 4, 4, 3]),
+        ("Roman Western", [3, 4, 4, 4, 3], [3, 4, 4, 4, 3]),
+        ("Roman Signed", [3, 4, 4, 4, 3], [3, 4, 4, 4, 3]),
+        ("Roman Arabic", [6, 6, 6, 6, 6], [6, 6, 6, 6, 6]),
+        (
+            "A Swiss Arabic Name Of Length 32",
+            [3, 4, 4, 4, 3],
+            [3, 4, 4, 4, 3],
+        ),
+        ("European Pages", [2, 2, 2, 2, 2], [2, 2, 2, 2, 2]),
+        ("Arabic Pages", [1, 1, 1, 1, 1], [1, 3, 3, 3, 1]),
+        ("Latin Pages", [1, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
+        ("Alternate Pages", [5, 5, 5, 5, 5], [5, 3, 3, 3, 5]),
+    ];
+    for (missing, text, label) in cases {
+        let font = FontRef::Name(missing.into());
+        let drawn = |quirk, label| other_character_fonts(&table, quirk, (&font, None), label);
+        assert_eq!(drawn(LatinFallback, false), text, "{missing}");
+        assert_eq!(drawn(LatinFallback, true), label, "{missing}");
+        let letters = [text[0]; 5];
+        assert_eq!(drawn(LettersFace, false), letters, "{missing}");
+        assert_eq!(drawn(LettersFace, true), letters, "{missing}");
+    }
+    // An entry that names the Japanese character set gives the hyphen, the full stop and the
+    // space Yu Gothic, the font of that set, as Latin text has it. The target's substitute of a
+    // family comes first; the test of the character set 80 with a substitute shows it.
+    let japanese = FontRef::Name("Japanese Set".into());
+    for label in [false, true] {
+        let drawn = other_character_fonts(&table, LatinFallback, (&japanese, None), label);
+        assert_eq!(drawn[1..4], [7, 7, 7], "label {label}");
+    }
+}
+
+#[test]
+fn draws_the_other_characters_in_the_letters_face_where_the_entry_names_the_language_code_page() {
+    use crate::props::BidiScript::{Arabic, Hebrew, Other};
+    use crate::props::FontRef;
+    use crate::quirks::MissingComplexOthers::LatinFallback;
+    let table = font_table(&[
+        ("European", entry_parts("00", "roman", Some("0000001F"))),
+        (
+            "European Hebrew",
+            entry_parts("00", "roman", Some("0000003F")),
+        ),
+        (
+            "European Arabic",
+            entry_parts("00", "roman", Some("0000005F")),
+        ),
+        (
+            "European Arabic No Latin",
+            entry_parts("00", "roman", Some("0000005E")),
+        ),
+        ("Arabic Pages", entry_parts("B2", "auto", Some("00000040"))),
+        (
+            "A Roman Arabic Name Of Length 32",
+            entry_parts("00", "roman", Some("0000005F")),
+        ),
+    ]);
+    // The letters take Times New Roman by the rule for complex script text. The hyphen, the full
+    // stop and the space take it too where the entry's signature names the code page of the
+    // script of the run's bidi language (1255 for Hebrew, 1256 for Arabic), and else Cambria, the
+    // face of the font's Latin text. Times New Roman in a label whose entry lacks the code page
+    // 1252 comes first: the Arial letters of an entry of the code page 1256 alone leave the label
+    // marks in Times New Roman. A name too long for Word to read its entry keeps Cambria.
+    let letters = [3, 3, 3, 3, 3];
+    let latin = [3, 4, 4, 4, 3];
+    let cases = [
+        ("European", Some(Arabic), latin, latin),
+        ("European", Some(Hebrew), latin, latin),
+        ("European Hebrew", Some(Hebrew), letters, letters),
+        ("European Hebrew", Some(Arabic), latin, latin),
+        ("European Arabic", Some(Arabic), letters, letters),
+        ("European Arabic", Some(Hebrew), latin, latin),
+        ("European Arabic", Some(Other), latin, latin),
+        ("European Arabic", None, latin, latin),
+        ("European Arabic No Latin", Some(Arabic), letters, letters),
+        ("European Arabic No Latin", Some(Hebrew), latin, letters),
+        (
+            "Arabic Pages",
+            Some(Arabic),
+            [1, 1, 1, 1, 1],
+            [1, 3, 3, 3, 1],
+        ),
+        (
+            "A Roman Arabic Name Of Length 32",
+            Some(Arabic),
+            latin,
+            latin,
+        ),
+    ];
+    for (missing, language, text, label) in cases {
+        let font = FontRef::Name(missing.into());
+        let drawn = |label| other_character_fonts(&table, LatinFallback, (&font, language), label);
+        assert_eq!(drawn(false), text, "{missing} {language:?}");
+        assert_eq!(drawn(true), label, "{missing} {language:?}");
+    }
+}
+
+/// The fonts of [`OTHER_CHARACTER_FAMILIES`], whose Cambria (font 4) has a full stop and a space
+/// of 80 units where every other font has 100.
+struct NarrowCambria;
+
+impl crate::Fonts for NarrowCambria {
+    fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<crate::ChosenFace> {
+        Only(&OTHER_CHARACTER_FAMILIES).face(family, bold, italic)
+    }
+
+    fn substitute(
+        &self,
+        _family: &FamilyName,
+        _bold: bool,
+        _italic: bool,
+    ) -> Option<crate::ChosenFace> {
+        None
+    }
+
+    fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+        Only(&OTHER_CHARACTER_FAMILIES).glyph(font, ch)
+    }
+
+    fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+        if font.index() == 4 && [u32::from('.'), u32::from(' ')].contains(&glyph) {
+            return Some(80);
+        }
+        Only(&OTHER_CHARACTER_FAMILIES).advance(font, glyph)
+    }
+}
+
+#[test]
+fn fits_the_other_characters_in_the_letters_face_with_the_advances_of_the_latin_face() {
+    use crate::props::BidiScript::Arabic;
+    use crate::props::FontRef;
+    use crate::quirks::MissingComplexOthers::{LatinFallback, LettersFace};
+    let table = font_table(&[
+        ("European", entry_parts("00", "roman", Some("0000001F"))),
+        (
+            "European Arabic",
+            entry_parts("00", "roman", Some("0000005F")),
+        ),
+    ]);
+    let glyphs = |missing: &str, quirk| {
+        let font = FontRef::Name(missing.into());
+        other_character_glyphs(&NarrowCambria, &table, quirk, (&font, Some(Arabic)), false)
+    };
+    // Where the entry names the code page of the run's bidi language, the hyphen, the full stop
+    // and the space keep the letters' face, Times New Roman (font 3), and the line's fit counts
+    // them with the advances of Cambria (font 4), the face of the font's Latin text, which draws
+    // them where the entry does not name it.
+    let kept = glyphs("European Arabic", LatinFallback);
+    let latin = glyphs("European", LatinFallback);
+    let fonts = |glyphs: &[(u32, super::Glyph)]| -> Vec<u32> {
+        glyphs.iter().map(|(font, _)| *font).collect()
+    };
+    let differences = |glyphs: &[(u32, super::Glyph)]| -> Vec<Length> {
+        glyphs.iter().map(|(_, g)| g.fit_difference).collect()
+    };
+    assert_eq!(fonts(&kept), [3; 5]);
+    assert_eq!(fonts(&latin), [3, 4, 4, 4, 3]);
+    let fitted: Vec<Length> = kept
+        .iter()
+        .map(|(_, g)| g.advance + g.fit_difference)
+        .collect();
+    let drawn: Vec<Length> = latin.iter().map(|(_, g)| g.advance).collect();
+    assert_eq!(fitted, drawn);
+    let narrower: Vec<bool> = differences(&kept)
+        .iter()
+        .map(|d| *d < Length::ZERO)
+        .collect();
+    assert_eq!(narrower, [false, false, true, true, false]);
+    assert_eq!(differences(&latin), [Length::ZERO; 5]);
+    // Where the target keeps them in the letters' face, they fit in it too.
+    let letters_face = glyphs("European Arabic", LettersFace);
+    assert_eq!(differences(&letters_face), [Length::ZERO; 5]);
 }
 
 /// Has the families "Named", "Arial", "Calibri" and "Times New Roman" as fonts 0 to 3, and
@@ -2656,36 +3007,57 @@ fn decides_what_each_kind_of_invisible_character_does() {
     );
 }
 
-#[test]
-fn draws_outlines_with_a_theme_color_in_yellow() {
-    let width = Length::from_emus(9_525).unwrap();
-    let run = |outline| RunProps {
-        outline,
+/// The line of a run of the text color `0A141E` with the outline `line`, on a target whose
+/// `TextOutlineColor` is `variant`.
+fn drawn_outline(line: Option<TextOutline>, variant: TextOutlineColor) -> Option<Outline> {
+    let props = RunProps {
+        outline: line,
+        color: Some(crate::props::Color::Rgb([10, 20, 30])),
         ..RunProps::default()
     };
+    outline(
+        &props,
+        &super::ShaperSettings::base_with(|p| p.with_variant(variant)),
+    )
+}
+
+#[test]
+fn draws_outlines_with_a_theme_color_as_the_target_does() {
+    let width = Length::from_emus(9_525).unwrap();
     let solid = |color| Some(TextOutline::Solid { width, color });
-    assert_eq!(
-        outline(&run(solid(OutlineColor::Scheme))),
+    let line = |r, g, b| {
         Some(Outline {
             width,
-            color: Rgb {
-                r: 255,
-                g: 255,
-                b: 0
-            },
+            color: Rgb { r, g, b },
             join: Join::Round,
         })
-    );
-    assert_eq!(
-        outline(&run(solid(OutlineColor::Rgb([1, 2, 3])))),
-        Some(Outline {
-            width,
-            color: Rgb { r: 1, g: 2, b: 3 },
-            join: Join::Round,
-        })
-    );
-    assert_eq!(outline(&run(Some(TextOutline::None))), None);
-    assert_eq!(outline(&run(None)), None);
+    };
+    // Each line, and what a target that draws theme colors in yellow and one that draws the
+    // theme's color give it: a theme color that F-Office does not resolve takes the run's text
+    // color, and an RGB color is its own on both.
+    let cases = [
+        (
+            solid(OutlineColor::Scheme(Some([0x44, 0x72, 0xC4]))),
+            line(255, 255, 0),
+            line(0x44, 0x72, 0xC4),
+        ),
+        (
+            solid(OutlineColor::Scheme(None)),
+            line(255, 255, 0),
+            line(10, 20, 30),
+        ),
+        (
+            solid(OutlineColor::Rgb([1, 2, 3])),
+            line(1, 2, 3),
+            line(1, 2, 3),
+        ),
+        (Some(TextOutline::None), None, None),
+        (None, None, None),
+    ];
+    for (outline, yellow, theme) in cases {
+        assert_eq!(drawn_outline(outline, TextOutlineColor::Yellow), yellow);
+        assert_eq!(drawn_outline(outline, TextOutlineColor::Theme), theme);
+    }
 }
 
 #[test]
@@ -3241,6 +3613,147 @@ fn subscripts_meet_the_line_bottom_by_their_font_values_and_the_east_asian_room(
     // With 600 more units they lie at 7 pt and 4 pt, but a fifth of the line, 2.4 pt to the
     // nearest half-point, caps the drop at 2.5 pt.
     assert_eq!(drop(24, &face(0, 100), 600), points(5));
+}
+
+#[test]
+fn east_asian_superscripts_include_east_asian_room_above_script_top() {
+    let points = |half_points: i64| Length::from_half_points(half_points).unwrap();
+    let rise = |half_points: i64, metrics: &crate::FaceMetrics, room: i64| {
+        let run = RunProps {
+            size: Some(half_points),
+            vertical: Some(VerticalAlign::Superscript),
+            ..RunProps::default()
+        };
+        let edges = Edges {
+            metrics,
+            dot: per_inch(600),
+            heights: &|_| None,
+            room,
+        };
+        let scale = ScriptScale::of_face(metrics, Some(VerticalAlign::Superscript));
+        size_and_rise(&run, ScriptMove::LineEdges(edges), scale).1
+    };
+    // FangSong / KaiTi / SimHei (upm=256, win=220/36, hhea gap=0, room=38, sup=128/128):
+    // top room lifts the line top so superscripts reach the 50% ySuperscriptYOffset cap.
+    let fangsong = crate::FaceMetrics {
+        line_top: 220,
+        script_top: 220,
+        descent: 36,
+        east_asian: true,
+        ..script_face(256, 128, 128, 128)
+    };
+    assert_eq!(rise(20, &fangsong, 38), points(10));
+    assert_eq!(rise(28, &fangsong, 38), points(14));
+    assert_eq!(rise(40, &fangsong, 38), points(20));
+    // Batang (upm=1024, win=879/145, room=154, sup=665/488): at 20 pt, 20.0 - 11.0 = 9.0 pt,
+    // staying below the 9.5 pt ySuperscriptYOffset cap.
+    let batang = crate::FaceMetrics {
+        line_top: 879,
+        script_top: 879,
+        descent: 145,
+        east_asian: true,
+        ..script_face(1024, 665, 665, 488)
+    };
+    assert_eq!(rise(20, &batang, 154), points(9));
+    assert_eq!(rise(28, &batang, 154), points(13));
+    assert_eq!(rise(40, &batang, 154), points(18));
+}
+
+#[test]
+fn substitute_script_glyph_inherits_primary_face_rise_and_keeps_own_size() {
+    use crate::props::FontRef;
+    use crate::quirks::{ScriptPlacement, ScriptSize, SubstituteFaces};
+
+    struct PrimaryAndSub;
+    impl crate::Fonts for PrimaryAndSub {
+        fn face(
+            &self,
+            family: &FamilyName,
+            _bold: bool,
+            _italic: bool,
+        ) -> Option<crate::ChosenFace> {
+            let (id, metrics) = if family.is("Times New Roman") {
+                (
+                    0,
+                    crate::FaceMetrics {
+                        units_per_em: 2048,
+                        line_top: 1912,
+                        script_top: 1825,
+                        descent: 443,
+                        superscript_size: 1331,
+                        subscript_size: 1331,
+                        superscript_offset: 928,
+                        subscript_offset: 293,
+                        ..crate::FaceMetrics::default()
+                    },
+                )
+            } else if family.is("Cambria Math") {
+                (
+                    1,
+                    crate::FaceMetrics {
+                        units_per_em: 2048,
+                        line_top: 1950,
+                        script_top: 1950,
+                        descent: 450,
+                        superscript_size: 1024,
+                        subscript_size: 1024,
+                        superscript_offset: 512,
+                        subscript_offset: 200,
+                        ..crate::FaceMetrics::default()
+                    },
+                )
+            } else {
+                return None;
+            };
+            Some(crate::ChosenFace {
+                font: f_office_fonts::FontId::from_index(id),
+                metrics,
+                synthetic_bold: false,
+                synthetic_italic: false,
+                stands_in: false,
+            })
+        }
+        fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+            match (font.index(), ch) {
+                (0, '1') | (1, '\u{2460}') => Some(1),
+                _ => None,
+            }
+        }
+        fn advance(&self, _font: f_office_fonts::FontId, _glyph: u32) -> Option<u16> {
+            Some(1024)
+        }
+    }
+
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let settings = super::ShaperSettings::base_with(|p| {
+        p.with_variant(SubstituteFaces::ByBlock)
+            .with_variant(ScriptPlacement::AlignsLineEdges)
+            .with_variant(ScriptSize::FaceValues)
+    });
+    let mut shaper = super::Shaper::new(&PrimaryAndSub, &theme, &table, &settings);
+    let tnr = Some(FontRef::Name("Times New Roman".into()));
+    for vertical in [VerticalAlign::Superscript, VerticalAlign::Subscript] {
+        let props = RunProps {
+            font_ascii: tnr.clone(),
+            font_hansi: tnr.clone(),
+            size: Some(28),
+            vertical: Some(vertical),
+            ..RunProps::default()
+        };
+        let mut glyphs = Vec::new();
+        shaper.measure(&props, "1\u{2460}", &mut glyphs);
+        assert_eq!(glyphs.len(), 2);
+        let primary = &shaper.faces[glyphs[0].face.0];
+        let sub = &shaper.faces[glyphs[1].face.0];
+        assert_eq!(primary.font.index(), 0);
+        assert_eq!(sub.font.index(), 1);
+        assert_eq!(sub.rise, primary.rise);
+        assert_eq!(sub.size, Length::from_half_points(14).unwrap());
+        assert_eq!(primary.size, Length::from_half_points(18).unwrap());
+    }
 }
 
 #[test]
@@ -5149,6 +5662,7 @@ fn kern_test_glyph(ch: char, id: u32, side: super::FontSide) -> super::Glyph {
         ea_space_shrink: Length::ZERO,
         grid_pitch: Length::ZERO,
         counted: Length::ZERO,
+        fit_difference: Length::ZERO,
         written: None,
         part: false,
         label: false,
@@ -5170,6 +5684,7 @@ fn kern_test_glyph(ch: char, id: u32, side: super::FontSide) -> super::Glyph {
         gap_island: super::face::GapIsland::None,
         symbol_source: None,
         unsticky_ea_face: None,
+        source: super::GlyphSource::Text,
     }
 }
 
@@ -5733,6 +6248,69 @@ fn draws_a_devanagari_digit_of_a_label_that_its_font_lacks_with_mangal() {
     // Body text takes the row of the table, and a label Mangal.
     assert_eq!(drawn(false), [1, 0]);
     assert_eq!(drawn(true), [2, 0]);
+}
+
+/// [`Only`] fonts that know their family names, in which the first font has no Thai, Lao,
+/// Khmer or Myanmar glyphs and the second no Myanmar glyphs.
+struct NamedWithoutSoutheastAsian(&'static [&'static str]);
+
+impl crate::Fonts for NamedWithoutSoutheastAsian {
+    fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<crate::ChosenFace> {
+        Only(self.0).face(family, bold, italic)
+    }
+
+    fn glyph(&self, font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+        let myanmar = ('\u{1000}'..='\u{109F}').contains(&ch);
+        let others =
+            ('\u{0E00}'..='\u{0EFF}').contains(&ch) || ('\u{1780}'..='\u{17FF}').contains(&ch);
+        match font.index() {
+            0 if myanmar || others => None,
+            1 if myanmar => None,
+            _ => Only(self.0).glyph(font, ch),
+        }
+    }
+
+    fn advance(&self, font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+        Only(self.0).advance(font, glyph)
+    }
+
+    fn family_name(&self, font: f_office_fonts::FontId) -> Option<String> {
+        let index = usize::try_from(font.index()).ok()?;
+        self.0.get(index).map(|name| (*name).to_owned())
+    }
+}
+
+#[test]
+fn draws_thai_lao_khmer_and_myanmar_letters_that_the_face_lacks_in_their_own_face() {
+    use crate::props::FontRef;
+    use crate::quirks::SubstituteFaces;
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let fonts = NamedWithoutSoutheastAsian(&["Calibri Light", "Leelawadee UI", "Myanmar Text"]);
+    let named = Some(FontRef::Name("Calibri Light".into()));
+    let settings = super::ShaperSettings::base_with(|p| p.with_variant(SubstituteFaces::ByBlock));
+    let mut shaper = super::Shaper::new(&fonts, &theme, &table, &settings);
+    // Plain, bold, and with every character in the complex script slot (`w:cs`).
+    for (bold, complex) in [(false, false), (true, false), (false, true), (true, true)] {
+        let props = RunProps {
+            font_ascii: named.clone(),
+            font_hansi: named.clone(),
+            font_cs: named.clone().map(Box::new),
+            bold: Some(bold),
+            bold_cs: Some(bold),
+            complex: Some(complex),
+            ..RunProps::default()
+        };
+        let mut glyphs = Vec::new();
+        shaper.measure(&props, "a\u{0E01}\u{0E81}\u{1780}\u{1000}a", &mut glyphs);
+        let drawn: Vec<_> = glyphs
+            .iter()
+            .map(|g| shaper.faces[g.face.0].font.index())
+            .collect();
+        assert_eq!(drawn, [0, 1, 1, 1, 2, 0], "bold {bold}, complex {complex}");
+    }
 }
 
 /// [`Only`] fonts that know their family names, in which the first font has no en or em space.
@@ -6369,6 +6947,7 @@ fn east_asian_stand_in_rounds_line_room_whole_line_and_bold_unit_on_target_em_gr
 
 #[test]
 fn charset_80_overrides_family_substitute_for_latin_while_ansi_uses_family_substitute() {
+    use super::Script::{Complex, ComplexOthers, EastAsian, Latin};
     use crate::ns::W;
     use crate::props::FontRef;
     use f_office_xml::{Document, Limits};
@@ -6428,8 +7007,8 @@ fn charset_80_overrides_family_substitute_for_latin_while_ansi_uses_family_subst
         };
         let shaper = super::Shaper::new(&LackingFonts, &theme, &table, &settings);
         let slot = match script {
-            super::Script::EastAsian => props.font_east_asia.as_deref(),
-            super::Script::Latin | super::Script::Complex => props.font_ascii.as_ref(),
+            EastAsian => props.font_east_asia.as_deref(),
+            Latin | Complex | ComplexOthers => props.font_ascii.as_ref(),
         };
         let (chosen, _) = shaper.find(slot, &props, script).unwrap();
         chosen.font.index()
@@ -6437,10 +7016,11 @@ fn charset_80_overrides_family_substitute_for_latin_while_ansi_uses_family_subst
 
     // Index 0 = Arial, index 1 = Yu Gothic.
     // With w:charset="80" (Shift JIS), even pan-Unicode csb0="003F01FF" uses Yu Gothic for Latin
-    // and East Asian, while Complex uses the target's family_substitute (Arial).
-    assert_eq!(pick("Arial Unicode MS", super::Script::Latin), 1);
-    assert_eq!(pick("Arial Unicode MS", super::Script::EastAsian), 1);
-    assert_eq!(pick("Arial Unicode MS", super::Script::Complex), 0);
+    // and East Asian, while Complex uses the target's family_substitute (Arial), and so do the
+    // other characters of complex script text, which put the substitute before the set's font.
+    for (script, font) in [(Latin, 1), (EastAsian, 1), (Complex, 0), (ComplexOthers, 0)] {
+        assert_eq!(pick("Arial Unicode MS", script), font, "{script:?}");
+    }
     // With w:charset="00" (ANSI), Latin falls through to the target's family_substitute (Arial).
     assert_eq!(pick("AnsiPanUnicode", super::Script::Latin), 0);
 

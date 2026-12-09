@@ -6,7 +6,7 @@ use crate::layout::testing::{
     NORMAL, base, filler, find, find_all, kept, lay_out, on_base_with, p, pages, pass_with,
 };
 use crate::numbering::Numbering;
-use crate::quirks::PageBreakBeforeSpace;
+use crate::quirks::{LeadingBreakSpace, LeadingPageBreak, PageBreakBeforeSpace};
 
 #[test]
 fn moves_a_paragraph_line_that_ends_below_the_bottom_margin() {
@@ -114,6 +114,52 @@ fn keeps_only_the_space_before_above_the_space_after_at_a_page_break_before_in_w
     assert_eq!(top(120, 14, all) - top(120, 15, all), 50);
     // A space after of 15 pt leaves none.
     assert_eq!(top(300, 14, above), top(300, 15, above));
+}
+
+#[test]
+fn keeps_the_space_before_above_the_space_after_after_leading_page_breaks_in_word_2010_mode() {
+    // The text `B` follows `breaks` page breaks at the start of its paragraph, which has 12 pt
+    // before, after a paragraph with the space after `after`. Its first line comes after the
+    // breaks, as on the target of the rule.
+    let top = |after: u32, breaks: usize, (mode, variant): (u32, LeadingBreakSpace)| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:after="{after}"/></w:pPr><w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r>{}<w:t>B</w:t></w:r></w:p>"#,
+            r#"<w:br w:type="page"/>"#.repeat(breaks)
+        );
+        let target = on_base_with(|p| {
+            p.with_variant(LeadingPageBreak::AfterBreak)
+                .with_variant(variant)
+        });
+        let list = pass_with(
+            &body,
+            (NORMAL, Some(mode)),
+            None,
+            Numbering::default(),
+            target,
+        )
+        .list;
+        let b = find(&list, 'B');
+        assert_eq!(b.0, breaks);
+        b.2
+    };
+    let (above_break, kept) = (
+        LeadingBreakSpace::AboveBreak,
+        LeadingBreakSpace::AboveSpaceAfter,
+    );
+    // Of 12 pt before, a space after of 6 pt leaves 6 pt, 25 device dots of 0.24 pt, after one
+    // break and after two; mode 15 and the other variant keep none.
+    for breaks in [1, 2] {
+        assert_eq!(
+            top(120, breaks, (14, kept)) - top(120, breaks, (15, kept)),
+            25
+        );
+        assert_eq!(
+            top(120, breaks, (14, above_break)),
+            top(120, breaks, (15, above_break))
+        );
+    }
+    // A space after of 15 pt leaves none.
+    assert_eq!(top(300, 1, (14, kept)), top(300, 1, (15, kept)));
 }
 
 #[test]

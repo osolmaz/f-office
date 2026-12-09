@@ -2,7 +2,8 @@
 //! finding, and each fault gives its finding at its part and path.
 
 use super::{PackageFindingKind as Kind, percent_decoded, source_of};
-use crate::testing::{Builder, CONTENT_TYPES, CONTENT_TYPES_PART, zip};
+use crate::CONTENT_TYPES_PART;
+use crate::testing::{Builder, CONTENT_TYPES, zip};
 use crate::{Limits, Package};
 
 /// The content type of a header part.

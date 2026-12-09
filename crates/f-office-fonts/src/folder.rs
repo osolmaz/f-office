@@ -34,6 +34,9 @@ const DESCRIPTION_TABLES: [Tag; 6] = [
     Tag::new(b"name"),
 ];
 
+/// The tag of the character map table, which [`FolderFile::charmap_font`] reads alone while a
+/// file's bytes have not loaded.
+const CMAP: Tag = Tag::new(b"cmap");
 /// Table tags whose non-empty presence marks a face as carrying OpenType color glyphs.
 const COLOR_TABLES: [Tag; 3] = [Tag::new(b"COLR"), Tag::new(b"CBDT"), Tag::new(b"sbix")];
 
@@ -164,6 +167,12 @@ pub(crate) struct FolderFile {
     stamp: Stamp,
     /// The number of faces in the file.
     faces: u32,
+    /// The offset and length of each face's `cmap` table in the file, in the file's order, or
+    /// `None` for a face without one that lies within the file.
+    cmaps: Box<[Option<(u32, u32)>]>,
+    /// The font of each face's `cmap` table alone, read at the first call of
+    /// [`FolderFile::charmap_font`] for the face while the file's bytes have not loaded.
+    charmaps: Box<[OnceLock<Option<Font>>]>,
     /// The result of the first load, which every later call gives.
     loaded: OnceLock<Result<LoadedFile, NotReadCause>>,
 }
@@ -187,6 +196,43 @@ impl FolderFile {
             .get_or_init(|| self.read())
             .as_ref()
             .map_err(|cause| *cause)
+    }
+
+    /// The font that the character map of the face `index` reads from: the face's font when the
+    /// file's bytes have loaded, and otherwise a font of the face's `cmap` table alone, read from
+    /// the file at the first call, or `None` when that table does not read.
+    pub(crate) fn charmap_font(&self, index: u32) -> Option<&Font> {
+        let index = usize::try_from(index).ok()?;
+        if let Some(Ok(file)) = self.loaded.get() {
+            return file.fonts.get(index);
+        }
+        self.charmaps
+            .get(index)?
+            .get_or_init(|| self.read_cmap(index))
+            .as_ref()
+    }
+
+    /// A font of the `cmap` table of the face `index` alone, read from the file when its length
+    /// and modification time are still the ones of its stamp.
+    fn read_cmap(&self, index: usize) -> Option<Font> {
+        let (offset, length) = (*self.cmaps.get(index)?)?;
+        let mut file = File::open(&self.path).ok()?;
+        if Stamp::of(&file).ok()? != self.stamp {
+            return None;
+        }
+        file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+        let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
+        (&mut file)
+            .take(u64::from(length))
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() != usize::try_from(length).ok()? {
+            return None;
+        }
+        let blob = Blob::from(bytes);
+        let source: Arc<dyn Fn(Tag) -> Option<Blob> + Send + Sync> =
+            Arc::new(move |tag| (tag == CMAP).then(|| blob.clone()));
+        Font::new(source, 0)
     }
 
     /// Reads the file's bytes, when its length and modification time are still the ones of its
@@ -247,7 +293,19 @@ fn read_descriptions(
     };
     let mut tables = HashMap::new();
     let mut descriptions = Vec::new();
+    let mut cmaps = Vec::new();
     for records in &directories {
+        cmaps.push(
+            records
+                .iter()
+                .find(|(tag, ..)| *tag == CMAP)
+                .map(|&(_, offset, length)| (offset, length))
+                .filter(|&(offset, length)| {
+                    offset
+                        .checked_add(length)
+                        .is_some_and(|end| u64::from(end) <= stamp.len)
+                }),
+        );
         let has_color = records
             .iter()
             .any(|(tag, _, len)| *len > 0 && COLOR_TABLES.contains(tag));
@@ -269,6 +327,8 @@ fn read_descriptions(
         name,
         stamp,
         faces,
+        charmaps: cmaps.iter().map(|_| OnceLock::new()).collect(),
+        cmaps: cmaps.into(),
         loaded: OnceLock::new(),
     };
     Ok(Ok((file, descriptions)))

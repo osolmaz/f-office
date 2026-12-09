@@ -368,3 +368,30 @@ fn strips_forged_internal_note_attributes_before_accept_and_reject() {
         None
     );
 }
+
+#[test]
+fn reads_a_main_part_with_any_tracked_change_as_one_tree() {
+    // Every element that the projection of revisions takes is one that sends the part to the
+    // tree reader.
+    let taken = (super::FORMAT_CHANGES.iter())
+        .chain(&super::RECORDS)
+        .chain(&super::REMOVED)
+        .chain(&["ins", "moveTo"]);
+    for name in taken {
+        assert!(super::TRACKED.contains(name), "{name}");
+    }
+    // A part whose only tracked change is the mark of merged cells is not streamed.
+    let xml = format!(
+        r#"<w:document xmlns:w="{W}"><w:body><w:tbl><w:tr><w:tc><w:tcPr><w:cellMerge w:id="1" w:author="A" w:vMerge="cont"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#
+    );
+    let streamed = f_office_xml::scan_body_children(
+        xml.as_bytes(),
+        &[W],
+        &crate::body::BodyWrapper::LOCALS,
+        &super::TRACKED,
+        &Limits::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(streamed.has_revisions);
+}

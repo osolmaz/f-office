@@ -10,6 +10,21 @@ use crate::output::shell_word;
 /// The fix of a file that is not a DOCX package, or whose content cannot be laid out.
 const NOT_DOCX_FIX: &str = "check that it is a DOCX file that Word saved; foffice reads DOCX only";
 
+/// The fix of a package that cannot be read, by what it is: a document that is encrypted with a
+/// password or a Word 97-2003 document has a fix in Word, and every other file the fix of a file
+/// that is not a DOCX package.
+const fn package_fix(error: &f_office::PackageError) -> &'static str {
+    match error {
+        f_office::PackageError::CompoundFile(f_office::CompoundFile::Encrypted) => {
+            "remove its password in Word (File, Info, Protect Document, Encrypt with Password) and save it again; foffice opens no encrypted file"
+        }
+        f_office::PackageError::CompoundFile(f_office::CompoundFile::WordBinary) => {
+            "save it in Word as a Word Document (.docx); foffice reads DOCX only"
+        }
+        _ => NOT_DOCX_FIX,
+    }
+}
+
 /// The kind of an error of `foffice`, with its exit code and its name. `foffice --help` lists
 /// each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -249,6 +264,7 @@ impl Failure {
                     None => (ErrorKind::Target, "report this fault of foffice"),
                 }
             }
+            f_office::Error::Package(error) => (ErrorKind::NotDocx, package_fix(error)),
             _ => (ErrorKind::NotDocx, NOT_DOCX_FIX),
         };
         Self::new(kind, format!("{}: {chain}: {fix}", file.display()))
@@ -257,9 +273,13 @@ impl Failure {
     /// The failure of a file that is not a DOCX package, for `error`.
     pub(crate) fn of_package(file: &std::path::Path, error: &f_office::Error) -> Self {
         let chain = f_office::error_chain(error);
+        let fix = match error {
+            f_office::Error::Package(error) => package_fix(error),
+            _ => NOT_DOCX_FIX,
+        };
         Self::new(
             ErrorKind::NotDocx,
-            format!("{}: {chain}: {NOT_DOCX_FIX}", file.display()),
+            format!("{}: {chain}: {fix}", file.display()),
         )
     }
 }

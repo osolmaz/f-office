@@ -6,6 +6,8 @@
 //! paragraph that the lead runs on into. From compatibility mode 15 on, its other lines take the
 //! lead's indents and alignment too; before it, they take those of that paragraph.
 
+use std::rc::Rc;
+
 use crate::body::Paragraph;
 use crate::numbering::Label;
 use crate::props::{ParaProps, RunProps};
@@ -174,7 +176,7 @@ impl Layout<'_> {
             let mut label_mark = self.mark_props(&lead.run, &lead.props);
             label_mark.hidden = None;
             (
-                lead.props.clone(),
+                ParaProps::clone(&lead.props),
                 lead.label.clone(),
                 lead.label_shift,
                 label_mark,
@@ -185,15 +187,15 @@ impl Layout<'_> {
         let mut end = 0;
         for (paragraph, lead) in parts.iter().zip(resolved.get_mut(first..index)?) {
             end += paragraph.runs.len();
-            bases.push((end, lead.run.clone()));
-            labels.push(lead.label.clone());
+            bases.push((end, RunProps::clone(&lead.run)));
+            labels.push(lead.label.as_deref().cloned());
             lead.run_on = RunOn::Lead;
         }
         let own = resolved.get_mut(index)?;
-        labels.push(own.label.take());
+        labels.push(own.label.take().map(|label| *label));
         // The run-on paragraph starts with its lead's space before and ends with its own line
         // spacing and space after.
-        let mut whole = own.props.clone();
+        let mut whole = ParaProps::clone(&own.props);
         whole.before = lead_props.before;
         whole.before_lines = lead_props.before_lines;
         whole.before_auto = lead_props.before_auto;
@@ -218,7 +220,7 @@ impl Layout<'_> {
                 (whole, differs.then_some(opening))
             }
         };
-        own.props = props;
+        own.props = Rc::new(props);
         own.label = lead_label;
         own.label_shift = lead_shift;
         own.run_on = RunOn::Joined(Box::new(Joined {
@@ -249,7 +251,7 @@ impl Layout<'_> {
         first: bool,
     ) {
         let RunOn::Joined(joined) = &resolved.run_on else {
-            self.note_styled(paragraph, resolved.label.as_ref());
+            self.note_styled(paragraph, resolved.label.as_deref());
             return;
         };
         let count = joined.parts.len();

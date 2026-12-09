@@ -1822,6 +1822,46 @@ fn a_tab_to_a_left_stop_past_the_line_end_takes_the_target_s_choice_from_mode_15
 }
 
 #[test]
+fn aligned_text_past_the_line_end_breaks_from_mode_15_only_and_ties_only_on_request() {
+    use crate::lines::PastEndText;
+    use crate::quirks::AlignedTextPastEnd;
+    let past_end_text = |target, value| {
+        let quirks = crate::layout::testing::on_base_with(|p| p.with_variant(target)).1;
+        let rules = ModeRules::of(CompatibilityMode::read(value));
+        super::decisions::line_breaking(&quirks, rules, crate::styles::CompatFlag::Off)
+            .past_end_text
+    };
+    for value in [Some(15), Some(16)] {
+        assert_eq!(
+            past_end_text(AlignedTextPastEnd::Breaks, value),
+            PastEndText::Breaks
+        );
+    }
+    for value in [Some(14), Some(12), None] {
+        assert_eq!(
+            past_end_text(AlignedTextPastEnd::Breaks, value),
+            PastEndText::StaysWhole
+        );
+    }
+    assert_eq!(
+        past_end_text(AlignedTextPastEnd::StaysWhole, Some(15)),
+        PastEndText::StaysWhole
+    );
+    assert_eq!(
+        (
+            PastEndText::Breaks.with_ties(true),
+            PastEndText::Breaks.with_ties(false),
+            PastEndText::StaysWhole.with_ties(true),
+        ),
+        (
+            PastEndText::BreaksAtEnd,
+            PastEndText::Breaks,
+            PastEndText::StaysWhole
+        )
+    );
+}
+
+#[test]
 fn justification_spreads_or_shrinks() {
     let u = Length::from_units;
     assert_eq!(shift(Alignment::Both, u(100), false).spread, u(100));
@@ -2738,8 +2778,11 @@ fn east_asian_gap_spread_expands_auto_space_before_full_width_gaps() {
     let u = Length::from_units;
     // "永永1永永" has 4 full-width gaps (indices 1,2,3,4) and 2 autoSpace gaps (before 2 and 3).
     let no_sp = line_with_auto_space("永永1永永", &[(1, 40), (2, 40)]);
-    let (auto, gap, sp) = east_asian_gap_spread(&no_sp, u(60), None, |_| Length::ZERO);
-    assert_eq!((gap, sp), (Length::ZERO, None));
+    let (auto, gap, sp) =
+        east_asian_gap_spread(&no_sp, u(60), None, crate::text::Faces::EMPTY, |_| {
+            Length::ZERO
+        });
+    assert_eq!((gap.width, sp), (Length::ZERO, None));
     assert_eq!(
         (
             auto.before(&no_sp, 1),
@@ -2749,16 +2792,22 @@ fn east_asian_gap_spread_expands_auto_space_before_full_width_gaps() {
         (Length::ZERO, u(30), u(30))
     );
     // Past the 80-unit autoSpace cap, the leftover 40 spreads equally over all 4 full-width gaps.
-    let (auto, gap, sp) = east_asian_gap_spread(&no_sp, u(120), None, |_| Length::ZERO);
-    assert_eq!((gap, sp), (u(10), None));
+    let (auto, gap, sp) =
+        east_asian_gap_spread(&no_sp, u(120), None, crate::text::Faces::EMPTY, |_| {
+            Length::ZERO
+        });
+    assert_eq!((gap.width, sp), (u(10), None));
     assert_eq!(
         (auto.before(&no_sp, 2), auto.before(&no_sp, 3)),
         (u(40), u(40))
     );
     // Unequal autoSpace widths share proportionally (40:30).
     let unequal = line_with_auto_space("永1永", &[(0, 40), (1, 30)]);
-    let (auto, gap, _) = east_asian_gap_spread(&unequal, u(70), None, |_| Length::ZERO);
-    assert_eq!(gap, Length::ZERO);
+    let (auto, gap, _) =
+        east_asian_gap_spread(&unequal, u(70), None, crate::text::Faces::EMPTY, |_| {
+            Length::ZERO
+        });
+    assert_eq!(gap.width, Length::ZERO);
     assert_eq!(
         (auto.before(&unequal, 1), auto.before(&unequal, 2)),
         (u(40), u(30))
@@ -2771,24 +2820,43 @@ fn east_asian_gap_spread_caps_spaces_and_spills_to_auto_space() {
     // 1 ASCII space (advance 10) + 2 autoSpace (40 each) + 2 CJK gaps ("永a a永"):
     // Mode 15+ caps the space at half its width (5), mode <=14 at its supplied target cap (10).
     let mixed = line_with_auto_space("永a a永", &[(0, 40), (3, 40)]);
-    let (auto15, gap15, sp15) = east_asian_gap_spread(&mixed, u(45), None, |_| Length::ZERO);
-    assert_eq!((gap15, sp15), (Length::ZERO, Some(u(5))));
+    let (auto15, gap15, sp15) =
+        east_asian_gap_spread(&mixed, u(45), None, crate::text::Faces::EMPTY, |_| {
+            Length::ZERO
+        });
+    assert_eq!((gap15.width, sp15), (Length::ZERO, Some(u(5))));
     assert_eq!(
         (auto15.before(&mixed, 1), auto15.before(&mixed, 4)),
         (u(20), u(20))
     );
-    let (auto14, gap14, sp14) = east_asian_gap_spread(&mixed, u(45), Some(u(10)), |_| Length::ZERO);
-    assert_eq!((gap14, sp14), (Length::ZERO, Some(u(10))));
+    let (auto14, gap14, sp14) = east_asian_gap_spread(
+        &mixed,
+        u(45),
+        Some(u(10)),
+        crate::text::Faces::EMPTY,
+        |_| Length::ZERO,
+    );
+    assert_eq!((gap14.width, sp14), (Length::ZERO, Some(u(10))));
     assert_eq!(
         (auto14.before(&mixed, 1), auto14.before(&mixed, 4)),
         (u(17), u(17))
     );
     // Pure Latin line with ASCII space stays completely uncapped in both mode 15+ and mode <=14.
     let latin = line_of("abc def");
+    let latin15 = east_asian_gap_spread(&latin, u(100), None, crate::text::Faces::EMPTY, |_| {
+        Length::ZERO
+    });
+    let latin14 = east_asian_gap_spread(
+        &latin,
+        u(100),
+        Some(u(5)),
+        crate::text::Faces::EMPTY,
+        |_| Length::ZERO,
+    );
     assert_eq!(
         (
-            east_asian_gap_spread(&latin, u(100), None, |_| Length::ZERO),
-            east_asian_gap_spread(&latin, u(100), Some(u(5)), |_| Length::ZERO),
+            (latin15.0, latin15.1.width, latin15.2),
+            (latin14.0, latin14.1.width, latin14.2),
         ),
         (
             (AutoSpaceSpread::default(), Length::ZERO, None),
@@ -2808,9 +2876,14 @@ fn east_asian_gap_spread_counts_consecutive_balanced_spaces() {
             g.space = crate::text::SpaceKind::Balanced;
         }
     }
-    let (_, gap_bal, sp_bal) =
-        east_asian_gap_spread(&balanced, u(30), Some(u(0)), |_| Length::ZERO);
-    assert_eq!((gap_bal, sp_bal), (u(10), None));
+    let (_, gap_bal, sp_bal) = east_asian_gap_spread(
+        &balanced,
+        u(30),
+        Some(u(0)),
+        crate::text::Faces::EMPTY,
+        |_| Length::ZERO,
+    );
+    assert_eq!((gap_bal.width, sp_bal), (u(10), None));
     // Between Latin letters ("a  b"), only `s1-s2` and `s2-b` spread (2 gaps); `a-s1` stays 0.
     let mut latin_bal = line_of("a  b");
     for i in [1, 2] {
@@ -2818,22 +2891,37 @@ fn east_asian_gap_spread_counts_consecutive_balanced_spaces() {
             g.space = crate::text::SpaceKind::Balanced;
         }
     }
+    let (a_lb, g_lb, s_lb) = east_asian_gap_spread(
+        &latin_bal,
+        u(20),
+        Some(u(0)),
+        crate::text::Faces::EMPTY,
+        |_| Length::ZERO,
+    );
     assert_eq!(
-        east_asian_gap_spread(&latin_bal, u(20), Some(u(0)), |_| Length::ZERO),
+        (a_lb, g_lb.width, s_lb),
         (AutoSpaceSpread::default(), u(10), None)
     );
-    // Mode 15+: stretched spaces between full-width glyphs are not double-counted in Phase 3:
-    // "永永  永永" has 2 C-C gaps + 2 spaces = 4 Phase-3 slots (not 6).
-    // Space width 10 each -> half-cap = 10; spread = 22 -> remaining = 12 -> 3 per slot ->
-    // gap_extra = 3, space_spread = 10 + 3 * 2 = 16.
+    // Mode 15+: a full-width glyph before a stretched space opens a Phase-3 gap (`永|s1`), while
+    // `s2|永` does not: "永永  永永" has 3 CJK gaps (`永|永`, `永|s1`, `永|永`) + 2 spaces = 5
+    // Phase-3 slots. Space width 10 each -> half-cap = 10; spread = 25 -> remaining = 15 -> 3 per
+    // slot -> gap_extra = 3, space_spread = 10 + 3 * 2 = 16.
     // Pre-mode-15: spaces take their target cap in Phase 1, then Phase 3 spreads over all 5 gaps
     // (`永|永`, `永|s1`, `s1|s2`, `s2|永`, `永|永`): remaining 15 -> 3 per gap, space_spread = cap.
     let free_sp = line_of("永永  永永");
-    let (_, gap_free15, sp_free15) = east_asian_gap_spread(&free_sp, u(22), None, |_| Length::ZERO);
-    let (_, gap_free14, sp_free14) =
-        east_asian_gap_spread(&free_sp, u(25), Some(u(10)), |_| Length::ZERO);
+    let (_, gap_free15, sp_free15) =
+        east_asian_gap_spread(&free_sp, u(25), None, crate::text::Faces::EMPTY, |_| {
+            Length::ZERO
+        });
+    let (_, gap_free14, sp_free14) = east_asian_gap_spread(
+        &free_sp,
+        u(25),
+        Some(u(10)),
+        crate::text::Faces::EMPTY,
+        |_| Length::ZERO,
+    );
     assert_eq!(
-        (gap_free15, sp_free15, gap_free14, sp_free14),
+        (gap_free15.width, sp_free15, gap_free14.width, sp_free14),
         (u(3), Some(u(16)), u(3), Some(u(10)))
     );
 }
@@ -2843,25 +2931,26 @@ fn distribute_gap_spread_covers_all_inner_gaps_and_skips_arabic() {
     let u = Length::from_units;
     // Single Latin word: 3 inner character gaps (`A|B`, `B|C`, `C|D`), no spaces.
     let word = line_of("ABCD");
+    let (wa, wg, ws) = distribute_gap_spread(&word, u(30), None, |_| Length::ZERO);
     assert_eq!(
-        distribute_gap_spread(&word, u(30), None, |_| Length::ZERO),
+        (wa, wg.width, ws),
         (AutoSpaceSpread::default(), u(10), None)
     );
     // Multi-word Latin (`ab cd`): 1 space (width 10, half-cap 5) + 4 inner gaps including both
     // sides of the space (`a|b`, `b| `, ` |c`, `c|d`).
     let words = line_of("ab cd");
     // Spread fitting within Phase-1 space cap stays completely in the space.
+    let (za, zg, zs) = distribute_gap_spread(&words, u(5), None, |_| Length::ZERO);
     assert_eq!(
-        distribute_gap_spread(&words, u(5), None, |_| Length::ZERO),
+        (za, zg.width, zs),
         (AutoSpaceSpread::default(), Length::ZERO, None)
     );
     // Beyond cap: mode 15+ caps space at 5 and spreads 20 across all 4 gaps (5 each);
     // pre-mode-15 caps space at supplied cap 10 and spreads 16 across all 4 gaps (4 each).
+    let (a15, g15, s15) = distribute_gap_spread(&words, u(25), None, |_| Length::ZERO);
+    let (a14, g14, s14) = distribute_gap_spread(&words, u(26), Some(u(10)), |_| Length::ZERO);
     assert_eq!(
-        (
-            distribute_gap_spread(&words, u(25), None, |_| Length::ZERO),
-            distribute_gap_spread(&words, u(26), Some(u(10)), |_| Length::ZERO),
-        ),
+        ((a15, g15.width, s15), (a14, g14.width, s14)),
         (
             (AutoSpaceSpread::default(), u(5), Some(u(5))),
             (AutoSpaceSpread::default(), u(4), Some(u(10))),
@@ -2873,11 +2962,9 @@ fn distribute_gap_spread_covers_all_inner_gaps_and_skips_arabic() {
     let arabic_gaps = (0..arabic.placed.len())
         .filter(|&i| spread_gap_in(&arabic, i, GapSpreadMode::AllInner))
         .count();
+    let (aa, ag, asp) = distribute_gap_spread(&arabic, u(100), None, |_| Length::ZERO);
     assert_eq!(
-        (
-            arabic_gaps,
-            distribute_gap_spread(&arabic, u(100), None, |_| Length::ZERO)
-        ),
+        (arabic_gaps, (aa, ag.width, asp)),
         (0, (AutoSpaceSpread::default(), Length::ZERO, None))
     );
 }
@@ -2967,13 +3054,20 @@ fn balanced_stretch_and_shrink_follow_spread_sign() {
         offset: Length::ZERO,
         spread: u(-10),
     };
+    let (sa, sg, ssp) = east_asian_gap_spread(
+        &shrink_only,
+        u(20),
+        Some(u(0)),
+        crate::text::Faces::EMPTY,
+        |_| Length::ZERO,
+    );
     assert_eq!(
         (
             crate::lines::stretches(&stretch_only.placed[1].piece),
             crate::lines::shrinks_space(&stretch_only.placed[1].piece),
             crate::lines::stretches(&shrink_only.placed[1].piece),
             crate::lines::shrinks_space(&shrink_only.placed[1].piece),
-            east_asian_gap_spread(&shrink_only, u(20), Some(u(0)), |_| Length::ZERO),
+            (sa, sg.width, ssp),
             neg.space_shares(&stretch_only, MarkShrink::None).per_space,
             neg.space_shares(&shrink_only, MarkShrink::None).per_space,
         ),
@@ -3080,10 +3174,14 @@ fn east_asian_gap_spread_handles_note_mark_islands_and_inline_edge_spaces() {
         glyph('永', SpaceKind::Free, GapIsland::None),
     ]);
 
+    let (ta, tg, tsp) =
+        east_asian_gap_spread(&touching, u(40), None, crate::text::Faces::EMPTY, |_| {
+            Length::ZERO
+        });
     assert_eq!(
         (
             gap_indices(&touching, GapSpreadMode::EastAsian),
-            east_asian_gap_spread(&touching, u(40), None, |_| Length::ZERO),
+            (ta, tg.width, tsp),
             gap_indices(&adjacent, GapSpreadMode::EastAsian),
             gap_indices(&before_cjk, GapSpreadMode::EastAsian),
         ),
@@ -3154,6 +3252,127 @@ fn east_asian_gap_spread_handles_inline_equation_islands() {
             gap_indices(&note_before_balanced),
         ),
         (vec![3, 4], vec![2, 4], vec![1, 3], vec![1, 2, 3])
+    );
+}
+
+#[test]
+fn east_asian_gap_spread_phase25_lead_applies_only_with_spaces_or_auto_space() {
+    use crate::text::{Face, FaceIndex, Faces};
+
+    let u = Length::from_units;
+    let faces_vec = [
+        Face::for_tests(Length::from_points(36).unwrap()),
+        Face::for_tests(Length::from_points(12).unwrap()),
+    ];
+    let faces = Faces::from_slice(&faces_vec);
+    let em36_lead = Length::from_points(36).unwrap().div_toward_zero(64);
+
+    // "a b永." with 1 space (width 10 -> half-cap 5), autoSpaceDE=40 on b->永, and 36pt 永->.:
+    // Only 永->. (index 4) has no Phase-2 autoSpace, so lead_total = em36_lead.
+    let mut line = line_with_auto_space("a b永.", &[(2, 40)]);
+    for (idx, face_i) in [(0, 1), (1, 1), (2, 1), (3, 0), (4, 1)] {
+        if let Piece::Glyph(g) = &mut line.placed[idx].piece {
+            g.face = FaceIndex::nth(face_i);
+        }
+    }
+    let half_lead = em36_lead.div_toward_zero(2);
+    let (_, g_mid, sp_mid) =
+        east_asian_gap_spread(&line, u(45) + half_lead, None, faces, |_| Length::ZERO);
+    assert_eq!(
+        (
+            g_mid.width,
+            g_mid.before(&line, 3, faces),
+            g_mid.before(&line, 4, faces),
+            sp_mid,
+        ),
+        (Length::ZERO, Length::ZERO, half_lead, Some(u(5)))
+    );
+    let (_, g_p3, sp_p3) =
+        east_asian_gap_spread(&line, u(45) + em36_lead + u(300), None, faces, |_| {
+            Length::ZERO
+        });
+    assert_eq!(
+        (
+            g_p3.width,
+            g_p3.before(&line, 3, faces),
+            g_p3.before(&line, 4, faces),
+            sp_p3,
+        ),
+        (u(100), u(100), em36_lead + u(100), Some(u(105)))
+    );
+    // Mode <= 14 (`EastAsianWithSpaces`) skips Phase 2.5 completely.
+    let (_, g14, _) =
+        east_asian_gap_spread(&line, u(45) + u(300), Some(u(10)), faces, |_| Length::ZERO);
+    assert_eq!(
+        (g14.lead_taken, g14.lead_total),
+        (Length::ZERO, Length::ZERO)
+    );
+}
+
+#[test]
+fn east_asian_gap_spread_skips_phase25_on_pure_cjk() {
+    use crate::text::{Face, FaceIndex, Faces};
+
+    let u = Length::from_units;
+    let faces_vec = [
+        Face::for_tests(Length::from_points(36).unwrap()),
+        Face::for_tests(Length::from_points(12).unwrap()),
+    ];
+    let faces = Faces::from_slice(&faces_vec);
+
+    // Pure-CJK mixed-size line ("永永永", 36pt + 12pt) with zero spaces and zero autoSpace skips
+    // Phase 2.5 and spreads equally across all gaps.
+    let mut pure_cjk = line_of("永永永");
+    for (idx, face_i) in [(0, 0), (1, 1)] {
+        if let Piece::Glyph(g) = &mut pure_cjk.placed[idx].piece {
+            g.face = FaceIndex::nth(face_i);
+        }
+    }
+    let (_, g_cjk, sp_cjk) =
+        east_asian_gap_spread(&pure_cjk, u(100), None, faces, |_| Length::ZERO);
+    assert_eq!(
+        (
+            g_cjk.lead_taken,
+            g_cjk.before(&pure_cjk, 1, faces),
+            g_cjk.before(&pure_cjk, 2, faces),
+            sp_cjk,
+        ),
+        (Length::ZERO, u(50), u(50), None)
+    );
+}
+
+#[test]
+fn east_asian_gap_spread_opens_cjk_gap_before_stretched_space() {
+    use crate::text::{Face, FaceIndex, Faces, SpaceKind};
+
+    let u = Length::from_units;
+    let faces_vec = [Face::for_tests(Length::from_points(12).unwrap())];
+    let faces = Faces::from_slice(&faces_vec);
+    let em12_lead = Length::from_points(12).unwrap().div_toward_zero(64);
+
+    // Mode 15 `永 | ' '` opens a Phase-3 gap (and receives Phase-2.5 lead), while `' ' | 永` does not.
+    let mut cjk_sp = line_of("永 a 永");
+    for p in &mut cjk_sp.placed {
+        if let Piece::Glyph(g) = &mut p.piece {
+            g.face = FaceIndex::nth(0);
+            if g.ch == ' ' {
+                g.space = SpaceKind::Free;
+            }
+        }
+    }
+    assert!(spread_gap_in(&cjk_sp, 1, GapSpreadMode::EastAsian));
+    assert!(!spread_gap_in(&cjk_sp, 4, GapSpreadMode::EastAsian));
+    let (_, g_cs, sp_cs) =
+        east_asian_gap_spread(&cjk_sp, u(10) + em12_lead + u(30), None, faces, |_| {
+            Length::ZERO
+        });
+    assert_eq!(
+        (
+            g_cs.before(&cjk_sp, 1, faces),
+            g_cs.before(&cjk_sp, 4, faces),
+            sp_cs,
+        ),
+        (em12_lead + u(10), Length::ZERO, Some(u(30)))
     );
 }
 

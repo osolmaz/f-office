@@ -7,13 +7,10 @@ use std::collections::{BTreeMap, HashSet, btree_map};
 
 use f_office_xml::Document;
 
-use crate::{Error, Package, Relationship, RelationshipsPart, XmlLimits, key};
-
-/// The name of the content types part (ECMA-376 Part 2, 10.1.2).
-const CONTENT_TYPES: &str = "[Content_Types].xml";
-
-/// The namespace of the content types part.
-const CONTENT_TYPES_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+use crate::{
+    CONTENT_TYPES_NAMESPACE, CONTENT_TYPES_PART, Error, Package, Relationship, RelationshipsPart,
+    XmlLimits, key,
+};
 
 /// The name of the package's relationships part, which names the main document.
 const PACKAGE_RELATIONSHIPS: &str = "_rels/.rels";
@@ -245,8 +242,10 @@ impl Package {
         &self,
         findings: &mut Vec<PackageFinding>,
     ) -> Result<Option<ContentTypes>, Error> {
-        let name = self.part_name(CONTENT_TYPES).unwrap_or(CONTENT_TYPES);
-        let Some(bytes) = self.read_part(CONTENT_TYPES)? else {
+        let name = self
+            .part_name(CONTENT_TYPES_PART)
+            .unwrap_or(CONTENT_TYPES_PART);
+        let Some(bytes) = self.read_part(CONTENT_TYPES_PART)? else {
             findings.push(PackageFinding::new(
                 name,
                 None,
@@ -271,7 +270,7 @@ impl Package {
 
     /// A finding for each part that has no content type in `types`.
     fn check_content_types(&self, types: &ContentTypes, findings: &mut Vec<PackageFinding>) {
-        let own = key(CONTENT_TYPES);
+        let own = key(CONTENT_TYPES_PART);
         let lacking = (self.parts.iter())
             .filter(|(part_key, part)| **part_key != own && types.of(&part.name).is_none());
         for (_, part) in lacking {
@@ -482,9 +481,9 @@ impl ContentTypes {
         let mut repeats = Vec::new();
         let (mut defaults, mut overrides) = (0_usize, 0_usize);
         for id in doc.child_elements(root) {
-            let (element, number) = if doc.is(id, CONTENT_TYPES_NS, "Default") {
+            let (element, number) = if doc.is(id, CONTENT_TYPES_NAMESPACE, "Default") {
                 ("Default", &mut defaults)
-            } else if doc.is(id, CONTENT_TYPES_NS, "Override") {
+            } else if doc.is(id, CONTENT_TYPES_NAMESPACE, "Override") {
                 ("Override", &mut overrides)
             } else {
                 continue;
@@ -522,14 +521,14 @@ impl ContentTypes {
 /// `Override` with its attributes.
 fn entry(doc: &Document, id: f_office_xml::NodeId) -> Option<ContentTypeEntry> {
     let content_type = doc.attribute(id, None, "ContentType")?.to_owned();
-    if doc.is(id, CONTENT_TYPES_NS, "Default") {
+    if doc.is(id, CONTENT_TYPES_NAMESPACE, "Default") {
         let extension = doc.attribute(id, None, "Extension")?;
         return Some(ContentTypeEntry::Default(
             extension.to_ascii_lowercase(),
             content_type,
         ));
     }
-    if doc.is(id, CONTENT_TYPES_NS, "Override") {
+    if doc.is(id, CONTENT_TYPES_NAMESPACE, "Override") {
         let part = doc.attribute(id, None, "PartName")?;
         return Some(ContentTypeEntry::Override(key(part), content_type));
     }

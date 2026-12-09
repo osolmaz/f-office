@@ -9,10 +9,10 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use f_office_opc::{Package, PartChange, Relationship};
-use f_office_xml::{Document, Limits as XmlLimits, NodeId};
+use f_office_xml::{Document, Limits as XmlLimits, NodeId, escaped};
 
 use super::PatchFault;
-use super::build::{content_after, escaped, prefix, wrap_empty};
+use super::build::{content_after, prefix, wrap_empty};
 use crate::body::ParagraphIds;
 use crate::configuration::NumberSeparators;
 use crate::fields_eval::{

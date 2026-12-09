@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use f_office_xml::{Document, NodeId};
+use f_office_xml::{Document, NodeId, escaped};
 
-use super::build::{escaped, prefix, run_text, start_tag_end};
+use super::build::{prefix, run_text, start_tag_end};
 use super::tree::Tree;
 use super::{Comment, PatchFault, Side, Splice};
 use crate::comments::CommentExEntry;

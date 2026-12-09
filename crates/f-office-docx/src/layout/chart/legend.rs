@@ -635,6 +635,10 @@ fn legend_series_outline(chart: &Columns, index: usize) -> Option<&ShapeLook> {
             ChartGroup::Bars {
                 stacking: BarStacking::Clustered,
                 ..
+            } | ChartGroup::Columns3D {
+                horizontal: true,
+                stacking: BarStacking::Clustered,
+                ..
             }
         );
     let outlines = match &chart.group {

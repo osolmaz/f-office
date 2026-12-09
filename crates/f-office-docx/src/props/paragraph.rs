@@ -475,6 +475,13 @@ pub struct ParaProps {
     pub indent_right: Option<Length>,
     /// First line indent; negative for a hanging indent.
     pub indent_first: Option<Length>,
+    /// Character-unit indents (`w:leftChars`/`w:startChars`, `w:rightChars`/`w:endChars`,
+    /// `w:firstLineChars`, `w:hangingChars`) that cascade independently of twip indents.
+    pub(crate) char_indents: CharIndents,
+    /// Pre-resolution CP 0 run properties (e.g. a leading tracked deletion `w:del`/`w:moveFrom`
+    /// or complex field boundary `w:fldChar begin` stripped during field resolution), preserved
+    /// so `w:firstLineChars` and `w:hangingChars` still resolve against CP 0.
+    pub(crate) first_cp_indent: Option<Box<CapturedIndentRun>>,
     /// Ignore spacing between paragraphs of the same style.
     pub contextual_spacing: Option<bool>,
     /// Whether the paragraph runs from right to left (`w:bidi`).
@@ -586,6 +593,11 @@ pub struct ParaProps {
     /// The direct properties before a tracked change of them (`w:pPrChange/w:pPr`), which
     /// number the paragraph in the original text.
     pub original: Option<Box<ParaProps>>,
+    /// The author and the date of the tracked change of the direct properties
+    /// (`w:pPrChange`).
+    pub(crate) original_by: Option<Box<crate::body::ChangeBy>>,
+    /// The tracked change of the paragraph mark's properties (`w:rPrChange` in `w:pPr/w:rPr`).
+    pub(crate) mark_format_change: Option<Box<crate::body::RunChange>>,
 }
 
 /// A tracked change of a paragraph mark.
@@ -716,6 +728,8 @@ impl ParaProps {
             indent_left: _,
             indent_right: _,
             indent_first: _,
+            char_indents: _,
+            first_cp_indent: _,
             contextual_spacing: _,
             bidi: _,
             snap_to_grid: _,
@@ -755,6 +769,8 @@ impl ParaProps {
             // The properties before a tracked change of them belong to the direct properties
             // that hold them, and the cascade does not overlay them.
             original: _,
+            original_by: _,
+            mark_format_change: _,
         } = other;
         overlay(&mut self.style, style.as_ref());
         self.apply_alignment(other);
@@ -800,10 +816,12 @@ impl ParaProps {
         if other.numbering == Some(ListRef::Removed) {
             self.indent_left = None;
             self.indent_first = None;
+            self.char_indents.clear_list_indents();
         }
         overlay(&mut self.indent_left, other.indent_left.as_ref());
         overlay(&mut self.indent_right, other.indent_right.as_ref());
         overlay(&mut self.indent_first, other.indent_first.as_ref());
+        self.char_indents.overlay(other.char_indents);
     }
 
     /// Overlays the on/off flag fields of `other` onto `self`.
@@ -926,6 +944,49 @@ impl ParaProps {
         }
     }
 
+    /// Resolves non-zero `<w:ind>` character-unit attributes against `normal_unit` (for
+    /// `leftChars`/`startChars` and `rightChars`/`endChars`) and `first_run_unit` (for
+    /// `firstLineChars` and `hangingChars`), overriding twip indents where non-zero.
+    ///
+    /// Whenever a hanging indent is active (from `hangingChars` or from twip `w:hanging`),
+    /// `leftChars` specifies line 1's left position (0 when `hangingChars` is active without a
+    /// non-zero `leftChars`, ignoring `w:left` twips) and continuation lines indent by the
+    /// hanging amount past line 1.
+    pub(crate) fn resolve_char_indents(&mut self, normal_unit: Length, first_run_unit: Length) {
+        let left_chars = self
+            .char_indents
+            .left
+            .filter(|&chars| chars != 0)
+            .map(|chars| chars_to_length(normal_unit, chars));
+        if let Some(chars) = self.char_indents.right.filter(|&chars| chars != 0) {
+            self.indent_right = Some(chars_to_length(normal_unit, chars));
+        }
+        match self.char_indents.first {
+            Some(FirstLineChars::Hanging(chars)) => {
+                let hanging = chars_to_length(first_run_unit, chars);
+                let line_one = left_chars.unwrap_or(Length::ZERO);
+                self.indent_left = Some(line_one + hanging);
+                self.indent_first = Length::ZERO.checked_sub(hanging);
+            }
+            Some(FirstLineChars::FirstLine(chars)) => {
+                if let Some(left) = left_chars {
+                    self.indent_left = Some(left);
+                }
+                self.indent_first = Some(chars_to_length(first_run_unit, chars));
+            }
+            Some(FirstLineChars::Clear) | None => {
+                if let Some(left) = left_chars {
+                    let hanging = self
+                        .indent_first
+                        .filter(|first| first.units() < 0)
+                        .and_then(|first| Length::ZERO.checked_sub(first))
+                        .unwrap_or(Length::ZERO);
+                    self.indent_left = Some(left + hanging);
+                }
+            }
+        }
+    }
+
     /// The on and off settings of the paragraph, each with its default where it is not set.
     /// After the cascade, these are the paragraph's settings; no other place applies their
     /// defaults.
@@ -1017,11 +1078,7 @@ impl ParaProps {
                 self.numbering_level = level.or(self.numbering_level);
             }
             "framePr" => self.frame = Some(Box::new(FramePr::read(reader, child))),
-            "pPrChange" => {
-                self.original = doc
-                    .child(child, W, "pPr")
-                    .map(|ppr| Box::new(Self::read(reader, ppr)));
-            }
+            "pPrChange" => self.read_change(reader, child),
             "contextualSpacing" => self.contextual_spacing = Some(off_also_for_none(doc, child)),
             "snapToGrid" => self.snap_to_grid = Some(off_also_for_none(doc, child)),
             "kinsoku" => self.kinsoku = Some(off_also_for_none(doc, child)),
@@ -1067,6 +1124,7 @@ impl ParaProps {
             }
             "rPr" => {
                 self.mark = RunProps::read(reader, child);
+                self.mark_format_change = crate::body::RunChange::read(reader, child, &self.mark);
                 self.mark_style = doc
                     .child(child, W, "rStyle")
                     .and_then(|s| doc.attribute(s, Some(W), "val"))
@@ -1084,6 +1142,16 @@ impl ParaProps {
             "sectPr" => self.internal.set_ends_section(),
             _ => {}
         }
+    }
+
+    /// Reads a tracked change of the direct properties (`w:pPrChange`): the properties before
+    /// it, its author and its date.
+    fn read_change(&mut self, reader: &mut PartReader, change: NodeId) {
+        let doc = reader.doc;
+        self.original = doc
+            .child(change, W, "pPr")
+            .map(|ppr| Box::new(Self::read(reader, ppr)));
+        self.original_by = Some(Box::new(crate::body::ChangeBy::read(doc, change)));
     }
 
     fn read_spacing(&mut self, reader: &mut PartReader, node: NodeId) {
@@ -1147,6 +1215,27 @@ impl ParaProps {
         }
         if let Some(hanging) = reader.twips(node, "hanging") {
             self.indent_first = Length::ZERO.checked_sub(hanging);
+        }
+        self.read_indent_chars(reader, node);
+    }
+
+    fn read_indent_chars(&mut self, reader: &mut PartReader, node: NodeId) {
+        if let Some(left) = reader
+            .number::<i32>(node, "startChars", numbers::ANY)
+            .or_else(|| reader.number::<i32>(node, "leftChars", numbers::ANY))
+        {
+            self.char_indents.left = Some(left);
+        }
+        if let Some(right) = reader
+            .number::<i32>(node, "endChars", numbers::ANY)
+            .or_else(|| reader.number::<i32>(node, "rightChars", numbers::ANY))
+        {
+            self.char_indents.right = Some(right);
+        }
+        let first = reader.number::<i32>(node, "firstLineChars", numbers::ANY);
+        let hanging = reader.number::<i32>(node, "hangingChars", numbers::ANY);
+        if let Some(kind) = first_line_chars_from(first, hanging) {
+            self.char_indents.first = Some(kind);
         }
     }
 }
@@ -1368,4 +1457,108 @@ fn lines_to_length(unit: Length, lines: i32) -> Length {
     let twips = (unit_twips * i128::from(lines.max(0))) / i128::from(PERCENT);
     let units = twips.saturating_mul(twip);
     Length::from_units(i64::try_from(units).unwrap_or(i64::MAX))
+}
+
+/// Run properties of a CP 0 run (such as a leading tracked deletion or complex field `begin`)
+/// captured before revision acceptance or field resolution strips the run from `Paragraph::runs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CapturedIndentRun {
+    /// Character style (`w:rStyle`) of the captured run, if any.
+    pub(crate) style: Option<String>,
+    /// Direct run properties (`w:rPr`) of the captured run.
+    pub(crate) props: RunProps,
+    /// Whether the captured run's CP 0 item includes `w:spacing` (`false` for `fSpec`).
+    pub(crate) include_spacing: bool,
+}
+
+/// Cascading `w:firstLineChars` / `w:hangingChars` indent in hundredths of a character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirstLineChars {
+    /// Explicit `0`, clearing any inherited character-unit first-line or hanging indent so twip
+    /// indents apply.
+    Clear,
+    /// Positive `w:firstLineChars` count in hundredths of a character.
+    FirstLine(i32),
+    /// Positive `w:hangingChars` count in hundredths of a character.
+    Hanging(i32),
+}
+
+/// Character-unit paragraph indents (`w:ind` `*Chars` attributes, ECMA-376 Part 1, 17.3.1.12)
+/// that cascade independently of twip indents and resolve once font metrics and section
+/// `w:docGrid` `w:charSpace` are known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CharIndents {
+    /// `w:leftChars` / `w:startChars` in hundredths of a character (signed; `Some(0)` clears).
+    pub(crate) left: Option<i32>,
+    /// `w:rightChars` / `w:endChars` in hundredths of a character (signed; `Some(0)` clears).
+    pub(crate) right: Option<i32>,
+    /// `w:firstLineChars` / `w:hangingChars` in hundredths of a character.
+    pub(crate) first: Option<FirstLineChars>,
+}
+
+impl CharIndents {
+    /// Whether no character-unit indent attribute is active (absent or explicitly cleared).
+    #[must_use]
+    pub(crate) const fn is_empty(self) -> bool {
+        let left_active = matches!(self.left, Some(v) if v != 0);
+        let right_active = matches!(self.right, Some(v) if v != 0);
+        let first_active = matches!(
+            self.first,
+            Some(FirstLineChars::FirstLine(_) | FirstLineChars::Hanging(_))
+        );
+        !left_active && !right_active && !first_active
+    }
+
+    /// Overlays `other` onto `self`: any attribute set in `other` (including `0`) wins.
+    const fn overlay(&mut self, other: Self) {
+        if other.left.is_some() {
+            self.left = other.left;
+        }
+        if other.right.is_some() {
+            self.right = other.right;
+        }
+        if other.first.is_some() {
+            self.first = other.first;
+        }
+    }
+
+    /// Resets inherited left and first-line character indents when `w:numId="0"` removes a list.
+    const fn clear_list_indents(&mut self) {
+        self.left = None;
+        self.first = None;
+    }
+
+    /// Clears any inherited first-line or hanging character indent (used for display equations).
+    pub(crate) const fn clear_first_line(&mut self) {
+        self.first = Some(FirstLineChars::Clear);
+    }
+}
+
+/// Combines `w:firstLineChars` and `w:hangingChars` from a single `<w:ind>` element. Word stores
+/// both in one signed character-unit field (`sprmPFChsFirstLine`), so a negative `firstLineChars`
+/// acts as a hanging indent (`Hanging(-f)`) and a negative `hangingChars` acts as a first-line
+/// indent (`FirstLine(-h)`). Non-zero `hangingChars` wins over `firstLineChars`, non-zero
+/// `firstLineChars` wins over `0`, and `0` on either clears inherited values.
+const fn first_line_chars_from(first: Option<i32>, hanging: Option<i32>) -> Option<FirstLineChars> {
+    match (first, hanging) {
+        (_, Some(h)) if h > 0 => Some(FirstLineChars::Hanging(h)),
+        (_, Some(h)) if h < 0 => Some(FirstLineChars::FirstLine(h.saturating_neg())),
+        (Some(f), _) if f > 0 => Some(FirstLineChars::FirstLine(f)),
+        (Some(f), _) if f < 0 => Some(FirstLineChars::Hanging(f.saturating_neg())),
+        (Some(_), _) | (_, Some(_)) => Some(FirstLineChars::Clear),
+        (None, None) => None,
+    }
+}
+
+/// Scales `unit` (the width of one character) by `chars` hundredths of a character using Word's
+/// 1/4096-character fixed-point intermediate (`CHAR_SPACE_STEPS`, truncated toward zero from
+/// hundredths), rounding the result to whole twips.
+fn chars_to_length(unit: Length, chars: i32) -> Length {
+    let steps = i128::from(params::CHAR_SPACE_STEPS);
+    let twip = i128::from(Length::UNITS_PER_TWIP);
+    let fixed_chars = (i128::from(chars) * steps) / i128::from(PERCENT);
+    let twips =
+        f_office_units::div_round_i128(i128::from(unit.units()) * fixed_chars, steps * twip);
+    let units = twips.saturating_mul(twip);
+    Length::from_units(i64::try_from(units).unwrap_or(if units < 0 { i64::MIN } else { i64::MAX }))
 }

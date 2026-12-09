@@ -25,7 +25,8 @@ pub struct StreamedBody {
     pub background: Option<Range<usize>>,
     /// Exact byte ranges of every direct child element of `<w:body>` in document order.
     pub children: Vec<Range<usize>>,
-    /// `true` when any tracked-change element was encountered inside the part.
+    /// `true` when an element of a tracked change, one of the `tracked` of
+    /// [`scan_body_children`], was encountered inside the part.
     pub has_revisions: bool,
     /// `true` when a comment marker, field instruction, or alternate-content block at body level
     /// requires cross-paragraph whole-document analysis.
@@ -38,7 +39,8 @@ pub struct StreamedBody {
 ///
 /// Any direct `<w:body>` child whose local name is in `body_wrappers` (such as `customXml`, `sdt`,
 /// or `AlternateContent`) sets [`StreamedBody::has_cross_block_features`] so callers can route the
-/// document to the tree reader.
+/// document to the tree reader. Any element of the part whose local name is in `tracked` (the
+/// elements of a tracked change) sets [`StreamedBody::has_revisions`].
 ///
 /// Returns `Ok(None)` when the document is not UTF-8 or does not match the standard
 /// `<w:document><w:body>...</w:body></w:document>` layout (callers fall back to [`crate::Document::parse_with_aliases`]).
@@ -51,6 +53,7 @@ pub fn scan_body_children(
     bytes: &[u8],
     w_namespaces: &[&str],
     body_wrappers: &[&str],
+    tracked: &[&str],
     limits: &Limits,
 ) -> Result<Option<StreamedBody>, Error> {
     u32::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
@@ -64,7 +67,7 @@ pub fn scan_body_children(
     };
     let mut reader = NsReader::from_reader(bytes);
     reader.config_mut().check_end_names = true;
-    let mut state = ScanState::new(w_namespaces, body_wrappers, limits, skipped);
+    let mut state = ScanState::new((w_namespaces, body_wrappers, tracked), limits, skipped);
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -109,6 +112,7 @@ enum ScanPhase {
 struct ScanState<'a> {
     w_namespaces: &'a [&'a str],
     body_wrappers: &'a [&'a str],
+    tracked: &'a [&'a str],
     limits: &'a Limits,
     skipped: usize,
     depth: usize,
@@ -126,14 +130,14 @@ struct ScanState<'a> {
 
 impl<'a> ScanState<'a> {
     fn new(
-        w_namespaces: &'a [&'a str],
-        body_wrappers: &'a [&'a str],
+        (w_namespaces, body_wrappers, tracked): (&'a [&'a str], &'a [&'a str], &'a [&'a str]),
         limits: &'a Limits,
         skipped: usize,
     ) -> Self {
         Self {
             w_namespaces,
             body_wrappers,
+            tracked,
             limits,
             skipped,
             depth: 0,
@@ -246,23 +250,7 @@ impl<'a> ScanState<'a> {
     }
 
     fn flag_features(&mut self, local: &str) {
-        if matches!(
-            local,
-            "del"
-                | "ins"
-                | "moveFrom"
-                | "moveTo"
-                | "pPrChange"
-                | "rPrChange"
-                | "tblPrChange"
-                | "trPrChange"
-                | "tcPrChange"
-                | "sectPrChange"
-                | "customXmlDelRangeStart"
-                | "customXmlInsRangeStart"
-                | "customXmlMoveFromRangeStart"
-                | "customXmlMoveToRangeStart"
-        ) {
+        if self.tracked.contains(&local) {
             self.has_revisions = true;
         } else if matches!(
             local,
@@ -361,14 +349,28 @@ mod tests {
 
     const WRAPPERS: [&str; 3] = ["customXml", "sdt", "AlternateContent"];
 
+    const TRACKED: [&str; 2] = ["ins", "cellDel"];
+
+    fn scan(xml: &str, tracked: &[&str]) -> StreamedBody {
+        scan_body_children(xml.as_bytes(), &[W], &WRAPPERS, tracked, &Limits::default())
+            .unwrap()
+            .unwrap()
+    }
+
     #[test]
     fn scans_body_children_with_exact_byte_spans_and_background() {
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}"><w:background w:color="FFEEAA"/><w:body><w:p><w:r><w:t>One</w:t></w:r></w:p><w:tbl/><w:sectPr/></w:body></w:document>"#
         );
-        let streamed = scan_body_children(xml.as_bytes(), &[W], &WRAPPERS, &Limits::default())
-            .unwrap()
-            .unwrap();
+        let streamed = scan_body_children(
+            xml.as_bytes(),
+            &[W],
+            &WRAPPERS,
+            &TRACKED,
+            &Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             (
                 streamed.has_revisions,
@@ -415,35 +417,55 @@ mod tests {
         let rev_xml = format!(
             r#"<w:document xmlns:w="{W}"><w:body><w:p><w:ins><w:r><w:t>hi</w:t></w:r></w:ins></w:p></w:body></w:document>"#
         );
-        let streamed = scan_body_children(rev_xml.as_bytes(), &[W], &WRAPPERS, &Limits::default())
-            .unwrap()
-            .unwrap();
-        assert!(streamed.has_revisions);
+        assert!(scan(&rev_xml, &TRACKED).has_revisions);
+        // Each element of the caller's list flags revisions, and no other.
+        let cell_xml = format!(
+            r#"<w:document xmlns:w="{W}"><w:body><w:tbl><w:tr><w:tc><w:tcPr><w:cellDel w:id="1" w:author="A"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#
+        );
+        assert!(scan(&cell_xml, &TRACKED).has_revisions);
+        assert!(!scan(&cell_xml, &["ins"]).has_revisions);
+        assert!(!scan(&rev_xml, &[]).has_revisions);
 
         let toc_xml = format!(
             r#"<w:document xmlns:w="{W}"><w:body><w:p><w:r><w:instrText>TOC</w:instrText></w:r></w:p></w:body></w:document>"#
         );
-        let streamed = scan_body_children(toc_xml.as_bytes(), &[W], &WRAPPERS, &Limits::default())
-            .unwrap()
-            .unwrap();
+        let streamed = scan_body_children(
+            toc_xml.as_bytes(),
+            &[W],
+            &WRAPPERS,
+            &TRACKED,
+            &Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert!(streamed.has_cross_block_features);
 
         let custom_xml = format!(
             r#"<w:document xmlns:w="{W}"><w:body><w:customXml><w:p><w:r><w:t>inside</w:t></w:r></w:p></w:customXml></w:body></w:document>"#
         );
-        let streamed =
-            scan_body_children(custom_xml.as_bytes(), &[W], &WRAPPERS, &Limits::default())
-                .unwrap()
-                .unwrap();
+        let streamed = scan_body_children(
+            custom_xml.as_bytes(),
+            &[W],
+            &WRAPPERS,
+            &TRACKED,
+            &Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert!(streamed.has_cross_block_features);
 
         let xml_space = format!(
             r#"<w:document xmlns:w="{W}" xml:space="preserve"><w:body><w:p><w:r><w:t> </w:t></w:r></w:p></w:body></w:document>"#
         );
-        let streamed =
-            scan_body_children(xml_space.as_bytes(), &[W], &WRAPPERS, &Limits::default())
-                .unwrap()
-                .unwrap();
+        let streamed = scan_body_children(
+            xml_space.as_bytes(),
+            &[W],
+            &WRAPPERS,
+            &TRACKED,
+            &Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert!(streamed.has_cross_block_features);
     }
 }

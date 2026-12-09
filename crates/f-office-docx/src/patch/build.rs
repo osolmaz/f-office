@@ -1,14 +1,14 @@
 //! The XML that the typed payloads write, made from the bytes of the elements next to it: a new
-//! paragraph, the places in an element where new XML goes, text and its escapes.
+//! paragraph, the places in an element where new XML goes, and its text.
 
 use std::ops::Range;
 
-use f_office_xml::{Document, Limits as XmlLimits, NodeId};
+use f_office_xml::{Document, Error as XmlError, Fragment, Limits as XmlLimits, NodeId, escaped};
 
 use super::PatchFault;
 use super::styles::Styles;
 use super::tree::Tree;
-use crate::ns::{MC, W};
+use crate::ns::{self, MC, W};
 
 /// The elements whose content is another story or an object, which the walks of a block's
 /// runs leave out.
@@ -186,9 +186,20 @@ pub(super) fn check_content(main: &Tree<'_>, node: NodeId, xml: &str) -> Result<
 /// Checks that `xml` parses with the namespaces in scope at `scope`.
 fn parses_in(main: &Tree<'_>, scope: Option<NodeId>, xml: &str) -> Result<(), PatchFault> {
     let scope = scope.map_or_else(Vec::new, |node| main.doc.namespaces_in_scope(node));
-    Document::parse_fragment(xml.as_bytes(), &scope, &XmlLimits::default())
+    fragment(xml, &scope, &XmlLimits::default())
         .map(drop)
         .map_err(PatchFault::NewXml)
+}
+
+/// Parses `xml` as content at which the namespace declarations `in_scope` are in scope, with
+/// each Strict namespace read as its Transitional twin, as the engine reads each part: Word
+/// reads the two spellings alike in a document of either form.
+pub(super) fn fragment(
+    xml: &str,
+    in_scope: &[(String, String)],
+    limits: &XmlLimits,
+) -> Result<Fragment, XmlError> {
+    Document::parse_fragment_with_aliases(xml.as_bytes(), in_scope, ns::STRICT_ALIASES, limits)
 }
 
 /// Whether `node` holds the reference of a footnote or an endnote.
@@ -288,20 +299,4 @@ pub(super) fn start_tag_end(bytes: &[u8], start: usize) -> usize {
         }
     }
     bytes.len()
-}
-
-/// `text` with the characters that XML text and attribute values reserve written as
-/// references.
-pub(super) fn escaped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }

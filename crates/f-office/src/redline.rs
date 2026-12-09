@@ -10,8 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 
+use f_office_docx::package_check::PackageCheck;
 use f_office_docx::{Options as DocxOptions, PreparedDocx};
-use f_office_opc::Package;
+use f_office_opc::{Package, PartChange, write_package};
 use f_office_xml::{Document as XmlDoc, NodeId};
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -25,6 +26,13 @@ use crate::edit::{
     Position, TrackChanges, Verb, apply,
 };
 use crate::{Address, AddressStep, Target, TextBlock, TextBlockKind, Warned, Warnings};
+
+mod accept;
+mod comments;
+mod controls;
+mod fields;
+mod import;
+mod markup;
 
 /// Maximum DP table cells (`len_a * len_b`) for exact LCS before falling back to linear pairing.
 const MAX_DP_CELLS: usize = 250_000;
@@ -60,10 +68,21 @@ const W_NON_TEXT_BOUNDARIES: [&str; 18] = [
 /// Generates a deterministic redlined DOCX transforming `original_docx` into `revised_docx`
 /// using OOXML tracked changes attributed to `track`.
 ///
+/// Like a comparison of two documents in Word, it reads each document as if every tracked
+/// change in it were accepted, writes each hyperlink that one of its changes touches as a
+/// HYPERLINK field, with the change marks in the field's result or around the whole field,
+/// holds the comments of both documents, each on its own text, and holds none of the original's
+/// content controls that pair with no content control of the revised document.
+///
 /// The returned package satisfies:
-/// - Accepting all revisions reproduces `revised_docx`'s body structure and text.
-/// - Rejecting all revisions restores `original_docx`'s body structure and text.
-/// - Identical body text emits zero revisions and returns `original_docx` unchanged.
+/// - Accepting all revisions reproduces `revised_docx`'s body structure and text, with its own
+///   tracked changes accepted.
+/// - Rejecting all revisions restores `original_docx`'s body structure and text, with its own
+///   tracked changes accepted.
+/// - Identical body text emits zero revisions and returns `original_docx` with its own tracked
+///   changes accepted, unchanged when it has none, with the comments of `revised_docx` added
+///   when it has some, and without its content controls that pair with none of
+///   `revised_docx`.
 ///
 /// # Errors
 ///
@@ -75,6 +94,62 @@ pub fn redline(
     track: &TrackChanges,
     limits: EditLimits,
 ) -> Result<Warned<Edited>, EditError> {
+    let original = accept::with_changes_accepted(original_docx, &limits)?;
+    let revised = accept::with_changes_accepted(revised_docx, &limits)?;
+    let original_comments = comments::take(&original, &limits)?;
+    let revised_comments = comments::take(&revised, &limits)?;
+    let revised_docx = &*revised_comments.docx;
+    let mut without_controls: Option<Vec<u8>> = None;
+    let edited = loop {
+        let original_docx = without_controls
+            .as_deref()
+            .unwrap_or(&original_comments.docx);
+        match compare(original_docx, revised_docx, track, &limits)? {
+            Compared::Edited(edited) => break edited,
+            Compared::WithoutControls(docx) => without_controls = Some(docx),
+            Compared::Unchanged => {
+                let unchanged = if revised_comments.has_anchors() || without_controls.is_some() {
+                    original_docx
+                } else {
+                    &original
+                };
+                break Warned::new(
+                    Edited {
+                        docx: unchanged.to_vec(),
+                        expected: None,
+                    },
+                    Warnings::new(),
+                );
+            }
+        }
+    };
+    comments::with_comments(edited, &original_comments, &revised_comments, &limits)
+}
+
+/// What a comparison of an original with a revised document gives.
+enum Compared {
+    /// The redline.
+    Edited(Warned<Edited>),
+    /// The original without its content controls that pair with none of the revised document,
+    /// to compare again.
+    WithoutControls(Vec<u8>),
+    /// No change: the redline is the original.
+    Unchanged,
+}
+
+/// The comparison of `original_docx` with `revised_docx`, neither of which holds a tracked
+/// change or a comment anchor.
+///
+/// # Errors
+///
+/// Returns [`EditError`] when either DOCX cannot be opened, or when the tracked operations
+/// cannot be applied.
+fn compare(
+    original_docx: &[u8],
+    revised_docx: &[u8],
+    track: &TrackChanges,
+    limits: &EditLimits,
+) -> Result<Compared, EditError> {
     let v1_pkg = Package::open(original_docx, &limits.package).map_err(package_error)?;
     let v2_pkg = Package::open(revised_docx, &limits.package).map_err(package_error)?;
 
@@ -84,10 +159,10 @@ pub fn redline(
     let v2_main_bytes = v2_pkg.part(&v2_main_name).unwrap_or_default().to_vec();
 
     let docx_opts = DocxOptions::default();
-    let v1_blocks = PreparedDocx::open(v1_pkg, &docx_opts)
+    let v1_blocks = PreparedDocx::open(v1_pkg.clone(), &docx_opts)
         .map_err(docx_as_edit_error)?
         .text_blocks();
-    let v2_blocks = PreparedDocx::open(v2_pkg, &docx_opts)
+    let v2_blocks = PreparedDocx::open(v2_pkg.clone(), &docx_opts)
         .map_err(docx_as_edit_error)?
         .text_blocks();
 
@@ -100,25 +175,63 @@ pub fn redline(
         v1: &v1_xml,
         v2: &v2_xml,
     };
-    let ops = compile_document_ops(&v1_items, &v2_items, docs);
-    if ops.is_empty() {
-        return Ok(Warned::new(
-            Edited {
-                docx: original_docx.to_vec(),
-                expected: None,
-            },
-            Warnings::new(),
-        ));
+    let changes = compile_document_ops(&v1_items, &v2_items, docs);
+    if !changes.dropped.is_empty() {
+        let without = v1_xml
+            .without_controls(&changes.dropped)
+            .map_err(|err| EditError {
+                edit: None,
+                fault: EditFault::Patch(PatchFault::PartNotXml(err)),
+            })?;
+        let change = PartChange::Replace {
+            name: &v1_main_name,
+            data: without.as_bytes(),
+        };
+        let package =
+            write_package(original_docx, &[change], &limits.package).map_err(|err| EditError {
+                edit: None,
+                fault: EditFault::Write(err),
+            })?;
+        return Ok(Compared::WithoutControls(package));
     }
-    let mut edit_opts = EditOptions::with_limits(limits);
-    edit_opts.track_changes = Some(track.clone());
-    apply(
+    let mut ops = changes.ops;
+    if ops.is_empty() {
+        return Ok(Compared::Unchanged);
+    }
+    let packages = import::Packages {
         original_docx,
+        original: &v1_pkg,
+        original_main: &v1_main_name,
+        revised: &v2_pkg,
+        revised_main: &v2_main_name,
+    };
+    let imported = import::relationships(&packages, &mut ops, &v1_xml.body_namespaces, limits)?;
+    if let Some(imported) = &imported {
+        let added = crate::edit::added_errors(
+            PackageCheck::of(Target::default()).map_err(|error| EditError {
+                edit: None,
+                fault: EditFault::Configuration(error),
+            })?,
+            (original_docx, imported),
+            &limits.package,
+        )?;
+        if !added.is_empty() {
+            return Err(EditError {
+                edit: None,
+                fault: EditFault::AddsErrors(added),
+            });
+        }
+    }
+    let mut edit_opts = EditOptions::with_limits(*limits);
+    edit_opts.track_changes = Some(track.clone());
+    let edited = apply(
+        imported.as_deref().unwrap_or(original_docx),
         &v1_blocks,
         &ops,
         Target::default(),
         &edit_opts,
-    )
+    )?;
+    fields::with_touched_hyperlinks_as_fields(edited, limits).map(Compared::Edited)
 }
 
 fn package_error(err: f_office_opc::Error) -> EditError {
@@ -185,6 +298,20 @@ impl<'a> MainXml<'a> {
         self.by_start.get(&span?.start).copied()
     }
 
+    /// The content controls of the paragraph `item`, or `None` when its text does not read
+    /// alike in the part ([`controls::Controls::of`]).
+    fn controls(&self, item: &ParaItem) -> Option<controls::Controls> {
+        controls::Controls::of(&self.doc, self.node_for(item.source.as_ref())?, &item.text)
+    }
+
+    /// The part without the content controls `dropped`, their content kept
+    /// ([`controls::unwrapped`]).
+    fn without_controls(&self, dropped: &[NodeId]) -> Result<String, f_office_xml::Error> {
+        let xml = std::str::from_utf8(self.bytes)
+            .map_err(|err| f_office_xml::Error::Syntax(err.to_string()))?;
+        controls::unwrapped(&self.doc, xml, dropped, &self.body_namespaces)
+    }
+
     /// Slices the element at `span` from `self.bytes` verbatim, injecting only namespace
     /// declarations that `self`'s ancestors declare and `target_ns` lacks.
     fn copy_element_for(
@@ -194,7 +321,7 @@ impl<'a> MainXml<'a> {
     ) -> Option<String> {
         let raw = self.slice(span)?;
         let node = self.node_for(span)?;
-        Some(attach_missing_namespaces(&self.doc, node, raw, target_ns))
+        attach_missing_namespaces(&self.doc, node, raw, target_ns)
     }
 
     /// Copies every non-`w:pPr` child element of the paragraph at `span` from `self.bytes`.
@@ -212,7 +339,9 @@ impl<'a> MainXml<'a> {
             if let Ok(child_span) = self.doc.span(child)
                 && let Some(raw) = self.slice(Some(&child_span))
             {
-                out.push_str(&attach_missing_namespaces(&self.doc, child, raw, target_ns));
+                out.push_str(&attach_missing_namespaces(
+                    &self.doc, child, raw, target_ns,
+                )?);
             }
         }
         (!out.is_empty()).then_some(out)
@@ -268,36 +397,24 @@ fn is_non_text_boundary_node(doc: &XmlDoc, node: NodeId) -> bool {
         .any(|local| doc.is(node, W_NS, local))
 }
 
+/// The markup `raw` of the element `node`, with a declaration at the end of its start tag of
+/// each namespace in scope at it that a prefix of it or of an element inside it names, that it
+/// does not declare itself and that `target_ns` lacks; none when `doc` gives no place of its
+/// start tag in `raw`.
 fn attach_missing_namespaces(
     doc: &XmlDoc,
     node: NodeId,
     raw: &str,
     target_ns: &[(String, String)],
-) -> String {
+) -> Option<String> {
     let used = collect_used_prefixes(doc, node);
-    if used.is_empty() {
-        return raw.to_owned();
+    let missing: Vec<(String, String)> = (markup::undeclared(doc, node, target_ns).into_iter())
+        .filter(|(prefix, _)| used.contains(prefix.as_str()))
+        .collect();
+    if missing.is_empty() {
+        return Some(raw.to_owned());
     }
-    let scope = doc.namespaces_in_scope(node);
-    let mut decls = String::new();
-    for (prefix, uri) in scope {
-        if prefix.is_empty()
-            || !used.contains(prefix.as_str())
-            || target_ns.iter().any(|(tp, tu)| tp == &prefix && tu == &uri)
-            || has_xmlns_decl(raw, &prefix)
-        {
-            continue;
-        }
-        decls.push_str(" xmlns:");
-        decls.push_str(&prefix);
-        decls.push_str("=\"");
-        decls.push_str(&uri);
-        decls.push('"');
-    }
-    if decls.is_empty() {
-        return raw.to_owned();
-    }
-    insert_start_tag_attrs(raw, &decls)
+    markup::rewritten(doc, node, raw, &[], &missing)
 }
 
 fn collect_used_prefixes(doc: &XmlDoc, root: NodeId) -> HashSet<String> {
@@ -319,42 +436,6 @@ fn collect_used_prefixes(doc: &XmlDoc, root: NodeId) -> HashSet<String> {
         stack.extend(doc.child_elements(node));
     }
     used
-}
-
-fn has_xmlns_decl(raw: &str, prefix: &str) -> bool {
-    let Some(end) = start_tag_close_offset(raw) else {
-        return false;
-    };
-    let head = raw.get(..end).unwrap_or_default();
-    let needle = format!("xmlns:{prefix}=");
-    head.contains(&needle)
-}
-
-fn insert_start_tag_attrs(raw: &str, attrs: &str) -> String {
-    let Some(close) = start_tag_close_offset(raw) else {
-        return raw.to_owned();
-    };
-    let split = if raw.as_bytes().get(close.saturating_sub(1)) == Some(&b'/') {
-        close - 1
-    } else {
-        close
-    };
-    let before = raw.get(..split).unwrap_or_default();
-    let after = raw.get(split..).unwrap_or_default();
-    format!("{before}{attrs}{after}")
-}
-
-fn start_tag_close_offset(raw: &str) -> Option<usize> {
-    let mut quote = None;
-    for (idx, &b) in raw.as_bytes().iter().enumerate() {
-        match (quote, b) {
-            (None, b'"' | b'\'') => quote = Some(b),
-            (Some(q), _) if b == q => quote = None,
-            (None, b'>') => return Some(idx),
-            _ => {}
-        }
-    }
-    None
 }
 
 /// One paragraph in a body or table cell.
@@ -508,12 +589,25 @@ fn attach_cell_block(
     }
 }
 
-/// Compiles all tracked-change operations transforming `v1` into `v2`.
-fn compile_document_ops(v1: &[TopItem], v2: &[TopItem], docs: DiffDocs<'_>) -> Vec<Operation> {
+/// What a redline changes in the original.
+#[derive(Default)]
+struct Changes {
+    /// The tracked-change operations.
+    ops: Vec<Operation>,
+    /// The `w:sdt` elements of the original's main part whose content controls pair with none
+    /// of the revised document: the original goes without them, their content kept, before
+    /// the comparison.
+    dropped: Vec<NodeId>,
+}
+
+/// Compiles all tracked-change operations transforming `v1` into `v2`, and the original's
+/// content controls that pair with none of `v2`. Items of the same text compare too, for their
+/// content controls.
+fn compile_document_ops(v1: &[TopItem], v2: &[TopItem], docs: DiffDocs<'_>) -> Changes {
     let k1: Vec<String> = v1.iter().map(TopItem::key).collect();
     let k2: Vec<String> = v2.iter().map(TopItem::key).collect();
     let anchors = align_sequences(&k1, &k2);
-    let mut ops = Vec::new();
+    let mut changes = Changes::default();
     let mut i = 0;
     let mut j = 0;
     for (ai, aj) in anchors
@@ -521,12 +615,15 @@ fn compile_document_ops(v1: &[TopItem], v2: &[TopItem], docs: DiffDocs<'_>) -> V
         .chain(std::iter::once((v1.len(), v2.len())))
     {
         if i < ai || j < aj {
-            compile_top_gap(v1, v2, (i..ai, j..aj), docs, &mut ops);
+            compile_top_gap(v1, v2, (i..ai, j..aj), docs, &mut changes);
+        }
+        if let (Some(a), Some(b)) = (v1.get(ai), v2.get(aj)) {
+            compile_matched_top(a, b, docs, &mut changes);
         }
         i = ai.saturating_add(1);
         j = aj.saturating_add(1);
     }
-    ops
+    changes
 }
 
 fn compile_top_gap(
@@ -534,7 +631,7 @@ fn compile_top_gap(
     v2: &[TopItem],
     (r1, r2): (Range<usize>, Range<usize>),
     docs: DiffDocs<'_>,
-    ops: &mut Vec<Operation>,
+    changes: &mut Changes,
 ) {
     let s1 = v1.get(r1.clone()).unwrap_or_default();
     let s2 = v2.get(r2.clone()).unwrap_or_default();
@@ -558,9 +655,9 @@ fn compile_top_gap(
     {
         let del_range = (r1.start + p1)..(r1.start + m1);
         let ins_slice = s2.get(p2..m2).unwrap_or_default();
-        emit_unmatched_top(v1, del_range, ins_slice, docs, ops);
+        emit_unmatched_top(v1, del_range, ins_slice, docs, &mut changes.ops);
         if let (Some(a), Some(b)) = (s1.get(m1), s2.get(m2)) {
-            compile_matched_top(a, b, docs, ops);
+            compile_matched_top(a, b, docs, changes);
         }
         p1 = m1.saturating_add(1);
         p2 = m2.saturating_add(1);
@@ -626,30 +723,26 @@ fn push_remove_top(item: &TopItem, v1: &MainXml<'_>, ops: &mut Vec<Operation>) {
     }
 }
 
-fn compile_matched_top(a: &TopItem, b: &TopItem, docs: DiffDocs<'_>, ops: &mut Vec<Operation>) {
+fn compile_matched_top(a: &TopItem, b: &TopItem, docs: DiffDocs<'_>, changes: &mut Changes) {
     match (a, b) {
         (TopItem::Paragraph(p1), TopItem::Paragraph(p2)) => {
-            compile_paragraph_diff(p1, p2, docs, ops);
+            compile_paragraph_diff(p1, p2, docs, changes);
         }
         (TopItem::Table { rows: r1, .. }, TopItem::Table { rows: r2, .. }) => {
-            compile_table_diff(r1, r2, docs, ops);
+            compile_table_diff(r1, r2, docs, changes);
         }
         _ => {}
     }
 }
 
-fn compile_table_diff(
-    r1: &[RowItem],
-    r2: &[RowItem],
-    docs: DiffDocs<'_>,
-    ops: &mut Vec<Operation>,
-) {
+fn compile_table_diff(r1: &[RowItem], r2: &[RowItem], docs: DiffDocs<'_>, changes: &mut Changes) {
     let common = r1.len().min(r2.len());
     for idx in 0..common {
         if let (Some(row1), Some(row2)) = (r1.get(idx), r2.get(idx)) {
-            compile_row_cells_diff(row1, row2, docs, ops);
+            compile_row_cells_diff(row1, row2, docs, changes);
         }
     }
+    let ops = &mut changes.ops;
     for row in r1.get(common..).unwrap_or_default() {
         if let Some(expect) = docs.v1.slice(row.source.as_ref()) {
             let mut op = Operation::new(Verb::Remove);
@@ -679,7 +772,7 @@ fn compile_row_cells_diff(
     row1: &RowItem,
     row2: &RowItem,
     docs: DiffDocs<'_>,
-    ops: &mut Vec<Operation>,
+    changes: &mut Changes,
 ) {
     let cols = row1.cells.len().min(row2.cells.len());
     for c in 0..cols {
@@ -689,9 +782,10 @@ fn compile_row_cells_diff(
         let common_p = c1.len().min(c2.len());
         for p in 0..common_p {
             if let (Some(p1), Some(p2)) = (c1.get(p), c2.get(p)) {
-                compile_paragraph_diff(p1, p2, docs, ops);
+                compile_paragraph_diff(p1, p2, docs, changes);
             }
         }
+        let ops = &mut changes.ops;
         for p1 in c1.get(common_p..).unwrap_or_default() {
             if let Some(expect) = docs.v1.slice(p1.source.as_ref()) {
                 let mut op = Operation::new(Verb::Remove);
@@ -720,36 +814,128 @@ fn compile_row_cells_diff(
 
 /// Compiles minimal word-level tracked text edits within a single modified paragraph, or copies
 /// the revised paragraph's XML directly when non-plain-text structure or paragraph styling would
-/// be lost by a text-only diff.
-fn compile_paragraph_diff(
-    p1: &ParaItem,
-    p2: &ParaItem,
-    docs: DiffDocs<'_>,
-    ops: &mut Vec<Operation>,
-) {
-    if p1.text == p2.text {
+/// be lost by a text-only diff. A paragraph that holds a content control in either document
+/// compares by its content controls ([`compile_controlled_paragraph`]), also when its text stays.
+fn compile_paragraph_diff(p1: &ParaItem, p2: &ParaItem, docs: DiffDocs<'_>, changes: &mut Changes) {
+    let has_boundary = docs.v1.has_non_text_boundary(p1.source.as_ref())
+        || docs.v2.has_non_text_boundary(p2.source.as_ref());
+    let controls = (!has_boundary && !p1.text.is_empty())
+        .then(|| docs.v1.controls(p1).zip(docs.v2.controls(p2)))
+        .flatten()
+        .filter(|(old, new)| !old.is_empty() || !new.is_empty());
+    if p1.text == p2.text && controls.is_none() {
         return;
     }
     if p1.text.is_empty() {
-        compile_empty_old_para(p1, p2, docs, ops);
+        compile_empty_old_para(p1, p2, docs, &mut changes.ops);
         return;
     }
-    let has_boundary = docs.v1.has_non_text_boundary(p1.source.as_ref())
-        || docs.v2.has_non_text_boundary(p2.source.as_ref());
     if has_boundary {
-        push_replace_para_xml(p1, p2, docs, ops);
+        push_replace_para_xml(p1, p2, docs, &mut changes.ops);
+        return;
+    }
+    if let Some((old, new)) = controls {
+        compile_controlled_paragraph(p1, p2, (&old, &new), docs, changes);
         return;
     }
     if p2.text.is_empty() {
         let mut op = Operation::new(Verb::Remove);
         op.at = Some(At::Address(p1.address.clone()));
         op.text = Some(p1.text.clone());
-        ops.push(op);
+        changes.ops.push(op);
         return;
     }
     let hunks = word_diff_hunks(&p1.text, &p2.text);
-    for hunk in make_hunks_unique(&p1.text, &hunks) {
-        ops.push(hunk_to_op(&p1.address, &p1.text, &hunk));
+    let whole = vec![0..p1.text.len(); hunks.len()];
+    push_hunk_ops(p1, p2, &hunks, &whole, docs, &mut changes.ops);
+}
+
+/// Compiles the changes of a paragraph that holds a content control in the original or in the
+/// revised document, read as `old` and `new`. The original's content controls that pair with
+/// none of the revised paragraph's go ([`Changes::dropped`]), and the paragraph compares again
+/// without them. Otherwise the text inside each pair of content controls, and the text between
+/// them, compares apart, so that each change stands on its side of each edge; a paragraph whose
+/// text stays has no change.
+fn compile_controlled_paragraph(
+    p1: &ParaItem,
+    p2: &ParaItem,
+    (old, new): (&controls::Controls, &controls::Controls),
+    docs: DiffDocs<'_>,
+    changes: &mut Changes,
+) {
+    let whole = word_diff_hunks(&p1.text, &p2.text);
+    let pairs = controls::pairs(old, new, |at, end| mapped(&whole, at, end));
+    let dropped = old.unpaired(&pairs);
+    if !dropped.is_empty() {
+        changes.dropped.extend(dropped);
+        return;
+    }
+    if p1.text == p2.text {
+        return;
+    }
+    let Some(segments) = controls::segments(old, new, &pairs) else {
+        push_replace_para_xml(p1, p2, docs, &mut changes.ops);
+        return;
+    };
+    let mut hunks = Vec::new();
+    let mut within = Vec::new();
+    for (in_old, in_new) in segments {
+        let (Some(old_text), Some(new_text)) = (p1.text.get(in_old.clone()), p2.text.get(in_new))
+        else {
+            continue;
+        };
+        for hunk in word_diff_hunks(old_text, new_text) {
+            hunks.push(Hunk {
+                old_range: (hunk.old_range.start + in_old.start)
+                    ..(hunk.old_range.end + in_old.start),
+                new_text: hunk.new_text,
+            });
+            within.push(in_old.clone());
+        }
+    }
+    push_hunk_ops(p1, p2, &hunks, &within, docs, &mut changes.ops);
+}
+
+/// The place of the revised text that the place `at` of the original text comes to under
+/// `hunks`, which go from the original text to the revised text in order. A place inside a
+/// hunk comes to the hunk's start, or to its end when it ends a range (`end`).
+fn mapped(hunks: &[Hunk], at: usize, end: bool) -> usize {
+    let mut shift = 0isize;
+    for hunk in hunks {
+        let start = hunk.old_range.start.saturating_add_signed(shift);
+        if at <= hunk.old_range.start {
+            break;
+        }
+        if at < hunk.old_range.end {
+            return if end {
+                start + hunk.new_text.len()
+            } else {
+                start
+            };
+        }
+        shift += hunk.new_text.len().cast_signed() - hunk.old_range.len().cast_signed();
+    }
+    at.saturating_add_signed(shift)
+}
+
+/// Pushes the operations of `hunks`, each with the range of the original text in `within` that
+/// it may grow in to be found once, or the revised paragraph's XML in place of the original
+/// paragraph's when one cannot.
+fn push_hunk_ops(
+    p1: &ParaItem,
+    p2: &ParaItem,
+    hunks: &[Hunk],
+    within: &[Range<usize>],
+    docs: DiffDocs<'_>,
+    ops: &mut Vec<Operation>,
+) {
+    match make_hunks_unique(&p1.text, hunks, within) {
+        Some(unique) => {
+            for hunk in unique {
+                ops.push(hunk_to_op(&p1.address, &p1.text, &hunk));
+            }
+        }
+        None => push_replace_para_xml(p1, p2, docs, ops),
     }
 }
 
@@ -880,55 +1066,73 @@ fn word_diff_hunks(old: &str, new: &str) -> Vec<Hunk> {
     hunks
 }
 
-/// Expands every hunk's `old_range` using surrounding characters from `old` until each hunk's
-/// anchor substring is non-empty and occurs exactly once in `old`, merging overlapping hunks
-/// cleanly from the original disjoint `raw` hunks so `new_text` is always exact.
-fn make_hunks_unique(old: &str, raw: &[Hunk]) -> Vec<Hunk> {
+/// A group of hunks whose ranges, grown to be found once in the original text, meet: its range,
+/// the indices of its hunks, and the range of the original text that it may grow in.
+struct Group {
+    range: Range<usize>,
+    hunks: Range<usize>,
+    within: Range<usize>,
+}
+
+/// Expands every hunk's `old_range` using surrounding characters from `old`, inside the range of
+/// `within` at the same index, until each hunk's anchor substring is non-empty and occurs exactly
+/// once in `old`, merging overlapping hunks of the same `within` range cleanly from the original
+/// disjoint `raw` hunks so `new_text` is always exact. `None` when a hunk cannot grow to occur
+/// once inside its range.
+fn make_hunks_unique(old: &str, raw: &[Hunk], within: &[Range<usize>]) -> Option<Vec<Hunk>> {
     let boundaries: Vec<usize> = old
         .char_indices()
         .map(|(i, _)| i)
         .chain(std::iter::once(old.len()))
         .collect();
-    let mut groups: Vec<(Range<usize>, Range<usize>)> = raw
-        .iter()
-        .enumerate()
-        .map(|(idx, hunk)| {
-            (
-                expand_range_unique(old, &boundaries, hunk.old_range.clone()),
-                idx..(idx + 1),
-            )
+    let mut groups = (raw.iter().zip(within).enumerate())
+        .map(|(idx, (hunk, within))| {
+            Some(Group {
+                range: expand_range_unique(old, &boundaries, hunk.old_range.clone(), within)?,
+                hunks: idx..(idx + 1),
+                within: within.clone(),
+            })
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     loop {
-        let merged = merge_overlapping_groups(old, &boundaries, &groups);
+        let merged = merge_overlapping_groups(old, &boundaries, groups.as_slice())?;
         if merged.len() == groups.len() {
             break;
         }
         groups = merged;
     }
-    groups
-        .into_iter()
-        .map(|(range, raw_indices)| Hunk {
-            new_text: build_group_replacement(
-                old,
-                &range,
-                raw.get(raw_indices).unwrap_or_default(),
-            ),
-            old_range: range,
-        })
-        .collect()
+    Some(
+        groups
+            .into_iter()
+            .map(|group| Hunk {
+                new_text: build_group_replacement(
+                    old,
+                    &group.range,
+                    raw.get(group.hunks).unwrap_or_default(),
+                ),
+                old_range: group.range,
+            })
+            .collect(),
+    )
 }
 
-fn expand_range_unique(old: &str, boundaries: &[usize], mut range: Range<usize>) -> Range<usize> {
+/// `range` grown by characters of `old` on both sides, inside `within`, until it is not empty
+/// and occurs once in `old`; `None` when it reaches the edges of `within` first.
+fn expand_range_unique(
+    old: &str,
+    boundaries: &[usize],
+    mut range: Range<usize>,
+    within: &Range<usize>,
+) -> Option<Range<usize>> {
     loop {
         let needle = old.get(range.clone()).unwrap_or_default();
         if !needle.is_empty() && count_occurrences(old, needle) == 1 {
-            return range;
+            return Some(range);
         }
-        let left = prev_boundary(boundaries, range.start);
-        let right = next_boundary(boundaries, range.end);
+        let left = prev_boundary(boundaries, range.start).filter(|&l| l >= within.start);
+        let right = next_boundary(boundaries, range.end).filter(|&r| r <= within.end);
         if left.is_none() && right.is_none() {
-            return 0..old.len();
+            return None;
         }
         if let Some(l) = left {
             range.start = l;
@@ -942,21 +1146,26 @@ fn expand_range_unique(old: &str, boundaries: &[usize], mut range: Range<usize>)
 fn merge_overlapping_groups(
     old: &str,
     boundaries: &[usize],
-    groups: &[(Range<usize>, Range<usize>)],
-) -> Vec<(Range<usize>, Range<usize>)> {
-    let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::with_capacity(groups.len());
-    for (range, raw_indices) in groups {
-        if let Some((last_range, last_raw)) = out.last_mut()
-            && range.start <= last_range.end
+    groups: &[Group],
+) -> Option<Vec<Group>> {
+    let mut out: Vec<Group> = Vec::with_capacity(groups.len());
+    for group in groups {
+        if let Some(last) = out.last_mut()
+            && last.within == group.within
+            && group.range.start <= last.range.end
         {
-            let combined = last_range.start..last_range.end.max(range.end);
-            *last_range = expand_range_unique(old, boundaries, combined);
-            last_raw.end = raw_indices.end;
+            let combined = last.range.start..last.range.end.max(group.range.end);
+            last.range = expand_range_unique(old, boundaries, combined, &last.within)?;
+            last.hunks.end = group.hunks.end;
             continue;
         }
-        out.push((range.clone(), raw_indices.clone()));
+        out.push(Group {
+            range: group.range.clone(),
+            hunks: group.hunks.clone(),
+            within: group.within.clone(),
+        });
     }
-    out
+    Some(out)
 }
 
 fn build_group_replacement(old: &str, range: &Range<usize>, raw_hunks: &[Hunk]) -> String {
@@ -1007,15 +1216,29 @@ fn hunk_to_op(address: &Address, old: &str, hunk: &Hunk) -> Operation {
     replace_text_op(address, needle, replacement)
 }
 
-/// Trims identical leading/trailing characters from `(needle, replacement)` whenever the
-/// resulting `needle` remains non-empty and unique in `old`, avoiding redundant deletions and
-/// re-insertions of unchanged boundary spaces.
+/// Trims the identical leading and trailing text of `(needle, replacement)` up to word edges
+/// whenever the resulting `needle` remains non-empty and unique in `old`: unchanged spaces and
+/// punctuation at the edges stay outside the change, and, as in Word's comparison by words, a
+/// change never takes part of a word.
 fn trim_common_edges<'a>(old: &str, needle: &'a str, replacement: &'a str) -> (&'a str, &'a str) {
-    let prefix = common_prefix_len(needle, replacement);
-    let suffix = common_suffix_len(
+    let mut prefix = common_prefix_len(needle, replacement);
+    while prefix > 0 && !(at_word_edge(needle, prefix) && at_word_edge(replacement, prefix)) {
+        prefix -= needle[..prefix]
+            .chars()
+            .next_back()
+            .map_or(prefix, char::len_utf8);
+    }
+    let mut suffix = common_suffix_len(
         needle.get(prefix..).unwrap_or_default(),
         replacement.get(prefix..).unwrap_or_default(),
     );
+    while suffix > 0
+        && !(at_word_edge(needle, needle.len() - suffix)
+            && at_word_edge(replacement, replacement.len() - suffix))
+    {
+        let first = needle[needle.len() - suffix..].chars().next();
+        suffix -= first.map_or(suffix, char::len_utf8);
+    }
     let trimmed_needle = needle
         .get(prefix..needle.len().saturating_sub(suffix))
         .unwrap_or(needle);
@@ -1027,6 +1250,15 @@ fn trim_common_edges<'a>(old: &str, needle: &'a str, replacement: &'a str) -> (&
     } else {
         (needle, replacement)
     }
+}
+
+/// Whether the byte offset `at` of `text` is not inside a word: the characters on its two
+/// sides are not both word characters of [`tokenize`].
+fn at_word_edge(text: &str, at: usize) -> bool {
+    let before = text.get(..at).and_then(|head| head.chars().next_back());
+    let after = text.get(at..).and_then(|tail| tail.chars().next());
+    !matches!((before, after), (Some(left), Some(right))
+        if char_token_kind(left) == 0 && char_token_kind(right) == 0)
 }
 
 fn common_prefix_len(a: &str, b: &str) -> usize {

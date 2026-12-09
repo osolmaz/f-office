@@ -73,6 +73,7 @@ pub(crate) fn run_serve(
 ) -> Result<(), Failure> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(crate::WORK_STACK)
         .build()
         .map_err(|err| {
             Failure::new(

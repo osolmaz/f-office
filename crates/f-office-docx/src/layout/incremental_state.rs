@@ -265,6 +265,7 @@ impl<'a> Layout<'a> {
         state: LayoutState,
     ) -> Self {
         Self {
+            resolved_reuse: None,
             context,
             stories,
             styles: context.styles,
@@ -565,7 +566,7 @@ impl<'a> Layout<'a> {
                 let more = goes_on(table, next);
                 match cursor.joined_table.as_mut() {
                     Some(whole) => whole.rows.extend(table.rows.iter().cloned()),
-                    None if more => cursor.joined_table = Some(table.clone()),
+                    None if more => cursor.joined_table = Some(Table::clone(table)),
                     None => self.table(table, rest),
                 }
                 if let Some(whole) = cursor.joined_table.take_if(|_| !more) {

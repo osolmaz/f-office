@@ -89,6 +89,7 @@ impl Layout<'_> {
             (x - before, x + total + after),
             (no_side_room, pinned.as_ref().map(|u| u.y)),
         );
+        let top = self.kept_on_page(&mut shape, (top, flow), place, outer.cell.is_some());
         let outer_table_prev = std::mem::replace(&mut self.table_prev_style, table_prev);
         let (start_page, end_top, bottom, broke, start_part_bottom) =
             self.placed_rows(&mut shape, (top, flow), outer, place);
@@ -166,6 +167,31 @@ impl Layout<'_> {
             raw = raw.max(ct);
         }
         self.clear_overlapping_table_wraps(raw, span, no_side_room)
+    }
+
+    /// The top of a floating table of the body placed from the page or the margin at an offset
+    /// down, which puts it at `top`, where its rows break across pages: on a target that keeps
+    /// on the page the part of the table that its page holds when its rows are laid out from
+    /// `flow`, its place in the flow and the current place, no lower than where that part ends
+    /// at the page's bottom edge. Other tables keep `top`.
+    fn kept_on_page(
+        &mut self,
+        shape: &mut Shape,
+        (top, flow): (Length, Length),
+        place: TablePlacement,
+        in_cell: bool,
+    ) -> Length {
+        let placed =
+            matches!(place.vertical, Anchor::Page | Anchor::Margin) && place.y_align.is_none();
+        let in_body = !in_cell && self.story.is_none() && self.fragment.is_none();
+        let quirks = self.context.quirks;
+        if !placed || !in_body || decisions::floating_breaks(&quirks, || ()).is_none() {
+            return top;
+        }
+        decisions::floating_break_top(&quirks, top, || {
+            let (page_height, _, _) = self.vertical_page_margins();
+            page_height - (self.first_part_bottom(shape) - flow)
+        })
     }
 
     /// Records the wrap box of a floating table (or advances below a broken full-width table),

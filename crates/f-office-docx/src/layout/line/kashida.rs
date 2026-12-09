@@ -10,7 +10,8 @@
 //! order ends at the letter before the letter joint, each next one a tatweel's advance further, and the
 //! last starts by the overlap before the end of the letter after the letter joint. The overlap is what
 //! the tatweel's advance on the device exceeds its advance at the device's size without hinting,
-//! rounded up to whole dots.
+//! rounded up to whole dots. Each of these tatweels is marked as a kashida's, and the text of the
+//! line writes it as a space.
 //!
 //! From compatibility mode 15, the line's letter joints after a seen, sheen, sad or dad take a
 //! kashida each instead, all of the same width: the line's room on the device shared among
@@ -31,7 +32,7 @@ use crate::lines::joints::{final_joints, letter_joints, seen_joints};
 use crate::lines::{Line, Piece, Placed, is_space};
 use crate::params;
 use crate::props::{Alignment, ParaProps};
-use crate::text::{FaceIndex, Glyph};
+use crate::text::{FaceIndex, Glyph, GlyphSource};
 
 /// One kashida of a line: the index of the piece after which its tatweels go, their face, and
 /// its width.
@@ -363,6 +364,7 @@ impl Layout<'_> {
                     own
                 };
                 let mut glyph = self.shaper.tatweel(kashida.face, Some(advance))?;
+                glyph.source = GlyphSource::Kashida;
                 if let Some(left) = left {
                     glyph.direction = left.direction;
                     glyph.side = left.side;

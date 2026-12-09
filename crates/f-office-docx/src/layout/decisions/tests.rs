@@ -1,9 +1,9 @@
 //! The layout's target decisions on the variants of their quirks.
 
 use super::{
-    ChartUnits, SliceStroke, chart_unit_label, chart_units, end_space_fit, inline_picture_cut,
-    kept_end_spaces, play_emf, property_date, shrinks_marks_of_every_line, single_underline,
-    slice_stroke, top_band_rows, vml_metafile_shift,
+    ChartUnits, SliceStroke, TableRules, area_share, chart_unit_label, chart_units, end_space_fit,
+    inline_picture_cut, kept_end_spaces, play_emf, property_date, share_size,
+    shrinks_marks_of_every_line, single_underline, slice_stroke, top_band_rows, vml_metafile_shift,
 };
 use crate::chart::{
     BarStacking, ChartGroup, Columns, Decimal, DisplayUnits, LineJoin, Series, SeriesFill,
@@ -15,9 +15,9 @@ use crate::lines::EndSpaceFit;
 use crate::mode::{CompatibilityMode, ModeRules};
 use crate::profile::Profile;
 use crate::quirks::{
-    CellTopBand, ChartDisplayUnits, ChartSliceOutline, ChartUnitLabel, EastAsianUnderline,
-    EmfFrameSpan, InlinePictureClip, MarkShrinkBefore15, PropertyDateZone, RightToLeftEndSpace,
-    VmlPictureRoom,
+    AreaShare, CellTopBand, ChartDisplayUnits, ChartSliceOutline, ChartUnitLabel,
+    EastAsianUnderline, EmfFrameSpan, InlinePictureClip, MarkShrinkBefore15, PercentCellRounding,
+    PropertyDateZone, RightToLeftEndSpace, ShareSize, VmlPictureRoom,
 };
 use f_office_drawingml::shape::{CompoundLine, Geometry, ShapeLook};
 use f_office_drawingml::theme::ShapeTheme;
@@ -421,4 +421,57 @@ fn plays_plain_drawingml_emf_with_inclusive_span_only_under_rule() {
     let drawn_vml = play_emf(&span_inc, true, &emf, frame).unwrap().value;
     assert_eq!(drawn_vml, drawn_frame);
     assert_ne!(drawn_drawingml, drawn_frame);
+}
+
+#[test]
+fn cuts_a_share_of_an_area_toward_zero_to_whole_tenths_only_where_the_target_does() {
+    let base = Profile::base();
+    let tenths = base.with_variant(AreaShare::WholeTenths).quirks();
+    assert_eq!(area_share(&tenths, 12_628), 12_600);
+    assert_eq!(area_share(&tenths, -10_257), -10_200);
+    assert_eq!(area_share(&tenths, 45_500), 45_500);
+    let written = base.with_variant(AreaShare::AsWritten).quirks();
+    assert_eq!(area_share(&written, 12_628), 12_628);
+    assert_eq!(area_share(&written, -10_257), -10_257);
+}
+
+#[test]
+fn puts_a_size_from_a_share_on_the_nearest_whole_twip_only_where_the_target_does() {
+    let twips = |hundredths: i64| Length::from_units(hundredths * Length::UNITS_PER_TWIP / 100);
+    let base = Profile::base();
+    let nearest = base.with_variant(ShareSize::NearestTwip).quirks();
+    assert_eq!(share_size(&nearest, twips(130_968)), twips(131_000));
+    assert_eq!(share_size(&nearest, twips(128_520)), twips(128_500));
+    let exact = base.with_variant(ShareSize::Exact).quirks();
+    assert_eq!(share_size(&exact, twips(130_968)), twips(130_968));
+}
+
+#[test]
+fn spreads_the_rounding_residual_of_percent_cells_from_the_first_column_where_the_target_does() {
+    let base = Profile::base();
+    let each = TableRules::of(&base.with_variant(PercentCellRounding::EachCell).quirks());
+    let spread = TableRules::of(
+        &base
+            .with_variant(PercentCellRounding::SpreadFromFirst)
+            .quirks(),
+    );
+    // 16 %, 16 % and 7 % of 10,221 twips: 1,635.36, 1,635.36 and 715.47, 3,986.19 in all.
+    let sixteens = [800, 800, 350];
+    assert_eq!(
+        each.percent_twips(10_221, &sixteens, 5000),
+        [1635, 1635, 715]
+    );
+    assert_eq!(
+        spread.percent_twips(10_221, &sixteens, 5000),
+        [1636, 1635, 715]
+    );
+    // Four quarters of 9,002 twips, 2,250.5 each: rounded alone they ask for two twips more.
+    let quarters = [1250; 4];
+    assert_eq!(each.percent_twips(9002, &quarters, 5000), [2251; 4]);
+    assert_eq!(
+        spread.percent_twips(9002, &quarters, 5000),
+        [2250, 2250, 2251, 2251]
+    );
+    assert_eq!(spread.percent_twips(9004, &quarters, 5000), [2251; 4]);
+    assert_eq!(spread.percent_twips(9004, &[], 5000), Vec::<i64>::new());
 }

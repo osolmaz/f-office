@@ -5,7 +5,9 @@
 
 use std::fmt::{self, Write as _};
 
-use f_office_opc::WriteError;
+use f_office_opc::{
+    CONTENT_TYPES_NAMESPACE, CONTENT_TYPES_PART, RELATIONSHIPS_NAMESPACE, WriteError,
+};
 use f_office_units::Length;
 
 use crate::ns::{A, PIC, R, W, WP};
@@ -15,12 +17,6 @@ const FONT: &str = "Arial";
 
 /// The XML declaration that starts each XML part.
 const DECLARATION: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
-
-/// The namespace of the content types part (ECMA-376 Part 2, 10.1.2.2).
-const CONTENT_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
-
-/// The namespace of a relationships part (ECMA-376 Part 2, 9.3).
-const PACKAGE_RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 
 /// The start of the content type of each WordprocessingML part, before its kind.
 const WORD_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml";
@@ -188,7 +184,7 @@ impl BlankDocument {
             r#"{DECLARATION}<w:document xmlns:w="{W}" xmlns:r="{R}" xmlns:wp="{WP}" xmlns:a="{A}" xmlns:pic="{PIC}"><w:body><w:p/>{section}</w:body></w:document>"#
         );
         let mut parts = vec![
-            ("[Content_Types].xml", content_types()),
+            (CONTENT_TYPES_PART, content_types()),
             (
                 "_rels/.rels",
                 relationships(&[("rId1", "officeDocument", DOCUMENT)]),
@@ -221,7 +217,7 @@ fn content_types() -> String {
         );
     }
     format!(
-        r#"{DECLARATION}<Types xmlns="{CONTENT_TYPES}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{overrides}</Types>"#
+        r#"{DECLARATION}<Types xmlns="{CONTENT_TYPES_NAMESPACE}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>{overrides}</Types>"#
     )
 }
 
@@ -236,7 +232,7 @@ fn relationships(relationships: &[(&str, &str, &str)]) -> String {
         );
     }
     format!(
-        r#"{DECLARATION}<Relationships xmlns="{PACKAGE_RELATIONSHIPS}">{elements}</Relationships>"#
+        r#"{DECLARATION}<Relationships xmlns="{RELATIONSHIPS_NAMESPACE}">{elements}</Relationships>"#
     )
 }
 

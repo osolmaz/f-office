@@ -253,22 +253,55 @@ impl BidiLanguageClass {
 pub enum BidiScript {
     /// Hebrew (`he`).
     Hebrew,
-    /// Every other language, such as Arabic (`ar-SA`) and Persian (`fa-IR`).
+    /// A language written in the Arabic script, such as Arabic (`ar-SA`), Persian (`fa-IR`) and
+    /// Central Atlas Tamazight in the Arabic script (`tzm-Arab-MA`).
+    Arabic,
+    /// Every other language.
     Other,
 }
 
 impl BidiScript {
-    /// The script of a language tag such as `he-IL`.
+    /// The script of a language tag such as `he-IL`: Hebrew for the language `he`; else by the
+    /// tag's script subtag (BCP 47, four letters, such as `Arab`) where it has one, and by the
+    /// language's own script where it has none.
     #[must_use]
     pub fn of(lang: &str) -> Self {
-        let primary = lang.split('-').next().unwrap_or_default();
+        let mut subtags = lang.split('-');
+        let primary = subtags.next().unwrap_or_default();
+        let script = subtags.find(|tag| {
+            tag.len() == crate::params::SCRIPT_SUBTAG_LETTERS
+                && tag.bytes().all(|b| b.is_ascii_alphabetic())
+        });
+        let arabic = match script {
+            Some(script) => script.eq_ignore_ascii_case(ARABIC_SCRIPT),
+            None => matches!(
+                ThemeBidiScript::of(lang),
+                Some(ThemeBidiScript::Complex(ARABIC_SCRIPT, _))
+            ),
+        };
         if primary.eq_ignore_ascii_case("he") {
             Self::Hebrew
+        } else if arabic {
+            Self::Arabic
         } else {
             Self::Other
         }
     }
+
+    /// The bit of the code page of the script in the code pages of a font signature (`w:csb0`):
+    /// 1255 for Hebrew and 1256 for Arabic; `None` for the other languages.
+    #[must_use]
+    pub(crate) fn code_page_bit(self) -> Option<u32> {
+        match self {
+            Self::Hebrew => Some(crate::params::HEBREW_CODE_PAGE_BIT),
+            Self::Arabic => Some(crate::params::ARABIC_CODE_PAGE_BIT),
+            Self::Other => None,
+        }
+    }
 }
+
+/// The ISO 15924 tag of the Arabic script.
+const ARABIC_SCRIPT: &str = "Arab";
 
 /// What `Theme::bidi_family` falls back to when the theme names neither `a:font` for the
 /// settings' complex script nor a non-empty `a:cs` typeface.
@@ -307,7 +340,7 @@ impl ThemeBidiScript {
             .to_ascii_lowercase();
         let resolved = match primary.as_str() {
             "ar" | "fa" | "ur" | "ps" | "ku" | "sd" | "prs" | "ckb" => {
-                Self::Complex("Arab", BidiFallback::None)
+                Self::Complex(ARABIC_SCRIPT, BidiFallback::None)
             }
             "he" | "yi" => Self::Complex("Hebr", BidiFallback::None),
             "hi" | "mr" | "ne" | "sa" | "kok" => {
@@ -619,8 +652,9 @@ pub struct TextReflection {
 pub enum OutlineColor {
     /// Red, green and blue (`w14:srgbClr`).
     Rgb([u8; 3]),
-    /// A color of the theme (`w14:schemeClr`).
-    Scheme,
+    /// A color of the theme (`w14:schemeClr`), with its modifiers, in the colors of the
+    /// document's theme; `None` when the theme or F-Office's reading of colors does not give it.
+    Scheme(Option<[u8; 3]>),
 }
 
 /// One step into a part of an equation that Word sets apart from its base.
@@ -1203,6 +1237,43 @@ impl RunProps {
             .unwrap_or(crate::params::DEFAULT_FONT_SIZE)
     }
 
+    /// The unscaled font size of this run for `<w:ind>` `*Chars` attributes (using `w:szCs` when
+    /// complex-script formatting is active via `w:rtl` or `w:cs`).
+    #[must_use]
+    pub(crate) fn char_indent_font_size(&self) -> Length {
+        if self.uses_complex_formatting() {
+            let half_points = self
+                .size_cs
+                .filter(|&size| size > 0)
+                .unwrap_or_else(|| self.drawn_half_points());
+            return Length::from_units(half_points * (Length::UNITS_PER_POINT / 2));
+        }
+        self.exact_size.unwrap_or_else(|| {
+            Length::from_units(self.drawn_half_points() * (Length::UNITS_PER_POINT / 2))
+        })
+    }
+
+    /// The width of one character unit for `<w:ind>` `*Chars` attributes:
+    /// `face_width + spacing_factor * w:spacing + char_space`, clamped at zero.
+    /// `include_spacing` is false for special character-stream objects (`fSpec`) at CP 0, and
+    /// `double_spacing` is true under `w:balanceSingleByteDoubleByteWidth`.
+    #[must_use]
+    pub(crate) fn char_indent_unit(
+        &self,
+        face_width: Length,
+        char_space: Length,
+        include_spacing: bool,
+        double_spacing: bool,
+    ) -> Length {
+        let spacing = if include_spacing {
+            let raw = self.spacing.unwrap_or(Length::ZERO);
+            if double_spacing { raw * 2 } else { raw }
+        } else {
+            Length::ZERO
+        };
+        (face_width + spacing + char_space).max(Length::ZERO)
+    }
+
     /// Whether all characters take complex script formatting, independently of direction.
     #[must_use]
     pub fn uses_complex_formatting(&self) -> bool {
@@ -1443,6 +1514,14 @@ impl RunProps {
             ..other.clone()
         };
         *self == measured_alike
+    }
+
+    /// The bit of the code page of the script of the run's bidi language, its own or the document
+    /// defaults', in the code pages of a font signature (`w:csb0`); `None` for a run that names
+    /// none and for a language of another script ([`BidiScript::code_page_bit`]).
+    #[must_use]
+    pub(crate) fn bidi_code_page_bit(&self) -> Option<u32> {
+        self.bidi_script.and_then(BidiScript::code_page_bit)
     }
 
     /// Whether the run's bidi language, its own or the document defaults', is Hebrew. A run
@@ -1978,7 +2057,8 @@ fn text_reflection(reader: &mut PartReader, node: NodeId) -> TextReflection {
 }
 
 /// Reads a `w14:textOutline`. A gradient (`w14:gradFill`) is not read, and a solid color that is
-/// not opaque is read as opaque ([`outline_fill_replaced`]).
+/// not opaque is read as opaque ([`outline_fill_replaced`]). A color of the theme keeps its color
+/// in the document's theme with its modifiers, which the target may draw or not.
 fn text_outline(reader: &mut PartReader, node: NodeId) -> Option<TextOutline> {
     let doc = reader.doc;
     if doc.child(node, W14, "noFill").is_some() {
@@ -1995,7 +2075,15 @@ fn text_outline(reader: &mut PartReader, node: NodeId) -> Option<TextOutline> {
         }
     } else {
         doc.child(fill, W14, "schemeClr")?;
-        OutlineColor::Scheme
+        let theme = f_office_drawingml::color::DrawColor::read_in(
+            doc,
+            fill,
+            f_office_drawingml::color::ColorNames::Word2010,
+            reader.drawing_warnings(),
+        )
+        .and_then(|color| color.resolve(reader.scheme()))
+        .map(|(rgb, _)| [rgb.r, rgb.g, rgb.b]);
+        OutlineColor::Scheme(theme)
     };
     // The width is an `ST_LineWidth` in EMU, read as DrawingML reads it.
     let width = reader

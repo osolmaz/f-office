@@ -8,6 +8,14 @@ skill generation (`foffice skill`), MCP configuration (`foffice mcp`), the
 `@f-office/*` JavaScript/React packages, the `f-office` Rust crate, the document
 verification loop, and Fidelity Check reporting guardrails.
 
+## Benchmarking or evaluating F-Office
+
+Read [`BENCHMARKING.md`](BENCHMARKING.md) before writing a benchmark adapter or
+comparing F-Office output against Microsoft Word. Word for Windows, Word for Mac,
+and Word for the web lay out documents differently; F-Office targets Word for
+Windows (`word-win`) and requires matching fonts and markup settings (`--fonts`,
+`--markup`) for valid fidelity comparisons.
+
 ## Contributing to this repository
 
 Before opening a pull request in `osolmaz/f-office`:

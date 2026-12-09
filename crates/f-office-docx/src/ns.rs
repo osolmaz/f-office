@@ -95,11 +95,20 @@ pub const REL_EXTENDED_PROPERTIES: &str = "/extended-properties";
 /// Strict WordprocessingML namespace URI (ECMA-376 Part 1 Strict).
 pub const W_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
 
-/// The Strict namespaces of ECMA-376 and the Transitional namespaces that this crate reads
-/// them as. Both spellings define the same elements and attributes.
+/// The Strict namespaces of ECMA-376 Part 1 that a WordprocessingML package can hold, and the
+/// Transitional namespaces that this crate reads them as. Both spellings define the same
+/// elements and attributes, and Word reads them alike in a document of either form.
 pub const STRICT_ALIASES: &[(&str, &str)] = &[
     ("http://purl.oclc.org/ooxml/drawingml/diagram", DGM),
     ("http://purl.oclc.org/ooxml/drawingml/chart", C),
+    (
+        "http://purl.oclc.org/ooxml/drawingml/chartDrawing",
+        "http://schemas.openxmlformats.org/drawingml/2006/chartDrawing",
+    ),
+    (
+        "http://purl.oclc.org/ooxml/drawingml/lockedCanvas",
+        "http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas",
+    ),
     (W_STRICT, W),
     ("http://purl.oclc.org/ooxml/drawingml/main", A),
     ("http://purl.oclc.org/ooxml/drawingml/picture", PIC),
@@ -108,6 +117,30 @@ pub const STRICT_ALIASES: &[(&str, &str)] = &[
     (
         "http://purl.oclc.org/ooxml/officeDocument/extendedProperties",
         EXTENDED_PROPERTIES,
+    ),
+    (
+        "http://purl.oclc.org/ooxml/officeDocument/customProperties",
+        CUSTOM_PROPERTIES,
+    ),
+    (
+        "http://purl.oclc.org/ooxml/officeDocument/docPropsVTypes",
+        VT,
+    ),
+    (
+        "http://purl.oclc.org/ooxml/officeDocument/customXml",
+        "http://schemas.openxmlformats.org/officeDocument/2006/customXml",
+    ),
+    (
+        "http://purl.oclc.org/ooxml/officeDocument/sharedTypes",
+        "http://schemas.openxmlformats.org/officeDocument/2006/sharedTypes",
+    ),
+    (
+        "http://purl.oclc.org/ooxml/officeDocument/bibliography",
+        "http://schemas.openxmlformats.org/officeDocument/2006/bibliography",
+    ),
+    (
+        "http://purl.oclc.org/ooxml/schemaLibrary/main",
+        "http://schemas.openxmlformats.org/schemaLibrary/2006/main",
     ),
     (
         "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
@@ -133,6 +166,10 @@ pub const REL_FOOTNOTES: &str = "/footnotes";
 
 /// Relationship type of the comments part.
 pub const REL_COMMENTS: &str = "/comments";
+
+/// Relationship type of the people part, which names the authors of the document's tracked
+/// changes and comments.
+pub const REL_PEOPLE: &str = "/people";
 
 /// Relationship type of the part that links replies to their comments.
 pub const REL_COMMENTS_EXTENDED: &str = "/commentsExtended";

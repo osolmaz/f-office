@@ -63,16 +63,17 @@ impl JsRenderer {
         self.0.add_art_pictures(data).map_err(|error| js(&error))
     }
 
-    /// Loads a `hyph-utf8` `.tex` hyphenation pattern blob on demand for the language named by
-    /// BCP-47 `tag` (such as `"it"`, `"nl"`, `"ru"`), returning `true` if newly loaded or `false`
-    /// if already available.
+    /// Loads a `hyph-utf8` `.tex` hyphenation pattern blob into the renderer for the language
+    /// named by BCP-47 `tag` (such as `"it"`, `"nl"`, `"ru"`), returning `true` if newly loaded or
+    /// `false` if the renderer already has that language. Documents that the renderer opens
+    /// later hyphenate that language; one already open keeps its layout.
     ///
     /// # Errors
     ///
     /// Throws when `tag` is unsupported or `patterns_tex` is too large or contains no patterns.
     #[wasm_bindgen(js_name = loadHyphenationLanguage)]
     pub fn load_hyphenation_language(
-        &self,
+        &mut self,
         tag: &str,
         patterns_tex: &str,
     ) -> Result<bool, JsError> {

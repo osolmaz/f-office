@@ -17,6 +17,10 @@ reporting.
 - Ask the user only for choices you cannot infer: whether they want CLI, MCP,
   browser/React integration, or Rust crate usage; whether custom fonts are
   required; and explicit confirmation before uploading any file externally.
+- If you are benchmarking or evaluating F-Office against Microsoft Word, read
+  [`BENCHMARKING.md`](BENCHMARKING.md) first: match the Word for Windows target,
+  supply matching Windows/Office fonts (`--fonts`), and align `--markup` with the
+  reference PDFs.
 
 ## First pass
 
@@ -90,7 +94,7 @@ callback.
 
 ### Rust library
 
-Add `f-office = "0.4"` to `Cargo.toml` and pass font files (or open fonts from
+Add `f-office = "0.6"` to `Cargo.toml` and pass font files (or open fonts from
 Compatifont) into `f_office::FontDatabase`.
 
 ## Working with DOCX files (verification loop)

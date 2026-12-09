@@ -18,18 +18,19 @@ use crate::{Error, parts};
 /// Extracts and decodes all valid embedded fonts referenced by `word/fontTable.xml` into a
 /// standalone [`FontDb`] tagged with [`f_office_fonts::FaceOrigin::Embedded`].
 ///
-/// Returns `Ok(None)` when the document declares no embedded fonts or none of them decode cleanly.
+/// Returns `Ok(None)` when the package has no font table part, the document declares no
+/// embedded fonts or none of them decode cleanly.
 /// Missing, external, malformed, or unreadable embedded font parts emit [`Warning::PartSkipped`]
 /// without aborting document open.
 pub(crate) fn load(
     package: &Package,
-    font_table_part: &str,
-    refs: &[EmbeddedFontRef],
+    (font_table_part, refs): (Option<String>, &[EmbeddedFontRef]),
     warnings: &mut Warnings,
 ) -> Result<Option<FontDb>, Error> {
-    if refs.is_empty() {
+    let Some(font_table_part) = font_table_part.filter(|_| !refs.is_empty()) else {
         return Ok(None);
-    }
+    };
+    let font_table_part = font_table_part.as_str();
     let relationships = parts::relationships(package, font_table_part, warnings)?;
     let mut db = FontDb::new();
     let mut seen_targets = HashSet::new();
@@ -236,9 +237,13 @@ mod tests {
             },
         ];
         let mut warnings = Warnings::new();
-        let db = load(&package, "word/fontTable.xml", &refs, &mut warnings)
-            .unwrap()
-            .expect("valid odttf should load");
+        let db = load(
+            &package,
+            (Some("word/fontTable.xml".to_owned()), &refs),
+            &mut warnings,
+        )
+        .unwrap()
+        .expect("valid odttf should load");
         let id = db
             .query(&FamilyName::from_static("Carlito"), false, false)
             .expect("Carlito should be indexed");

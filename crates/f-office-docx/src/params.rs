@@ -105,6 +105,15 @@ pub const ALIGNED_TAB_PAST_END_MODE: CompatibilityMode = CompatibilityMode::Mode
 /// - status: measured
 pub const LEFT_STOP_PAST_END_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
+/// How far from the column edge a line runs on, before compatibility mode
+/// `LEFT_STOP_PAST_END_MODE` and in a document that names no mode, after a tab to a stop past the
+/// line's end, where the target's quirk `TabPastEndBefore15` says so: 22 inches. A word that
+/// would end past it starts the next line; a left indent does not move it.
+///
+/// - unit: twips from the column edge
+/// - status: measured
+pub const PAST_END_LINE_LIMIT: Length = twips(31_680);
+
 /// The compatibility mode of Word 2013, from which default tab stops at negative horizontal
 /// offsets (`from < 0`, e.g. under a negative left or first-line indent) compute `(from / step) *
 /// step` truncated toward zero without adding one step, so exact negative multiples yield zero
@@ -1613,6 +1622,15 @@ pub const WRITER_SPACING_SHARE: (i64, i64) = (20, 23);
 /// - status: measured
 pub const STRETCH_BY_WIDTH: (i64, i64) = (1, 2);
 
+/// Denominator of the Phase-2.5 gap-only threshold that each non-space, non-`autoSpace` East
+/// Asian gap takes in mode 15+ after stretched spaces reach `STRETCH_BY_WIDTH` and `autoSpace`
+/// doubles, before stretched spaces and `autoSpace` resume expanding equally in Phase 3: `1/64` of
+/// the preceding glyph's nominal em (`Face::line_size`).
+///
+/// - unit: denominator of the preceding glyph's em
+/// - status: measured
+pub const EAST_ASIAN_GAP_LEAD_DENOMINATOR: i64 = 64;
+
 /// The band within which a step's excess over its width lies from the first step's excess
 /// when the writer of `WriterSpacing::FirstStep` counts it as sharing that excess: less than a
 /// hundredth of a point, whatever the size, and not a share of the em.
@@ -2013,12 +2031,33 @@ pub const HEBREW_CODE_PAGE_BIT: u32 = 5;
 /// - status: specified
 pub const ARABIC_CODE_PAGE_BIT: u32 = 6;
 
+/// The bit of the code page 1252, Latin 1, in the `w:csb0` field of a font table entry's font
+/// signature.
+///
+/// - unit: bit number
+/// - status: specified
+pub const LATIN_CODE_PAGE_BIT: u32 = 0;
+
+/// The length of the script subtag of a language tag (BCP 47, RFC 5646 section 2.2.3), such as
+/// `Arab` in `tzm-Arab-MA`, by which the script of a bidi language (`w:lang w:bidi`) is read.
+///
+/// - unit: letters
+/// - status: specified
+pub const SCRIPT_SUBTAG_LETTERS: usize = 4;
+
 /// The PANOSE family kind of Latin text faces, the first digit of a face's PANOSE number in the
 /// OpenType `OS/2` table, by which the target's table of substitute faces counts a face as sans.
 ///
 /// - unit: PANOSE digit
 /// - status: specified
 pub const PANOSE_LATIN_TEXT: u8 = 2;
+
+/// The first PANOSE serif style that names a style (cove), the second digit of a Latin text
+/// face's PANOSE number: 0 means any style and 1 no fit, so a face with either names none.
+///
+/// - unit: PANOSE digit
+/// - status: specified
+pub const PANOSE_FIRST_SERIF_STYLE: u8 = 2;
 
 /// The first PANOSE serif style of a face without serifs (normal sans serif), the second digit of
 /// a Latin text face's PANOSE number.
@@ -2835,6 +2874,80 @@ pub const BALLOON_TOP: i64 = 9;
 /// - status: fitted
 pub const BALLOON_BOTTOM: i64 = 14;
 
+/// Where the gray markup area starts right of the text column, on the page, where the
+/// balloons have round corners: 7.11 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const ROUND_MARKUP_GRAY_START: Length = point_parts(711, PERCENT);
+
+/// Where the middle of a round balloon's line starts right of the text column, on the page:
+/// 30.87 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const ROUND_BALLOON_LEFT: Length = point_parts(3_087, PERCENT);
+
+/// The width of a round balloon between the middles of its sides' lines, on the page:
+/// 232.93 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const ROUND_BALLOON_WIDTH: Length = point_parts(23_293, PERCENT);
+
+/// The radius of a round balloon's corners at the middle of its line, on the page: 3.00 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const ROUND_BALLOON_RADIUS: Length = point_parts(300, PERCENT);
+
+/// The steps of an inch that hold the width of a round balloon's line on the paper: the line
+/// is a whole number of them wide, the nearest to its width on the page times the scale.
+///
+/// - unit: steps per inch
+/// - status: measured
+pub const ROUND_BALLOON_LINE_STEPS_PER_INCH: i64 = 3_000;
+
+/// The width of a round balloon's line on the page, in steps of 1/3000 in: 0.48 pt.
+///
+/// - unit: steps of 1/3000 in
+/// - status: measured
+pub const ROUND_BALLOON_LINE: i64 = 20;
+
+/// The distance between the middles of the lines of two round balloons, one below the other,
+/// when the lower one's anchor lies above the upper one's bottom, on the page: 1.20 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const ROUND_BALLOON_GAP: Length = point_parts(120, PERCENT);
+
+/// Where a round balloon's connector leaves its left edge below the middle of its top line, on
+/// the page: 6.00 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CONNECTOR_DROP: Length = point_parts(600, PERCENT);
+
+/// Where a round balloon's connector turns from its slant to the anchor line, right of the
+/// text column, on the page: 4.47 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CONNECTOR_ELBOW: Length = point_parts(447, PERCENT);
+
+/// The side of each square of a round balloon's dotted connector, on the paper: 0.14 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CONNECTOR_DOT: Length = point_parts(14, PERCENT);
+
+/// The distance from one square of a round balloon's dotted connector to the next, on the
+/// paper: 0.28 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CONNECTOR_STEP: Length = point_parts(28, PERCENT);
+
 /// The extra offset of the page from the top of the paper.
 ///
 /// - unit: tenths of a device dot
@@ -2865,6 +2978,17 @@ pub const MARKUP_GRAY: [u8; 3] = [242, 242, 242];
 /// - status: fitted
 pub const BALLOON_FILL: [u8; 3] = [213, 237, 255];
 
+/// The colors that the words of a tracked change of formatting's balloon name by a name; the
+/// words give any other color as a custom color by its red, green and blue.
+///
+/// - unit: red, green and blue, with the name
+/// - status: measured
+pub const FORMAT_WORD_COLORS: [([u8; 3], &str); 3] = [
+    ([0xFF, 0x00, 0x00], "Red"),
+    ([0x00, 0x00, 0xFF], "Blue"),
+    ([0xFF, 0xFF, 0x00], "Yellow"),
+];
+
 /// The outline of a balloon.
 ///
 /// - unit: red, green and blue
@@ -2885,6 +3009,13 @@ pub const DEFAULT_PAGE_SIZE: (Length, Length) = (twips(12_240), twips(15_840));
 /// - unit: twips
 /// - status: measured
 pub const A4_PAGE_SIZE: (Length, Length) = (twips(11_906), twips(16_838));
+
+/// The smallest page width and height that the target prints, where the quirk `SmallPageSides`
+/// says so: 0.1 inch. A side below it, also a side of 0, is printed and laid out at this side.
+///
+/// - unit: twips
+/// - status: measured
+pub const SMALLEST_PAGE_SIDE: Length = twips(144);
 
 /// Each page margin when a section gives none: one inch.
 ///
@@ -2976,6 +3107,71 @@ pub const AUTHOR_COLORS: [[u8; 3]; 5] = [
     [0, 120, 212],
 ];
 
+/// The colors of a document's authors where the target numbers them in the order in which it
+/// meets them: the author numbered n draws its tracked changes, the lines of its balloons and
+/// its deleted cells in the color n, from the first again after the last.
+///
+/// - unit: red, green and blue
+/// - status: measured
+pub const ORDERED_AUTHOR_COLORS: [[u8; 3]; 20] = [
+    [209, 52, 56],
+    [0, 120, 212],
+    [92, 46, 145],
+    [73, 130, 5],
+    [204, 53, 149],
+    [113, 96, 232],
+    [3, 131, 135],
+    [109, 87, 0],
+    [207, 15, 31],
+    [78, 106, 237],
+    [177, 70, 194],
+    [57, 65, 70],
+    [11, 106, 11],
+    [202, 80, 16],
+    [117, 11, 28],
+    [93, 90, 88],
+    [136, 23, 152],
+    [105, 121, 126],
+    [0, 91, 112],
+    [142, 86, 46],
+];
+
+/// The fills of the balloons of a document's authors, and of the highlights of the words that
+/// their comments mark, in the order of [`ORDERED_AUTHOR_COLORS`]: each lies within one step of
+/// each byte of its color with the hue and the saturation kept and a lightness of 0.9167.
+///
+/// - unit: red, green and blue
+/// - status: measured
+pub const ORDERED_AUTHOR_FILLS: [[u8; 3]; 20] = [
+    [248, 220, 221],
+    [213, 237, 255],
+    [234, 223, 244],
+    [236, 253, 215],
+    [247, 221, 237],
+    [222, 218, 250],
+    [214, 253, 254],
+    [255, 247, 213],
+    [252, 216, 219],
+    [217, 223, 251],
+    [242, 223, 244],
+    [232, 235, 236],
+    [217, 251, 217],
+    [252, 228, 216],
+    [252, 216, 221],
+    [235, 234, 233],
+    [245, 218, 250],
+    [232, 235, 236],
+    [213, 247, 255],
+    [244, 233, 223],
+];
+
+/// The color of moved text where the target marks moves apart from insertions and deletions,
+/// whoever moved it.
+///
+/// - unit: red, green and blue
+/// - status: measured
+pub const MOVE_COLOR: [u8; 3] = [44, 98, 52];
+
 /// The offset basis and the prime of the 32-bit FNV-1a hash, which picks an author's color
 /// from the author's name.
 ///
@@ -2984,6 +3180,13 @@ pub const AUTHOR_COLORS: [[u8; 3]; 5] = [
 pub const FNV_32: (u32, u32) = (0x811c_9dc5, 0x0100_0193);
 
 // Drawings.
+
+/// The step to which `AreaShare::WholeTenths` cuts a share of an area of the page toward zero:
+/// a tenth of a percent.
+///
+/// - unit: thousandths of a percent
+/// - status: measured
+pub const AREA_SHARE_STEP: i64 = THOUSANDTHS / 10;
 
 /// How much wider than its line a frame without a width that holds one line is, where the
 /// target's `FrameFittedWidth` is `HalfTwipWider`: 319 EMU, 0.5024 twip. The line's width counts
@@ -3328,6 +3531,14 @@ pub const MARGIN_KEEPING_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 /// - status: measured
 pub const COLUMN_BREAK_LINE_MODE: CompatibilityMode = CompatibilityMode::Mode15;
 
+/// The compatibility mode of Word 2013, from which the limit of balanced columns grows by the
+/// smallest height of the section. Before it, and in a document that names no mode, it grows by
+/// the mean height of a line, where the target's quirk `ColumnBalanceBefore15` says so.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const SMALLEST_BALANCE_STEP_MODE: CompatibilityMode = CompatibilityMode::Mode15;
+
 /// The compatibility mode of Word 2013, from which a target whose multiple-spaced line that holds
 /// tall inline objects alone scales the spacing above single spacing by the largest line of the
 /// objects' runs (`ObjectLineMultiple::ObjectRun`) does so. Before it, the paragraph mark's line
@@ -3634,6 +3845,13 @@ pub const FURTHER_PASSES: usize = 3;
 /// - unit: half-points
 /// - status: specified
 pub const DEFAULT_FONT_SIZE: i64 = 20;
+
+/// The smallest font size of a run, at which a target lays out and draws a size of 0 where its
+/// quirk `ZeroFontSize` says so: half a point.
+///
+/// - unit: half-points
+/// - status: measured
+pub const SMALLEST_FONT_SIZE: i64 = 1;
 
 /// The font size of the run defaults of Word's own template, which a document without
 /// `w:rPrDefault` takes: 12 pt.
@@ -3942,8 +4160,8 @@ pub const MATH_MATRIX_ONE_AND_A_HALF_LINES: (i64, i64) = (3, 2);
 /// - status: fitted
 pub const SUBSCRIPT_DROP_PARTS: i64 = 4;
 
-/// The color in which Word draws a text outline with a theme color, whatever the theme
-/// color is.
+/// The color in which a target that does not draw a text outline in its theme color draws it,
+/// whatever the theme color is.
 ///
 /// - unit: red, green and blue
 /// - status: unknown

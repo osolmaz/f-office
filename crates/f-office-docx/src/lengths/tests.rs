@@ -3,8 +3,10 @@ use f_office_xml::{Document, Limits};
 
 use super::{half_points, line, twips, whole};
 use crate::ns::W;
-use crate::params::MAX_FONT_SIZE;
+use crate::params::{MAX_FONT_SIZE, SMALLEST_FONT_SIZE};
+use crate::quirks::ZeroFontSize;
 use crate::reader::PartReader;
+use crate::reader::settings::FontSizes;
 use crate::warnings::{Limit, ReadAs};
 
 #[test]
@@ -133,6 +135,27 @@ fn reads_a_font_size_above_the_limit_as_the_limit_with_a_warning() {
     // The limit is a length, and its product with 2^18 font units fits in an `i64`.
     let size = Length::from_half_points(MAX_FONT_SIZE).unwrap();
     assert!(size.units().checked_mul(1 << 18).is_some());
+}
+
+#[test]
+fn reads_a_font_size_of_zero_as_the_smallest_size_where_the_target_does() {
+    // A size of 0, one that reads as 0, a negative size and a size of 3 half points.
+    let xml = format!(r#"<w:sz xmlns:w="{W}" w:val="0" w:a="thin" w:b="-2" w:c="3"/>"#);
+    let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
+    let root = doc.root().unwrap();
+    let sizes = |zero| {
+        let mut reader = PartReader::new(&doc).with_font_sizes(FontSizes::with_zero(zero));
+        ["val", "a", "b", "c"].map(|name| reader.font_size(root, name))
+    };
+    let smallest = Some(SMALLEST_FONT_SIZE);
+    assert_eq!(
+        sizes(ZeroFontSize::SmallestSize),
+        [smallest, smallest, Some(-2), Some(3)]
+    );
+    assert_eq!(
+        sizes(ZeroFontSize::DefaultSize),
+        [Some(0), Some(0), Some(-2), Some(3)]
+    );
 }
 
 #[test]

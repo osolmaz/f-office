@@ -9,6 +9,7 @@ use f_office_xml::{Document, Limits as XmlLimits, NodeId};
 use crate::body::{Block, read_story};
 use crate::ns::{self, W, W14, W15};
 use crate::params::MAX_COLLECTED_COMMENTS;
+use crate::parts::PartTrees;
 use crate::reader::PartReader;
 use crate::revisions::PageBox;
 use crate::text_blocks::{Address, TextBlock};
@@ -256,30 +257,39 @@ struct CommentAnchor {
     text: String,
 }
 
-/// Collects raw comments for inspection without emitting layout warnings.
+/// Collects raw comments for inspection without emitting layout warnings. It reads the tree of
+/// the comments part that `trees` keep for the comments reader, or parses the part when they
+/// keep none.
 pub(crate) fn collect(
     package: &Package,
     related: &dyn Fn(&str) -> Option<String>,
+    trees: &PartTrees,
     main_doc: Option<(&Document, NodeId)>,
     xml_limits: &XmlLimits,
 ) -> Vec<RawComment> {
     let Some(comments_target) = related(ns::REL_COMMENTS) else {
         return Vec::new();
     };
-    let Some(comments_bytes) = package.part(&comments_target) else {
-        return Vec::new();
-    };
-    let Ok(comments_doc) =
-        Document::parse_with_aliases(comments_bytes, xml_limits, ns::STRICT_ALIASES)
-    else {
-        return Vec::new();
-    };
-    let Ok(comments_root) = comments_doc.root() else {
-        return Vec::new();
+    let parsed;
+    let (comments_doc, comments_root) = if let Some((doc, root)) = trees.kept(&comments_target) {
+        (doc, *root)
+    } else {
+        let Some(comments_bytes) = package.part(&comments_target) else {
+            return Vec::new();
+        };
+        let Ok(doc) = Document::parse_with_aliases(comments_bytes, xml_limits, ns::STRICT_ALIASES)
+        else {
+            return Vec::new();
+        };
+        let Ok(root) = doc.root() else {
+            return Vec::new();
+        };
+        parsed = doc;
+        (&parsed, root)
     };
     let extended = read_extended_part(package, related, xml_limits);
     let anchors = main_doc.map_or_default(|(doc, body)| collect_anchors(doc, body));
-    build_raw_comments(&comments_doc, comments_root, &extended, &anchors)
+    build_raw_comments(comments_doc, comments_root, &extended, &anchors)
 }
 
 fn read_extended_part(
@@ -498,9 +508,15 @@ pub(crate) fn resolve(
     blocks: &[TextBlock],
     text_map: &TextMap,
 ) -> Vec<CommentInfo> {
-    let mut by_span: HashMap<Range<usize>, &Address> = HashMap::with_capacity(blocks.len());
+    // Only the blocks whose spans a comment anchors in, so that a document of many blocks and
+    // few comments keeps few of them.
+    let anchors: HashSet<&Range<usize>> = raw
+        .iter()
+        .filter_map(|item| item.anchor_paragraph_span.as_ref())
+        .collect();
+    let mut by_span: HashMap<Range<usize>, &Address> = HashMap::with_capacity(anchors.len());
     for block in blocks {
-        if let Some(span) = &block.source {
+        if let Some(span) = block.source.as_ref().filter(|span| anchors.contains(span)) {
             by_span.insert(span.clone(), &block.address);
         }
     }
@@ -531,12 +547,42 @@ pub(crate) fn resolve(
 
 #[cfg(test)]
 mod tests {
-    use super::{Comments, read_parents};
+    use super::{Comments, collect, read_parents};
+    use crate::ns;
+    use crate::parts::PartTrees;
     use crate::reader::PartReader;
+    use crate::testing::{self, WordParts};
+    use f_office_opc::Package;
     use f_office_xml::{Document, Limits};
 
     fn parse(xml: &str) -> Document {
         Document::parse(xml.as_bytes(), &Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn collects_the_comments_of_the_kept_tree_as_of_its_own_parse() {
+        let comments = r#"<w:comment w:id="1" w:author="Echo" w:date="2026-01-02T03:04:05Z"><w:p><w:r><w:t>x</w:t></w:r></w:p></w:comment>"#;
+        let open = |builder: f_office_opc::testing::Builder| {
+            Package::open(&builder.zip().unwrap(), &f_office_opc::Limits::default()).unwrap()
+        };
+        let package = open(testing::docx("<w:p/>").word_part(
+            "rIdComments",
+            "comments",
+            "comments.xml",
+            "comments",
+            comments,
+        ));
+        let related =
+            |suffix: &str| (suffix == ns::REL_COMMENTS).then(|| "word/comments.xml".to_owned());
+        let limits = package.limits().xml;
+        let parsed = collect(&package, &related, &PartTrees::default(), None, &limits);
+        assert_eq!(parsed.len(), 1);
+        let mut trees = PartTrees::default();
+        trees.tree(&package, "word/comments.xml");
+        // A package without the comments part: only the kept tree holds the comment.
+        let without = open(testing::docx("<w:p/>"));
+        assert_eq!(collect(&without, &related, &trees, None, &limits), parsed);
+        assert!(trees.kept("word/comments.xml").is_some());
     }
 
     #[test]

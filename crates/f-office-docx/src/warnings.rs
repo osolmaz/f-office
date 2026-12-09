@@ -12,8 +12,8 @@ use f_office_paint::{DisplayList, Image, ImageFormat, Item};
 use f_office_units::Length;
 use f_office_warnings::Name;
 
-use crate::Fonts;
 use crate::text::{FontNotes, FontResolution};
+use crate::{Fonts, HyphenationLanguage};
 
 /// What the player of an EMF or WMF picture left out of it, or drew in another way than it
 /// asks, which [`Warning::Metafile`] holds.
@@ -265,6 +265,16 @@ pub enum Warning {
         part: Name,
         /// The feature.
         feature: Feature,
+    },
+    /// Automatic hyphenation of the document (`w:autoHyphenation` on in the settings) in a
+    /// language that the target hyphenates and whose hyphenation patterns the options lack
+    /// (`Options::hyphenation_patterns`): no word of that language is hyphenated at the end of
+    /// a line. One warning for each such language, in the settings part.
+    HyphenationPatternsMissing {
+        /// The settings part.
+        part: Name,
+        /// The language.
+        language: HyphenationLanguage,
     },
 }
 
@@ -1040,6 +1050,7 @@ impl Warning {
             Self::Svg { warning, .. } => warning.kind(),
             Self::DrawingMl { warning, .. } => warning.kind(),
             Self::FeatureNotSupported { feature, .. } => feature.kind(),
+            Self::HyphenationPatternsMissing { .. } => "hyphenation-patterns-missing",
         }
     }
 
@@ -1068,9 +1079,9 @@ impl Warning {
             Self::ArtBorderNotDrawn { .. } => Some("art-border-not-drawn"),
             Self::BorderPiecesNotDrawn { .. } => Some("border-pieces-not-drawn"),
             Self::WrapPolygonSkipped { .. } => Some("wrap-approximated"),
-            Self::ValueNotSupported { .. } | Self::FeatureNotSupported { .. } => {
-                Some("feature-approximated")
-            }
+            Self::ValueNotSupported { .. }
+            | Self::FeatureNotSupported { .. }
+            | Self::HyphenationPatternsMissing { .. } => Some("feature-approximated"),
             Self::InkNotMeasured { .. } => Some("ink-not-measured"),
             Self::InvalidValue { .. }
             | Self::NoteIdRepeated { .. }
@@ -1081,6 +1092,23 @@ impl Warning {
             }
         }
     }
+}
+
+/// The text of [`Warning::InvalidValue`]: the value of `place` of the element `element` in the
+/// part `part`, which does not read and reads as `read_as` says.
+fn invalid_value(
+    f: &mut fmt::Formatter<'_>,
+    (part, element, place): (&Name, &Name, &ValuePlace),
+    read_as: &ReadAs,
+) -> fmt::Result {
+    match place {
+        ValuePlace::Text => f.write_str("the text")?,
+        _ => write!(f, "the value of {place}")?,
+    }
+    write!(
+        f,
+        " of element {element} in part {part} does not read and {read_as}"
+    )
 }
 
 /// The text of [`Warning::TextNotDrawn`].
@@ -1476,16 +1504,7 @@ impl fmt::Display for Warning {
                 element,
                 place,
                 read_as,
-            } => {
-                match place {
-                    ValuePlace::Text => f.write_str("the text")?,
-                    _ => write!(f, "the value of {place}")?,
-                }
-                write!(
-                    f,
-                    " of element {element} in part {part} does not read and {read_as}"
-                )
-            }
+            } => invalid_value(f, (part, element, place), read_as),
             Self::ValueNotSupported {
                 part,
                 element,
@@ -1515,6 +1534,12 @@ impl fmt::Display for Warning {
             Self::Svg { part, warning } => write!(f, "in part {part}, {warning}"),
             Self::DrawingMl { part, warning } => write!(f, "in part {part}, {warning}"),
             Self::FeatureNotSupported { part, feature } => write!(f, "in part {part}, {feature}"),
+            Self::HyphenationPatternsMissing { part, language } => write!(
+                f,
+                "in part {part}, automatic hyphenation has no hyphenation patterns of the \
+                 language {}, and no word of it is hyphenated at the end of a line",
+                language.tag()
+            ),
         }
     }
 }

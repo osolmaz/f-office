@@ -1184,6 +1184,7 @@ impl Layout<'_> {
             order,
             origin,
             departures,
+            self.shaper.faces(),
             !self.device.aligns_on_dots(),
         );
         let mut shift = Length::ZERO;
@@ -2338,12 +2339,7 @@ impl RunBuilder {
         self.pieces.push(piece);
         self.device_xs.push(x);
         let text_start = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
-        // A non-breaking hyphen and the hyphen of an automatic point read as a hyphen-minus in
-        // Word's PDFs.
-        self.text.push(match ch {
-            NON_BREAKING_HYPHEN | LINE_END_HYPHEN => '-',
-            _ => ch,
-        });
+        self.text.push(run_text_char(ch, placed));
         let text_end = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
         self.glyphs.push(PaintGlyph {
             id,
@@ -2480,6 +2476,17 @@ const fn visual_start(starts: bool, rtl: bool, before: Option<(bool, bool)>) -> 
     }
 }
 
+/// The character that a run's text writes for the glyph of `ch` of the piece `placed`: a
+/// non-breaking hyphen and the hyphen of an automatic point read as a hyphen-minus in Word's
+/// PDFs, and a tatweel of a kashida as a space.
+fn run_text_char(ch: char, placed: &Placed) -> char {
+    match (ch, &placed.piece) {
+        (NON_BREAKING_HYPHEN | LINE_END_HYPHEN, _) => '-',
+        (_, Piece::Glyph(glyph)) if glyph.source == crate::text::GlyphSource::Kashida => ' ',
+        _ => ch,
+    }
+}
+
 /// The first cell of a tab leader's grid of `step` that the leader draws, and the cell after
 /// its last. Leader characters sit on a grid of their step from the page's left edge, and the
 /// grid counts whole steps of the lengths in half-EMUs. The cells lie fully inside the tab's
@@ -2555,6 +2562,7 @@ fn exact_places(
     order: VisualOrder<'_>,
     origin: &Origin,
     departures: &[Length],
+    faces: crate::text::Faces<'_>,
     apply_narrowing: bool,
 ) -> Vec<(Length, Length)> {
     let mut extra = Length::ZERO;
@@ -2583,7 +2591,7 @@ fn exact_places(
             stretch +=
                 inner_mark_shrink_trailing(line, index, origin.mark_shrink, origin.mark_sides);
             if index + 1 < line.placed.len() {
-                stretch += origin.gap_extra.before(line, index + 1)
+                stretch += origin.gap_extra.before(line, index + 1, faces)
                     + origin.auto_space.before(line, index + 1);
             }
             extra += stretch;
@@ -3940,12 +3948,13 @@ mod tests {
             &line,
             Length::from_units(770),
             None,
+            crate::text::Faces::EMPTY,
             legacy,
         );
         // 50 units spill past the 720 cap across 1 full-width gap + 4 spaces = 5 Phase-3 shares
         // (10 each), so spaces receive 720 + 4 * 10 = 760 in total.
         assert_eq!(
-            (auto, gap, space_spread),
+            (auto, gap.width, space_spread),
             (
                 super::super::shift::AutoSpaceSpread::default(),
                 Length::from_units(10),
@@ -4393,6 +4402,7 @@ mod tests {
             ea_space_shrink: Length::ZERO,
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
+            fit_difference: Length::ZERO,
             written: None,
             part: false,
             label: false,
@@ -4414,6 +4424,7 @@ mod tests {
             gap_island: crate::text::GapIsland::None,
             symbol_source: None,
             unsticky_ea_face: None,
+            source: crate::text::GlyphSource::Text,
         }
     }
 
@@ -4660,10 +4671,17 @@ mod tests {
             right_to_left: Some(Length::ZERO),
             ..test_origin()
         };
-        let stretches: Vec<i64> = exact_places(&visual_line, order, &origin, &[], true)
-            .into_iter()
-            .map(|(_, stretch)| stretch.units())
-            .collect();
+        let stretches: Vec<i64> = exact_places(
+            &visual_line,
+            order,
+            &origin,
+            &[],
+            crate::text::Faces::EMPTY,
+            true,
+        )
+        .into_iter()
+        .map(|(_, stretch)| stretch.units())
+        .collect();
         // Only visual index 1 (logical index 6) stretches by 50; the leading space after the
         // tab (visual 3 / logical 4) and the space inside the label (visual 6 / logical 1) do not.
         assert_eq!(stretches, [0, 50, 0, 0, 0, 0, 0, 0]);
@@ -4676,14 +4694,28 @@ mod tests {
             narrowing: Some(narrowing),
             ..origin
         };
-        let without_narrowing: Vec<i64> = exact_places(&visual_line, order, &narrowed, &[], false)
-            .into_iter()
-            .map(|(_, stretch)| stretch.units())
-            .collect();
-        let with_narrowing: Vec<i64> = exact_places(&visual_line, order, &narrowed, &[], true)
-            .into_iter()
-            .map(|(_, stretch)| stretch.units())
-            .collect();
+        let without_narrowing: Vec<i64> = exact_places(
+            &visual_line,
+            order,
+            &narrowed,
+            &[],
+            crate::text::Faces::EMPTY,
+            false,
+        )
+        .into_iter()
+        .map(|(_, stretch)| stretch.units())
+        .collect();
+        let with_narrowing: Vec<i64> = exact_places(
+            &visual_line,
+            order,
+            &narrowed,
+            &[],
+            crate::text::Faces::EMPTY,
+            true,
+        )
+        .into_iter()
+        .map(|(_, stretch)| stretch.units())
+        .collect();
         assert_eq!(without_narrowing, stretches);
         assert_ne!(with_narrowing, stretches);
     }
@@ -5060,6 +5092,7 @@ mod tests {
             gap_extra: GapExtra {
                 width: gap,
                 mode: GapSpreadMode::EastAsian,
+                ..GapExtra::default()
             },
             ..test_origin()
         };
@@ -5073,7 +5106,8 @@ mod tests {
             logical: &logical,
             stretched_bounds: (0, Some(2)),
         };
-        let exact = super::exact_places(&line, order, &origin, &[], false);
+        let exact =
+            super::exact_places(&line, order, &origin, &[], crate::text::Faces::EMPTY, false);
         assert_eq!(
             exact,
             vec![
@@ -5163,7 +5197,8 @@ mod tests {
             logical: &logical,
             stretched_bounds: (0, Some(4)),
         };
-        let exact = super::exact_places(&line, order, &origin, &[], false);
+        let exact =
+            super::exact_places(&line, order, &origin, &[], crate::text::Faces::EMPTY, false);
         assert_eq!(
             exact,
             vec![
@@ -5531,5 +5566,30 @@ mod tests {
         assert_eq!(mark_end, Some(mark_right));
         assert_eq!(other_end, Some(other_right));
         assert_ne!(mark_right, other_right);
+    }
+
+    #[test]
+    fn writes_a_tatweel_of_a_kashida_as_a_space_and_a_tatweel_of_the_text_as_itself() {
+        let face = FaceIndex::nth(0);
+        let mut builder = RunBuilder::new(face);
+        for source in [
+            crate::text::GlyphSource::Text,
+            crate::text::GlyphSource::Kashida,
+        ] {
+            let glyph = crate::text::Glyph {
+                source,
+                ..crate::text::Glyph::plain(face, '\u{0640}')
+            };
+            let placed = Placed {
+                piece: Piece::Glyph(glyph),
+                x: Length::ZERO,
+                advance: glyph.advance,
+                leader: None,
+                tab: None,
+            };
+            builder.push((glyph.ch, glyph.id, Some(0)), Length::ZERO, &placed, false);
+        }
+        assert_eq!(builder.text, "\u{0640} ");
+        assert_eq!(builder.glyphs.len(), 2);
     }
 }

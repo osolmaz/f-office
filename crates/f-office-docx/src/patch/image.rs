@@ -3,9 +3,9 @@
 
 use f_office_paint::ImageFormat;
 use f_office_units::{Length, div_round_i128};
+use f_office_xml::escaped;
 
 use super::PatchFault;
-use super::build::escaped;
 
 /// A PNG, JPEG, or dual-form SVG+PNG file that the typed payload `inline` inserts, with its size
 /// at its own resolution.

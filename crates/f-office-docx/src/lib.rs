@@ -6,6 +6,7 @@
 #![deny(clippy::float_arithmetic)]
 
 mod art_pictures;
+mod authors;
 pub mod blank;
 mod body;
 mod buffers;
@@ -88,6 +89,9 @@ use f_office_xml::Document;
 use crate::image_loader::PackageImageLoader;
 pub use crate::incremental::{IncrementalLayout, LayoutStep, PreparedDocx};
 pub use crate::text_map::TextMapDelta;
+pub use f_office_hyphenate::{
+    HyphenationPatterns, Language as HyphenationLanguage, LoadError as HyphenationLoadError,
+};
 
 use crate::body::{Block, Body, ParagraphIds, References, Sections, read_header_story};
 use crate::layout::{Context, EarlierPass, Layout, PartStory, Pass, SectionLayout, Stories};
@@ -95,53 +99,10 @@ use crate::note_setup::NotePosition;
 use crate::numbering::Numbering;
 use crate::parts::{Reading, Role};
 use crate::pass_loop::{PassDecision, PassLoop};
+use crate::reader::LastShared;
 use crate::reader::settings::ReaderSettings;
 use crate::styles::{FontTable, Settings, Styles, Theme};
 use crate::text::Shaper;
-
-/// Why [`load_hyphenation_language`] could not install hyphenation patterns for a language tag.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HyphenationLoadError {
-    /// The BCP-47 language tag is not one of the languages supported by `f-office-hyphenate`.
-    UnsupportedLanguage(String),
-    /// The pattern blob was rejected (too large or empty).
-    InvalidPatterns(String),
-}
-
-impl fmt::Display for HyphenationLoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedLanguage(tag) => {
-                write!(f, "unsupported hyphenation language tag: {tag:?}")
-            }
-            Self::InvalidPatterns(reason) => f.write_str(reason),
-        }
-    }
-}
-
-impl std::error::Error for HyphenationLoadError {}
-
-/// Installs a `hyph-utf8` `.tex` hyphenation pattern blob at runtime for the language named by
-/// BCP-47 `tag` (such as `"de-CH"`, `"it"`, `"ru"`).
-///
-/// Returns `Ok(true)` if the patterns were newly loaded, or `Ok(false)` if patterns for that
-/// language are already embedded or loaded.
-///
-/// # Errors
-///
-/// Returns [`HyphenationLoadError::UnsupportedLanguage`] when `tag` maps to no supported language,
-/// or [`HyphenationLoadError::InvalidPatterns`] when `patterns_tex` exceeds the size limit or
-/// contains no `\patterns{...}` entries.
-pub fn load_hyphenation_language(
-    tag: &str,
-    patterns_tex: &str,
-) -> Result<bool, HyphenationLoadError> {
-    let language = f_office_hyphenate::Language::of_tag(tag)
-        .ok_or_else(|| HyphenationLoadError::UnsupportedLanguage(tag.to_owned()))?;
-    f_office_hyphenate::load_patterns(language, patterns_tex)
-        .map_err(|err| HyphenationLoadError::InvalidPatterns(err.to_string()))
-}
 
 /// The font metrics that layout needs, in font units.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -306,6 +267,22 @@ pub trait Fonts {
         pitch_and_family: u8,
     ) -> Option<FamilyName> {
         let _ = (family, charset, pitch_and_family);
+        None
+    }
+    /// Returns a face of the caller's fonts that has a glyph for `ch`, which the target draws
+    /// with a face of `family`, when the target has that family and the caller has no face of
+    /// it. `like` is the classification of the face that lacks the character; a face of its
+    /// PANOSE class comes first. Text of the East Asian slot (`east_asian`) takes only a face
+    /// made for East Asian text. A caller that does not know keeps this default, and the
+    /// character then shows the missing glyph, as when the target lacks the family too.
+    fn glyph_stand_in(
+        &self,
+        family: &FamilyName,
+        ch: char,
+        (like, east_asian): (Option<f_office_fonts::FaceClassification>, bool),
+        (bold, italic): (bool, bool),
+    ) -> Option<ChosenFace> {
+        let _ = (family, ch, like, east_asian, bold, italic);
         None
     }
     /// Returns the glyph for a character.
@@ -696,6 +673,10 @@ pub struct Options {
     /// How tracked changes and comments are displayed during layout (defaults to
     /// [`MarkupMode::NoMarkup`]).
     pub markup_mode: MarkupMode,
+    /// The hyphenation patterns of the languages that automatic hyphenation may break
+    /// (`f_office::Options::hyphenation_patterns`). The default holds the languages that the
+    /// build embeds.
+    pub hyphenation_patterns: HyphenationPatterns,
 }
 
 /// Lays out a DOCX package into pages with the fonts `fonts` and the pictures of the art page
@@ -819,10 +800,12 @@ pub(crate) struct ParsedDocx {
     pub(crate) device: grid::Device,
     pub(crate) zone_minutes: i32,
     pub(crate) proofing_languages: Option<Vec<f_office_hyphenate::Language>>,
+    pub(crate) hyphenation_patterns: HyphenationPatterns,
     pub(crate) main: String,
     pub(crate) web_part: Option<String>,
     pub(crate) paragraph_ids: ParagraphIds,
-    pub(crate) deleted_cell_label: body::ParagraphId,
+    pub(crate) balloon_label: body::ParagraphId,
+    pub(crate) authors: authors::AuthorPalette,
     pub(crate) properties: Arc<properties::Properties>,
     pub(crate) settings: styles::Settings,
     pub(crate) styles: Styles,
@@ -861,20 +844,14 @@ impl ParsedDocx {
             Relationship::by_type(relationships, suffix).map(|rel| rel.target.clone())
         };
         // Each part reader takes the reading until the last part is read; the passes warn after it.
-        let mut reading = Reading {
-            warnings: &mut warnings,
-            ids: &paragraph_ids,
-            settings: reader,
-            notes: None,
-            colors: f_office_drawingml::color::SchemeColors::default(),
-            styles: None,
-            small_frac: crate::props::SmallFractions::Off,
-        };
+        let mut reading = Reading::new(&mut warnings, &paragraph_ids, reader);
         // The application that saved the document decides how its chart parts read a flag that
         // they do not write.
         let saving_application = read_saving_application(package, &mut reading)?;
         reading.settings = reader.with_saving_application(saving_application);
         let reader = reading.settings;
+        let authors = authors::AuthorPalette::read(package, (&main, relationships), &mut reading);
+        reading.authors = Some(&authors);
         let image_loader = PackageImageLoader::new(package);
         let LoadedMain {
             settings,
@@ -898,7 +875,13 @@ impl ParsedDocx {
         )?;
         reading.styles = Some(&styles);
         reading.small_frac = settings.small_frac;
-        body.place_pages(&reader.template_section(), settings.gutter_at_top);
+        warn_of_missing_patterns(
+            (&settings, related(ns::REL_SETTINGS)),
+            reader.hyphenated_languages(profile.proofing_languages()),
+            &options.hyphenation_patterns,
+            reading.warnings,
+        );
+        body.place_pages(reader, settings.gutter_at_top);
         attach_parts(
             package,
             &image_loader,
@@ -914,15 +897,13 @@ impl ParsedDocx {
             relationships,
             (reader, &styles, &theme, settings.small_frac),
             &paragraph_ids,
-        );
+        )
+        .with_authors(&authors)
+        .with_trees(std::mem::take(&mut reading.trees));
         let sections = build_sections(&body.sections, &mut stories, &settings, reading.warnings)?;
         warn_of_note_positions(&sections, (&notes, &endnotes), &main, reading.warnings);
-        let embedded_fonts = match related(ns::REL_FONT_TABLE) {
-            Some(part) => {
-                embedded_fonts::load(package, &part, table.embedded_refs(), reading.warnings)?
-            }
-            None => None,
-        };
+        let font_parts = (related(ns::REL_FONT_TABLE), table.embedded_refs());
+        let embedded_fonts = embedded_fonts::load(package, font_parts, reading.warnings)?;
         let properties = Arc::new(read_custom_properties(package, &mut reading)?);
         Ok(Self {
             reader,
@@ -930,9 +911,11 @@ impl ParsedDocx {
             device,
             zone_minutes,
             proofing_languages: profile.proofing_languages().map(<[_]>::to_vec),
+            hyphenation_patterns: options.hyphenation_patterns.clone(),
             main,
             web_part: related(ns::REL_WEB_SETTINGS),
-            deleted_cell_label: paragraph_ids.next(),
+            balloon_label: paragraph_ids.next(),
+            authors,
             paragraph_ids,
             properties,
             settings,
@@ -968,10 +951,12 @@ fn lay_out_parsed(
         device,
         zone_minutes,
         proofing_languages,
+        hyphenation_patterns,
         main,
         web_part,
         paragraph_ids,
-        deleted_cell_label,
+        balloon_label,
+        authors,
         properties,
         settings,
         styles,
@@ -1010,10 +995,12 @@ fn lay_out_parsed(
         properties,
         zone_minutes,
         earlier: EarlierPass::default(),
-        deleted_cell_label,
+        balloon_label,
         art,
         markup_mode: reader.effective_markup_mode(),
+        authors: &authors,
         proofing_languages: proofing_languages.as_deref(),
+        hyphenation_patterns: &hyphenation_patterns,
     };
     let paragraphs = text_addresses::story_paragraphs(
         &body.blocks,
@@ -1026,7 +1013,7 @@ fn lay_out_parsed(
         pass,
         (&body, &styles, paragraphs),
         (html_divs, fonts, profile.writer()),
-        (revisions, raw_comments, markup_mode),
+        (revisions, raw_comments, markup_mode, &authors),
         warnings,
     )
 }
@@ -1048,10 +1035,11 @@ impl LaidOut {
             &dyn Fonts,
             f_office_paint::Writer,
         ),
-        (raw_revisions, raw_comments, markup_mode): (
+        (raw_revisions, raw_comments, markup_mode, authors): (
             Vec<revisions::RawRevision>,
             Vec<comments::RawComment>,
             MarkupMode,
+            &authors::AuthorPalette,
         ),
         mut warnings: Warnings,
     ) -> Result<Warned<Self>, Error> {
@@ -1069,7 +1057,7 @@ impl LaidOut {
         let revisions = revisions::resolve(raw_revisions, &text_blocks, &text_map, markup_mode);
         let comments = comments::resolve(raw_comments, &text_blocks, &text_map);
         let list = if markup_mode == MarkupMode::AllMarkup {
-            layout::markup::paint_comment_highlights(pass.list, &comments)
+            layout::markup::paint_comment_highlights(pass.list, &comments, authors)
         } else {
             pass.list
         };
@@ -1102,6 +1090,7 @@ impl Default for Options {
             overrides: profile::Overrides::default(),
             device_places: false,
             markup_mode: MarkupMode::NoMarkup,
+            hyphenation_patterns: HyphenationPatterns::embedded(),
         }
     }
 }
@@ -1232,6 +1221,7 @@ fn read_main_document(
         &main_bytes,
         &[ns::W, ns::W_STRICT],
         &body::BodyWrapper::LOCALS,
+        &revisions::TRACKED,
         &package.limits().xml,
     )
     .map_err(Error::Xml)?;
@@ -1243,6 +1233,9 @@ fn read_main_document(
         && !has_vml_shapetype
         && related(ns::REL_COMMENTS).is_none()
     {
+        // The streamed reader builds no tree of the main part: the one that the author order
+        // parsed goes, so that no whole tree of it stays beside the streamed body.
+        drop(reading.trees.take(main));
         return read_main_streamed(
             package,
             image_loader,
@@ -1283,6 +1276,9 @@ fn read_main_streamed(
             colors: reading.colors,
             styles: Some(&styles),
             small_frac: settings.small_frac,
+            paragraph_properties: std::mem::take(&mut reading.paragraph_properties),
+            authors: reading.authors,
+            trees: std::mem::take(&mut reading.trees),
         };
         let (notes, endnotes) = read_footnotes_and_endnotes(
             package,
@@ -1299,6 +1295,8 @@ fn read_main_streamed(
             &mut sub,
             (reader, settings.mode_rules),
         )?;
+        // The trees of the headers and the footers wait for their readers.
+        reading.trees = std::mem::take(&mut sub.trees);
         (notes, endnotes, comments, body)
     };
     Ok(LoadedMain {
@@ -1331,7 +1329,7 @@ fn read_main_dom(
         (Role::Main, main),
         main_bytes,
         reader,
-        reading.warnings,
+        reading,
     )?
     .ok_or_else(|| Error::MissingPart(main.to_owned()))?;
     let page_color = props::read_page_color(&doc, root);
@@ -1346,6 +1344,9 @@ fn read_main_dom(
             colors: reading.colors,
             styles: Some(&styles),
             small_frac: settings.small_frac,
+            paragraph_properties: std::mem::take(&mut reading.paragraph_properties),
+            authors: reading.authors,
+            trees: std::mem::take(&mut reading.trees),
         };
         reader.prepare_toc_links(&mut doc, (main, sub.ids), &styles);
         let (notes, endnotes) = read_footnotes_and_endnotes(
@@ -1359,6 +1360,7 @@ fn read_main_dom(
         let raw_comments = comments::collect(
             package,
             related,
+            &sub.trees,
             Some((&doc, body_node)),
             &package.limits().xml,
         );
@@ -1373,6 +1375,8 @@ fn read_main_dom(
         let body = parts::read_with(&doc, (main, body_node), &mut sub, |part, node| {
             Body::read(part, node, (reader, settings.mode_rules))
         });
+        // The trees of the headers and the footers wait for their readers.
+        reading.trees = std::mem::take(&mut sub.trees);
         (notes, endnotes, comments, raw_comments, body)
     };
     drop(doc);
@@ -1486,6 +1490,16 @@ fn build_sections(
             no_endnote: part.no_endnote,
         })
     })
+}
+
+/// Whether a header or footer of any section reads the styled text of its page: it holds a
+/// `STYLEREF` field, or its section numbers its pages with chapters, whose number a page number
+/// of a header or footer takes from the chapter heading of its page.
+fn stories_read_styled_text(sections: &Sections<SectionLayout>) -> bool {
+    stories_refer_to_styles(sections)
+        || sections
+            .iter()
+            .any(|layout| layout.section.chapter.is_some())
 }
 
 /// Whether a header or footer of any section holds a `STYLEREF` field.
@@ -1921,6 +1935,11 @@ struct StoryParts<'p> {
     read: HashMap<String, Option<PartStory>>,
     /// The fill of Word's shared header/footer story 512-character buffer.
     header_footer_filled: usize,
+    /// The markup colors of the document's authors.
+    authors: Option<&'p authors::AuthorPalette>,
+    /// The trees of the headers and the footers that the author order parsed, which the story
+    /// readers take in place of parsing them again.
+    trees: parts::PartTrees,
 }
 
 impl<'p> StoryParts<'p> {
@@ -1947,7 +1966,22 @@ impl<'p> StoryParts<'p> {
             ids,
             read: HashMap::new(),
             header_footer_filled: buffers::header_footer_first_fill(),
+            authors: None,
+            trees: parts::PartTrees::default(),
         }
+    }
+
+    /// The story reader with the markup colors of the document's authors.
+    const fn with_authors(mut self, authors: &'p authors::AuthorPalette) -> Self {
+        self.authors = Some(authors);
+        self
+    }
+
+    /// The story reader with the trees `trees` of the headers and the footers that a pass before
+    /// it parsed.
+    fn with_trees(mut self, trees: parts::PartTrees) -> Self {
+        self.trees = trees;
+        self
     }
 
     /// The headers or the footers of a section (used by unit tests).
@@ -2027,14 +2061,20 @@ impl<'p> StoryParts<'p> {
             colors: self.theme.shapes.colors,
             styles: Some(self.styles),
             small_frac: self.small_frac,
+            paragraph_properties: LastShared::default(),
+            authors: self.authors,
+            trees: std::mem::take(&mut self.trees),
         };
-        let mut story = parts::read_text(
+        let story = parts::read_text(
             package,
             (Role::Story, Some(target.to_owned())),
             self.styles,
             &mut reading,
             |reader, root| Some(read_header_story(reader, root, self.settings)),
-        )?;
+        );
+        // The trees of the other headers and footers wait for their readers.
+        self.trees = std::mem::take(&mut reading.trees);
+        let mut story = story?;
         if let Some(paragraphs) = &mut story {
             // A story whose relationships do not read shows no pictures, charts or SmartArt.
             let own = parts::relationships(package, target, reading.warnings)?;
@@ -2055,6 +2095,28 @@ impl<'p> StoryParts<'p> {
             );
         }
         Ok(story)
+    }
+}
+
+/// Warns, in the settings part `part` of a document whose `settings` ask for automatic
+/// hyphenation, of each language of `hyphenated`, those that the target hyphenates, whose
+/// patterns `patterns` lack: no word of it is hyphenated.
+fn warn_of_missing_patterns(
+    (settings, part): (&Settings, Option<String>),
+    hyphenated: &[f_office_hyphenate::Language],
+    patterns: &HyphenationPatterns,
+    warnings: &mut Warnings,
+) {
+    let (Some(_), Some(part)) = (&settings.hyphenation, part) else {
+        return;
+    };
+    for &language in hyphenated {
+        if !patterns.has(language) {
+            warnings.push(Warning::HyphenationPatternsMissing {
+                part: f_office_warnings::Name::new(&part),
+                language,
+            });
+        }
     }
 }
 
@@ -2125,7 +2187,7 @@ fn read_styles_and_theme(
     // names a theme color the theme's color.
     let theme_part = related(ns::REL_THEME);
     let parsed = match &theme_part {
-        Some(name) => parts::parse(package, Role::Theme, name, reading.warnings)?,
+        Some(name) => parts::parse(package, Role::Theme, name, reading)?,
         None => None,
     };
     let theme = match (parsed, theme_part) {
@@ -2137,7 +2199,7 @@ fn read_styles_and_theme(
     reading.colors = theme.shapes.colors;
     let styles_part = related(ns::REL_STYLES);
     let parsed = match &styles_part {
-        Some(name) => parts::parse(package, Role::Styles, name, reading.warnings)?,
+        Some(name) => parts::parse(package, Role::Styles, name, reading)?,
         None => None,
     };
     let mut styles = match (parsed, styles_part) {

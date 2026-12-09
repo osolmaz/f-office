@@ -120,8 +120,8 @@ pub(super) struct Edges<'a> {
     pub(super) metrics: &'a FaceMetrics,
     pub(super) dot: Dot,
     pub(super) heights: &'a dyn Fn(u16) -> Option<(i16, i16)>,
-    /// The room that the line of a font made for East Asian text gets below its text, in font
-    /// units; 0 for another font. It belongs to the bottom of the font.
+    /// The room that the line of a font made for East Asian text gets above and below its text, in
+    /// font units; 0 for another font.
     pub(super) room: i64,
 }
 
@@ -206,7 +206,11 @@ pub(super) fn size_and_rise(
         // quirk: ScriptPlacement::AlignsLineEdges (src/quirks.rs)
         (Some(VerticalAlign::Superscript), ScriptMove::LineEdges(edges)) => {
             let m = edges.metrics;
-            let gap = i64::from(m.line_top) - i64::from(m.script_top);
+            let gap = if m.east_asian {
+                edges.room
+            } else {
+                i64::from(m.line_top) - i64::from(m.script_top)
+            };
             let rise = edges.top(full, gap) - edges.top(small, 0);
             capped(rise, m.superscript_offset, m, full)
         }
@@ -495,20 +499,19 @@ pub(super) fn background(props: &RunProps) -> Option<Rgb> {
         .or_else(|| props.shading.and_then(Color::rgb))
 }
 
-/// The line along the glyph outlines of a run. Word draws an outline with a theme
-/// color in yellow, whatever the theme color is.
-pub(super) fn outline(props: &RunProps) -> Option<Outline> {
-    const SCHEME_YELLOW: Rgb = {
-        let [r, g, b] = crate::params::OUTLINE_THEME_COLOR;
-        Rgb { r, g, b }
-    };
+/// The line along the glyph outlines of a run, with round joins. A line in a color of the
+/// theme takes the color that the target's `settings` give it
+/// ([`ShaperSettings::theme_outline_color`]).
+pub(super) fn outline(props: &RunProps, settings: &ShaperSettings) -> Option<Outline> {
     match props.outline? {
         TextOutline::None => None,
         TextOutline::Solid { width, color } => Some(Outline {
             width,
             color: match color {
                 OutlineColor::Rgb([r, g, b]) => Rgb { r, g, b },
-                OutlineColor::Scheme => SCHEME_YELLOW,
+                OutlineColor::Scheme(theme) => {
+                    settings.theme_outline_color(theme, self::color(props))
+                }
             },
             join: Join::Round,
         }),

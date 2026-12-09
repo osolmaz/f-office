@@ -1,14 +1,21 @@
 //! Word's print with markup: when the body has comments, Word prints every page smaller, with a
-//! markup area at its right side that holds the comments in balloons.
+//! markup area at its right side that holds the comments in balloons, and on a target that shows
+//! them, the tracked changes of formatting too.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use f_office_paint::{Item, Point, Rect, Rgb};
 use f_office_units::scale::{LINE, TENTHS};
-use f_office_units::{Length, div_round};
+use f_office_units::{Length, div_round, div_round_i128};
 
 use super::Layout;
-use crate::body::{Block, Content, Run, RunRecord};
+
+mod formats;
+mod round;
+mod words;
+use super::decisions::MarkupFit;
+use crate::body::{Block, Content, ParagraphId, Run, RunRecord};
 use crate::comments::Comments;
 use crate::grid::{DOT, Device};
 use crate::lines::CommentIndex;
@@ -22,12 +29,11 @@ use crate::params::{
 
 /// The style whose size balloon text has.
 const BALLOON_STYLE: &str = "BalloonText";
+/// The family of a comment's label and of a deleted cell's, where the document has no balloon
+/// text style.
+const COMMENT_LABEL_FONT: &str = "Times New Roman";
 /// The color of the markup area.
 const GRAY: Rgb = rgb(crate::params::MARKUP_GRAY);
-/// The fill of a balloon.
-const BALLOON_FILL: Rgb = rgb(crate::params::BALLOON_FILL);
-/// The outline of a balloon.
-const BALLOON_LINE: Rgb = rgb(crate::params::BALLOON_LINE);
 
 /// A color of red, green and blue.
 const fn rgb([r, g, b]: [u8; 3]) -> Rgb {
@@ -51,6 +57,11 @@ pub(super) struct CommentMarkup<'a> {
     anchors: Vec<Anchor>,
     /// The places of the deleted table cells, the last place that the body gave each one.
     cells: Vec<CellAnchor>,
+    /// The balloons of the changes of formatting of each body paragraph that has some.
+    formats: HashMap<ParagraphId, Rc<[formats::FormatBalloon]>>,
+    /// The lines of the changes of formatting, the first line of each in the last layout of
+    /// its paragraph.
+    format_anchors: Vec<formats::FormatAnchor>,
 }
 
 /// What the comments' record holds at a mark ([`super::columns::RowMark`]), which a rewind
@@ -61,6 +72,7 @@ pub(super) struct MarkupMark {
     numbers: usize,
     anchors: Vec<Anchor>,
     cells: Vec<CellAnchor>,
+    format_anchors: Vec<formats::FormatAnchor>,
 }
 
 /// Owned, lifetime-free comment markup state preserved across incremental layout steps.
@@ -70,6 +82,8 @@ pub(super) struct CommentMarkupState {
     places: HashMap<String, CommentIndex>,
     anchors: Vec<Anchor>,
     cells: Vec<CellAnchor>,
+    formats: HashMap<ParagraphId, Rc<[formats::FormatBalloon]>>,
+    format_anchors: Vec<formats::FormatAnchor>,
 }
 
 impl<'a> CommentMarkup<'a> {
@@ -80,6 +94,8 @@ impl<'a> CommentMarkup<'a> {
             places: self.places,
             anchors: self.anchors,
             cells: self.cells,
+            formats: self.formats,
+            format_anchors: self.format_anchors,
         }
     }
 
@@ -91,6 +107,8 @@ impl<'a> CommentMarkup<'a> {
             places: state.places,
             anchors: state.anchors,
             cells: state.cells,
+            formats: state.formats,
+            format_anchors: state.format_anchors,
         }
     }
 }
@@ -102,6 +120,7 @@ impl CommentMarkup<'_> {
             numbers: self.numbers.len(),
             anchors: self.anchors.clone(),
             cells: self.cells.clone(),
+            format_anchors: self.format_anchors.clone(),
         }
     }
 
@@ -114,6 +133,75 @@ impl CommentMarkup<'_> {
         }
         self.anchors.clone_from(&mark.anchors);
         self.cells.clone_from(&mark.cells);
+        self.format_anchors.clone_from(&mark.format_anchors);
+    }
+}
+
+/// Where a balloon's connector meets the text: the top and the bottom of the line of its anchor
+/// on the page, and the place on the line of what the balloon is for, or none for what has no
+/// place on the line, such as a change of a paragraph's properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AnchorLine {
+    /// The top of the line, from the top of the page.
+    pub(super) top: Length,
+    /// The bottom of the line's box, from the top of the page.
+    pub(super) bottom: Length,
+    /// The place of the anchor across the page.
+    pub(super) at: Option<Length>,
+}
+
+/// The places of a body line that its balloons' anchors take: its top and its bottom on the
+/// page, and the left and right edges of its pieces in visual order, with the piece at each
+/// visual place.
+pub(super) struct LineEdges<'l> {
+    /// The top of the line, from the top of the page.
+    pub(super) top: Length,
+    /// The bottom of the line's box, from the top of the page.
+    pub(super) bottom: Length,
+    /// The left and right edges of the pieces, in visual order.
+    pub(super) edges: &'l [(Length, Length)],
+    /// The piece at each visual place, or empty when the orders are the same.
+    pub(super) order: &'l [usize],
+}
+
+impl<'l> LineEdges<'l> {
+    /// The line from `top` down by `height`, of the pieces with the `edges` in visual order
+    /// and the `order` of the places.
+    pub(super) fn new(
+        (top, height): (Length, Length),
+        edges: &'l [(Length, Length)],
+        order: &'l [usize],
+    ) -> Self {
+        Self {
+            top,
+            bottom: top + height,
+            edges,
+            order,
+        }
+    }
+
+    /// The line with the anchor at `at`.
+    const fn line(&self, at: Option<Length>) -> AnchorLine {
+        AnchorLine {
+            top: self.top,
+            bottom: self.bottom,
+            at,
+        }
+    }
+
+    /// The left edge of the piece `own` of the line, by its place in the line's own order.
+    fn left(&self, own: usize) -> Option<Length> {
+        let visual = if self.order.is_empty() {
+            own
+        } else {
+            self.order.iter().position(|&piece| piece == own)?
+        };
+        self.edges.get(visual).map(|&(left, _)| left)
+    }
+
+    /// The right end of the line's pieces.
+    fn end(&self) -> Option<Length> {
+        self.edges.iter().map(|&(_, right)| right).max()
     }
 }
 
@@ -126,8 +214,8 @@ struct CellAnchor {
     color: Rgb,
     /// The page, from 0.
     page: usize,
-    /// The top of the line, from the top of the page.
-    top: Length,
+    /// The cell's first line, which has no place of the anchor on it.
+    line: AnchorLine,
 }
 
 /// The line that holds a comment's reference.
@@ -137,8 +225,8 @@ struct Anchor {
     index: CommentIndex,
     /// The page, from 0.
     page: usize,
-    /// The top of the line, from the top of the page.
-    top: Length,
+    /// The line, with the reference's place on it.
+    line: AnchorLine,
 }
 
 impl<'a> CommentMarkup<'a> {
@@ -150,6 +238,8 @@ impl<'a> CommentMarkup<'a> {
             places: HashMap::new(),
             anchors: Vec::new(),
             cells: Vec::new(),
+            formats: HashMap::new(),
+            format_anchors: Vec::new(),
         }
     }
 
@@ -193,9 +283,10 @@ impl<'a> CommentMarkup<'a> {
     }
 
     /// Whether the pages show a balloon: for a comment with an anchor in the body that shows
-    /// one, or for a deleted table cell.
+    /// one, for a deleted table cell, or for a change of formatting.
     fn shows_a_balloon(&self) -> bool {
         self.comments.deleted_cells
+            || !self.format_anchors.is_empty()
             || self.anchors.iter().any(|anchor| {
                 self.numbers
                     .get(anchor.index.get())
@@ -232,25 +323,56 @@ impl<'a> CommentMarkup<'a> {
     }
 }
 
-/// The map from a page's own points to the paper: x' = x0 + x * steps / 300, and the same for
-/// y from y0.
+/// The map from a page's own points to the paper: x' = x0 + x * scale, and the same for y from
+/// y0, with the scale as a fraction, its numerator and its denominator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Transform {
-    steps: i64,
+    scale: (i64, i64),
     x0: Length,
     y0: Length,
 }
 
 impl Transform {
-    /// The transform of a page of a width and height with a text column that ends at `right`.
-    /// Word fits the page and the markup area into the paper's width, less a margin, at a scale
-    /// that is a whole number of steps below the fit, and centers the page on the paper's
-    /// height at the fit itself. The fit and the top count in `i128`.
-    fn of(device: &Device, (width, height): (Length, Length), right: Length) -> Self {
+    /// The transform of a page of a width and height with a text column that ends at `right`,
+    /// fitted on its paper as `fit` says. The page and the markup area reach `MARKUP_REACH`
+    /// right of the text column.
+    fn of(
+        device: &Device,
+        fit: MarkupFit,
+        (width, height): (Length, Length),
+        right: Length,
+    ) -> Self {
         let (width, height) = (device.snap(width), device.snap(height));
+        let span = (right + dots(MARKUP_REACH)).units().max(1);
+        match fit {
+            MarkupFit::PageInSteps => Self::in_steps(device, (width, height), span),
+            // The span fills the form's width at the exact scale, from the paper's left edge,
+            // and the page is centered on the form's height. The top counts in `i128`.
+            MarkupFit::FormWidth {
+                form: (across, down),
+            } => {
+                let top = div_round_i128(
+                    i128::from(down.units()) * i128::from(span)
+                        - i128::from(height.units()) * i128::from(across.units()),
+                    2 * i128::from(span),
+                );
+                Self {
+                    scale: (across.units(), span),
+                    x0: Length::ZERO,
+                    y0: Length::from_units(i64::try_from(top).unwrap_or(0)),
+                }
+            }
+        }
+    }
+
+    /// The transform of a page on itself: Word fits the page and the markup area, `span`
+    /// half-EMUs wide, into the paper's width, less a margin, at a scale that is a whole number
+    /// of steps below the fit, and centers the page on the paper's height at the fit itself.
+    /// The fit and the top count in `i128`.
+    fn in_steps(device: &Device, (width, height): (Length, Length), span: i64) -> Self {
         let fit = (
             i128::from((width - dots(PAPER_MARGIN)).units()),
-            i128::from((right + dots(MARKUP_REACH)).units()).max(1),
+            i128::from(span),
         );
         let steps = i64::try_from(i128::from(STEPS) * fit.0 / fit.1).unwrap_or(STEPS);
         let h = i128::from(height.units());
@@ -259,7 +381,7 @@ impl Transform {
             h * (fit.1 - fit.0) * tenths + i128::from(TOP_OFFSET_TENTHS * DOT) * 2 * fit.1;
         let top = i64::try_from(numerator / (2 * tenths * fit.1)).unwrap_or(0);
         Self {
-            steps,
+            scale: (steps, STEPS),
             x0: dots(div_round(X_PIVOT * (STEPS - steps), STEPS)),
             y0: device.snap(Length::from_units(top)),
         }
@@ -273,11 +395,24 @@ impl Transform {
         self.y0 + self.len(v)
     }
 
-    /// A length on the paper. The scale comes from the page's size and the end of its text
-    /// column, and has no small bound for a column that ends far left of the page's right
-    /// edge, so a product that leaves an `i64` overflows as in the bare code.
+    /// A length on the paper, to the nearest half-EMU. The product counts in `i128`, and a
+    /// length beyond an `i64` stays at its bound.
     fn len(self, v: Length) -> Length {
-        (v * self.steps).div_round(STEPS)
+        let (numerator, denominator) = self.scale;
+        bounded(div_round_i128(
+            i128::from(v.units()) * i128::from(numerator),
+            i128::from(denominator),
+        ))
+    }
+
+    /// The length on the page of a length `v` on the paper, to the nearest half-EMU, as
+    /// [`Self::len`] counts.
+    fn page_len(self, v: Length) -> Length {
+        let (numerator, denominator) = self.scale;
+        bounded(div_round_i128(
+            i128::from(v.units()) * i128::from(denominator),
+            i128::from(numerator.max(1)),
+        ))
     }
 
     fn point(self, p: Point) -> Point {
@@ -294,25 +429,33 @@ impl Transform {
     }
 }
 
+/// A length of `units` half-EMUs, or its bound where it lies beyond an `i64`.
+fn bounded(units: i128) -> Length {
+    Length::from_units(i64::try_from(units).unwrap_or(if units < 0 { i64::MIN } else { i64::MAX }))
+}
+
 /// Paints pale comment anchor highlights and range-edge brackets behind body text runs on pages
 /// that hold commented ranges in [`crate::MarkupMode::AllMarkup`].
 pub(crate) fn paint_comment_highlights(
     list: f_office_paint::DisplayList,
     comments: &[crate::comments::CommentInfo],
+    authors: &crate::authors::AuthorPalette,
 ) -> f_office_paint::DisplayList {
     let mut by_page: HashMap<usize, Vec<Item>> = HashMap::new();
     let bracket = Length::from_units(DOT);
     for comment in comments {
+        let colors = authors.markup(&comment.author);
+        let (fill_color, line) = (rgb(colors.fill), rgb(colors.line));
         for (idx, page_box) in comment.boxes.iter().enumerate() {
             let entry = by_page.entry(page_box.page).or_default();
             entry.push(fill(
                 (page_box.x, page_box.y, page_box.width, page_box.height),
-                BALLOON_FILL,
+                fill_color,
             ));
             if idx == 0 {
                 entry.push(fill(
                     (page_box.x, page_box.y, bracket, page_box.height),
-                    BALLOON_LINE,
+                    line,
                 ));
             }
             if idx + 1 == comment.boxes.len() {
@@ -323,7 +466,7 @@ pub(crate) fn paint_comment_highlights(
                         bracket,
                         page_box.height,
                     ),
-                    BALLOON_LINE,
+                    line,
                 ));
             }
         }
@@ -364,25 +507,50 @@ const fn fill((x, y, width, height): (Length, Length, Length, Length), color: Rg
 }
 
 impl Layout<'_> {
-    /// Records the comment references of a body line whose top is at `top` on the current
-    /// page.
-    pub(super) fn note_comments(&mut self, line: &crate::lines::Line, top: Length) {
+    /// Records the comment references and the changes of formatting of the body line `index`,
+    /// from 0, of the paragraph `paragraph`, its last line where `last` says so, whose top is at
+    /// `top` on the current page.
+    pub(super) fn note_comments(
+        &mut self,
+        line: &crate::lines::Line,
+        (paragraph, index, last): (ParagraphId, usize, bool),
+        edges: &LineEdges<'_>,
+    ) {
         let page = self.output.pages.len();
-        for placed in &line.placed {
+        for (own, placed) in line.placed.iter().enumerate() {
             if let crate::lines::Piece::Comment(index) = placed.piece {
-                self.comment_markup.anchor(Anchor { index, page, top });
+                let line = edges.line(edges.left(own));
+                self.comment_markup.anchor(Anchor { index, page, line });
             }
         }
+        self.comment_markup
+            .note_format_lines(line, (paragraph, index, last), (page, edges));
     }
 
-    /// Records a deleted table cell whose first line starts at `top` on the current page.
-    pub(super) fn note_deleted_cell(&mut self, deletion: &crate::table::CellDeletion, top: Length) {
-        let [r, g, b] = crate::body::author_color(&deletion.author);
+    /// Records a deleted table cell on the page `page`, whose first line reaches from the cell's
+    /// top `top` to the bottom of the box of the placed line `first`, the first that the cell
+    /// placed, or to `top` where the cell placed none.
+    pub(super) fn note_deleted_cell(
+        &mut self,
+        deletion: &crate::table::CellDeletion,
+        (page, top, first): (usize, Length, usize),
+    ) {
+        let bottom = self
+            .output
+            .placed
+            .get(first)
+            .map_or(top, |line| line.top + line.height);
+        let line = AnchorLine {
+            top,
+            bottom,
+            at: None,
+        };
+        let color = rgb(self.context.authors.markup(&deletion.author).text);
         self.comment_markup.cell_anchor(CellAnchor {
             id: deletion.id.clone(),
-            color: Rgb { r, g, b },
-            page: self.output.pages.len(),
-            top,
+            color,
+            page,
+            line,
         });
     }
 
@@ -408,15 +576,35 @@ impl Layout<'_> {
             // itself keeps its exact size for the target's PDF writer.
             let (width, height) = (self.device.snap(width), self.device.snap(height));
             let right = self.device.snap(width - section.right);
-            let t = Transform::of(&self.device, (width, height), right);
+            let fit = super::decisions::markup_fit(
+                &self.context.quirks,
+                (width, height),
+                section.orientation,
+                self.device.dot_size().dots_per_inch(),
+            );
+            let t = Transform::of(&self.device, fit, (width, height), right);
             let gray = (
                 right + dots(GRAY_START),
                 Length::ZERO,
                 dots(MARKUP_REACH - GRAY_START),
                 height,
             );
+            let round = super::decisions::round_balloons(&self.context.quirks);
+            let gray = match round {
+                None => gray,
+                Some(round) => (
+                    right + round.gray_start,
+                    Length::ZERO,
+                    dots(MARKUP_REACH) - round.gray_start,
+                    height,
+                ),
+            };
             let mut items = vec![fill(gray, GRAY)];
-            items.extend(self.balloons(index, right, &section, &labels));
+            let page = (index, right, &section);
+            items.extend(match round {
+                None => self.balloons(page, &labels),
+                Some(round) => self.round_balloons(page, &labels, (t, round)),
+            });
             fronts.push((items, t));
             // The records of the page's lines go with their glyphs.
             for line in self
@@ -425,7 +613,7 @@ impl Layout<'_> {
                 .iter_mut()
                 .filter(|line| line.page == index)
             {
-                line.markup_scale = Some(t.steps);
+                line.markup_scale = Some(t.scale);
                 // A turned line keeps the places of its frame, and the frame lands on the paper.
                 if let Some(turn) = &mut line.text.turn {
                     turn.to = (t.x(turn.to.0), t.y(turn.to.1));
@@ -433,7 +621,9 @@ impl Layout<'_> {
                 }
                 let top = t.y(line.top);
                 let base = t.y(line.top + line.baseline);
-                (line.top, line.baseline) = (top, base - top);
+                let bottom = t.y(line.top + line.height);
+                (line.top, line.baseline, line.height) = (top, base - top, bottom - top);
+                line.text.map_across(|x| t.x(x));
             }
         }
         // Each page keeps its exact size, with the markup area and the balloons behind its own
@@ -451,15 +641,10 @@ impl Layout<'_> {
             .collect();
     }
 
-    /// The balloons of the comments whose anchors are on a page, from the top down. A balloon
-    /// starts at the top of its anchor's line, or below the balloon above it.
-    fn balloons(
-        &mut self,
-        page: usize,
-        right: Length,
-        section: &crate::body::Section,
-        labels: &[String],
-    ) -> Vec<Item> {
+    /// The balloons of the comments, the deleted cells and the changes of formatting whose
+    /// anchors are on a page, with the line of each anchor, its text, its fill and its line's
+    /// color, from the top down.
+    fn page_balloons(&mut self, page: usize, labels: &[String]) -> Vec<Balloon> {
         // A deleted table cell's balloon is white with a line in its author's color, and
         // stacks with the comments' balloons.
         let comments = self
@@ -468,11 +653,13 @@ impl Layout<'_> {
             .iter()
             .filter(|a| a.page == page)
             .filter_map(|a| {
+                let id = self.comment_markup.numbers.get(a.index.get())?;
+                let colors = self.context.authors.comment_markup(id);
                 Some((
-                    a.top,
+                    a.line,
                     self.balloon_text(a.index, labels)?,
-                    BALLOON_FILL,
-                    BALLOON_LINE,
+                    rgb(colors.fill),
+                    rgb(colors.line),
                 ))
             });
         let cells = self
@@ -480,17 +667,43 @@ impl Layout<'_> {
             .cells
             .iter()
             .filter(|a| a.page == page)
-            .map(|a| (a.top, self.cell_balloon_text(), Rgb::WHITE, a.color));
-        let mut balloons: Vec<_> = comments.chain(cells).collect();
-        balloons.sort_by_key(|b| b.0);
+            .map(|a| (a.line, self.cell_balloon_text(), Rgb::WHITE, a.color));
+        // A change of formatting's balloon is white with a line in its author's color too.
+        let formats = self
+            .comment_markup
+            .format_anchors
+            .iter()
+            .filter(|a| a.page == page)
+            .filter_map(|a| {
+                let balloon = self.comment_markup.formats.get(&a.paragraph)?.get(a.slot)?;
+                Some((
+                    a.line,
+                    self.format_balloon_text(balloon),
+                    Rgb::WHITE,
+                    balloon.color,
+                ))
+            });
+        let mut balloons: Vec<_> = comments.chain(cells).chain(formats).collect();
+        balloons.sort_by_key(|b| b.0.top);
+        balloons
+    }
+
+    /// The square balloons of a page whose text column ends at `right`, from the top down. A
+    /// balloon starts at the top of its anchor's line, or below the balloon above it.
+    fn balloons(
+        &mut self,
+        (page, right, section): (usize, Length, &crate::body::Section),
+        labels: &[String],
+    ) -> Vec<Item> {
         let mut items = Vec::new();
         let mut bottom = None;
         let left = right + dots(BALLOON_START);
         let draw_connectors = self.context.markup_mode == crate::revisions::MarkupMode::AllMarkup;
-        for (anchor, blocks, color, line) in balloons {
+        for (anchor, blocks, color, line) in self.page_balloons(page, labels) {
+            let anchor = anchor.top;
             let top = bottom.map_or(anchor, |bottom| anchor.max(bottom));
             let inside = top + dots(BALLOON_TOP);
-            let column = balloon_column(section, left);
+            let column = balloon_column(section, (left, dots(BALLOON_WIDTH)));
             let (text, end) = self.story_in(&column, &blocks, inside, BALLOON);
             let end = end + dots(BALLOON_BOTTOM);
             let balloon = (left, top, dots(BALLOON_WIDTH), end - top);
@@ -499,6 +712,38 @@ impl Layout<'_> {
             }
             items.push(fill(balloon, color));
             items.extend(outline(&self.device, balloon, line));
+            items.extend(text);
+            bottom = Some(end);
+        }
+        items
+    }
+
+    /// The round balloons of a page whose text column ends at `right` and that the paper holds
+    /// by `t`, from the top down, at the places `round`. A balloon's line starts at the top of
+    /// its anchor's line, or the places' gap below the line of the balloon above it.
+    fn round_balloons(
+        &mut self,
+        (page, right, section): (usize, Length, &crate::body::Section),
+        labels: &[String],
+        (t, round): (Transform, super::decisions::RoundPlaces),
+    ) -> Vec<Item> {
+        let sizes = round::RoundSizes::of(t);
+        let mut items = Vec::new();
+        let mut bottom: Option<Length> = None;
+        let left = right + round.left;
+        let draw_connectors = self.context.markup_mode == crate::revisions::MarkupMode::AllMarkup;
+        for (anchor, blocks, color, line) in self.page_balloons(page, labels) {
+            let top = bottom.map_or(anchor.top, |bottom| anchor.top.max(bottom + round.gap));
+            let inside = top + dots(BALLOON_TOP);
+            let column = balloon_column(section, (left, round.width));
+            let (text, end) = self.story_in(&column, &blocks, inside, BALLOON);
+            let end = end + dots(BALLOON_BOTTOM);
+            if draw_connectors {
+                let corner = Point { x: left, y: top };
+                items.extend(round::connector(right, corner, anchor, sizes, line));
+            }
+            let edges = (left, top, left + round.width, end);
+            items.extend(round::balloon(edges, sizes, (color, line)));
             items.extend(text);
             bottom = Some(end);
         }
@@ -516,25 +761,14 @@ impl Layout<'_> {
             .by_id
             .get(id)
             .filter(|c| !c.hidden)?;
-        let props = self.label_props();
+        let props = self.label_props(COMMENT_LABEL_FONT);
         let blocks = balloon_blocks(&comment.blocks, props.size.unwrap_or(BALLOON_SIZE));
         let label = format!(
             "Commented [{}{}]: ",
             comment.initials,
             labels.get(index.get()).map_or("", String::as_str)
         );
-        let run = Run {
-            style: None,
-            props,
-            content: vec![Content::Text(label)],
-            revisions: Default::default(),
-            starts_buffer: false,
-            buffer_only: crate::body::BufferOnly::default(),
-            record: RunRecord::default(),
-            code_format: None,
-            links: Vec::new(),
-            display_align: None,
-        };
+        let run = text_run(props, label);
         let mut blocks = blocks;
         let first = blocks.iter_mut().find_map(|b| match b {
             Block::Paragraph(p) => Some(p),
@@ -546,20 +780,20 @@ impl Layout<'_> {
 
     /// The properties of a balloon's label. Balloon text has the size of the "Balloon Text"
     /// style when the document has that style, and else 9 pt. The label has that style's
-    /// font in bold, and else Times New Roman Bold.
-    fn label_props(&self) -> RunProps {
+    /// font in bold, and else the family `family` in bold.
+    fn label_props(&self, family: &str) -> RunProps {
         let style = self
             .styles
             .has(BALLOON_STYLE)
             .then(|| self.styles.paragraph(Some(BALLOON_STYLE), None).1);
         let size = style.as_ref().and_then(|s| s.size).unwrap_or(BALLOON_SIZE);
-        let times = Some(FontRef::Name("Times New Roman".to_owned()));
+        let fallback = Some(FontRef::Name(family.to_owned()));
         let (font_ascii, font_hansi) = match style {
             Some(s) => (
-                s.font_ascii.or_else(|| times.clone()),
-                s.font_hansi.or(times),
+                s.font_ascii.or_else(|| fallback.clone()),
+                s.font_hansi.or(fallback),
             ),
-            None => (times.clone(), times),
+            None => (fallback.clone(), fallback),
         };
         RunProps {
             font_ascii,
@@ -572,29 +806,40 @@ impl Layout<'_> {
 
     /// The text of the balloon of a deleted table cell: the label "Deleted Cells".
     fn cell_balloon_text(&self) -> Vec<Block> {
-        let props = self.label_props();
+        let props = self.label_props(COMMENT_LABEL_FONT);
         let size = props.size.unwrap_or(BALLOON_SIZE);
-        let paragraph = Block::Paragraph(crate::body::Paragraph {
-            id: self.context.deleted_cell_label,
-            props: crate::props::ParaProps {
+        let runs = vec![text_run(props, "Deleted Cells".to_owned())];
+        balloon_blocks(&[self.label_paragraph(runs)], size)
+    }
+
+    /// A paragraph of a balloon's own text, of `runs`.
+    fn label_paragraph(&self, runs: Vec<Run>) -> Block {
+        Block::Paragraph(crate::body::Paragraph {
+            id: self.context.balloon_label,
+            props: Rc::new(crate::props::ParaProps {
                 before: Some(Length::ZERO),
                 ..crate::props::ParaProps::default()
-            },
-            runs: vec![Run {
-                style: None,
-                props,
-                content: vec![Content::Text("Deleted Cells".to_owned())],
-                revisions: Default::default(),
-                starts_buffer: false,
-                buffer_only: crate::body::BufferOnly::default(),
-                record: RunRecord::default(),
-                code_format: None,
-                links: Vec::new(),
-                display_align: None,
-            }],
+            }),
+            runs,
             source: crate::source_span::SourceSpan::NONE,
-        });
-        balloon_blocks(&[paragraph], size)
+        })
+    }
+}
+
+/// A run of a balloon's own text: `text` in the properties `props`.
+fn text_run(props: RunProps, text: String) -> Run {
+    Run {
+        style: None,
+        props,
+        content: vec![Content::Text(text)],
+        revisions: Default::default(),
+        starts_buffer: false,
+        buffer_only: crate::body::BufferOnly::default(),
+        record: RunRecord::default(),
+        code_format: None,
+        links: Vec::new(),
+        display_align: None,
+        format_change: None,
     }
 }
 
@@ -616,12 +861,13 @@ fn balloon_blocks(comment: &[Block], size: i64) -> Vec<Block> {
             // Balloon lines are single-spaced, whatever the paragraph's style asks, and no
             // paragraph keeps space after it, so the next one and the end of the balloon
             // follow its last line.
-            paragraph.props.line = Some(LineSpacing::Auto(LINE));
-            paragraph.props.after = Some(Length::ZERO);
-            paragraph.props.after_auto = Some(false);
+            let props = std::rc::Rc::make_mut(&mut paragraph.props);
+            props.line = Some(LineSpacing::Auto(LINE));
+            props.after = Some(Length::ZERO);
+            props.after_auto = Some(false);
             // The paragraph mark takes the balloon size too, which sizes an empty paragraph.
-            paragraph.props.mark.size = Some(size);
-            paragraph.props.mark.size_cs = Some(size);
+            props.mark.size = Some(size);
+            props.mark.size_cs = Some(size);
             for run in &mut paragraph.runs {
                 run.props.size = Some(size);
                 run.props.size_cs = Some(size);
@@ -637,11 +883,15 @@ fn balloon_blocks(comment: &[Block], size: i64) -> Vec<Block> {
 
 /// The text column of a balloon whose left side is at `left`: a section of one column with
 /// its margins around the balloon's inside.
-fn balloon_column(section: &crate::body::Section, left: Length) -> crate::body::Section {
+/// The text column of a balloon `width` wide from `left`, `BALLOON_PADDING` inside its sides.
+fn balloon_column(
+    section: &crate::body::Section,
+    (left, width): (Length, Length),
+) -> crate::body::Section {
     let mut column = *section;
     column.left = left + dots(BALLOON_PADDING);
     column.right = Length::ZERO;
-    column.width = left + dots(BALLOON_WIDTH - BALLOON_PADDING);
+    column.width = left + width - dots(BALLOON_PADDING);
     column.columns = crate::body::Columns {
         count: 1,
         space: Length::ZERO,
@@ -650,6 +900,9 @@ fn balloon_column(section: &crate::body::Section, left: Length) -> crate::body::
     };
     column
 }
+
+/// A balloon of a page: the line of its anchor, its text, its fill and its line's color.
+type Balloon = (AnchorLine, Vec<Block>, Rgb, Rgb);
 
 /// The story of a balloon's text, whose fields count no pages.
 const BALLOON: super::Story = super::Story {
@@ -708,7 +961,9 @@ fn outline(
 
 #[cfg(test)]
 mod tests {
-    use super::{Anchor, CellAnchor, CommentMarkup, Transform, balloon_blocks};
+    use super::{
+        Anchor, AnchorLine, CellAnchor, CommentMarkup, MarkupFit, Transform, balloon_blocks,
+    };
     use crate::body::{Block, Content, Paragraph, Run, RunRecord};
     use crate::comments::{Comment, Comments};
     use crate::grid::DOT;
@@ -721,16 +976,54 @@ mod tests {
     /// Twips in units.
     const TWIP: i64 = 1_270;
 
-    /// The scale steps, x offset and top of a page, in device dots, from its size and right
-    /// margin in twips.
+    /// An anchor line at the top of the page, without height or place.
+    const LINE_AT_TOP: AnchorLine = AnchorLine {
+        top: Length::ZERO,
+        bottom: Length::ZERO,
+        at: None,
+    };
+
+    /// The scale steps, x offset and top of a page that prints on itself, in device dots, from
+    /// its size and right margin in twips.
     fn transform(width: i64, height: i64, right: i64) -> (i64, i64, i64) {
         let twips = |n: i64| Length::from_units(n * TWIP);
         let t = Transform::of(
             &crate::grid::base_device(),
+            MarkupFit::PageInSteps,
             (twips(width), twips(height)),
             twips(width - right),
         );
-        (t.steps, t.x0.units() / DOT, t.y0.units() / DOT)
+        assert_eq!(t.scale.1, 300);
+        (t.scale.0, t.x0.units() / DOT, t.y0.units() / DOT)
+    }
+
+    /// The transform of a page of a size and right margin in twips that fills the width of the
+    /// paper form `form`.
+    fn on_form(width: i64, height: i64, right: i64, form: (Length, Length)) -> Transform {
+        let twips = |n: i64| Length::from_units(n * TWIP);
+        Transform::of(
+            &crate::grid::base_device(),
+            MarkupFit::FormWidth { form },
+            (twips(width), twips(height)),
+            twips(width - right),
+        )
+    }
+
+    #[test]
+    fn fills_the_width_of_the_paper_form_and_centers_the_page_on_its_height() {
+        let points = |n: i64| Length::from_units(n * Length::UNITS_PER_POINT);
+        // US Letter with margins of 1 inch on Letter: the page and 266.4 pt right of its text
+        // column fill 612 pt, from the paper's left edge, centered on 792 pt.
+        let letter = on_form(12_240, 15_840, 1_440, (points(612), points(792)));
+        assert_eq!(letter.scale, (612 * 25_400, (540 * 25_400) + 1_110 * DOT));
+        assert_eq!(letter.x0, Length::ZERO);
+        assert_eq!(letter.y0, Length::from_units(2_424_793));
+        // A page 6 by 11 inches on A4: a scale above Letter's, centered on A4's height.
+        let mm = |n: i64| Length::from_units(n * 72_000);
+        let narrow = on_form(8_640, 15_840, 1_440, (mm(210), mm(297)));
+        assert_eq!(narrow.scale, (210 * 72_000, (360 * 25_400) + 1_110 * DOT));
+        assert_eq!(narrow.y0, Length::from_units(1_133_379));
+        assert_eq!(narrow.len(points(72)), Length::from_units(1_737_931));
     }
 
     #[test]
@@ -760,7 +1053,7 @@ mod tests {
         markup.anchor(Anchor {
             index: first.unwrap(),
             page: 0,
-            top: Length::ZERO,
+            line: LINE_AT_TOP,
         });
         let mark = markup.mark();
         // The trial numbers a second comment and moves the first one's anchor.
@@ -768,7 +1061,7 @@ mod tests {
         markup.anchor(Anchor {
             index: first.unwrap(),
             page: 1,
-            top: Length::ZERO,
+            line: LINE_AT_TOP,
         });
         markup.rewind(&mark);
         assert_eq!(markup.labels(), ["1"]);
@@ -787,7 +1080,7 @@ mod tests {
             layout.comment_markup.anchor(Anchor {
                 index,
                 page: 0,
-                top: Length::ZERO,
+                line: LINE_AT_TOP,
             });
             layout.back_to_row_mark(&mark);
             assert_eq!(layout.comment_markup.numbers, Vec::<String>::new());
@@ -842,6 +1135,7 @@ mod tests {
                     code_format: None,
                     links: Vec::new(),
                     display_align: None,
+                    format_change: None,
                 }],
                 ..Paragraph::empty()
             })
@@ -889,6 +1183,7 @@ mod tests {
                     code_format: None,
                     links: Vec::new(),
                     display_align: None,
+                    format_change: None,
                 }],
                 ..Paragraph::empty()
             })
@@ -929,7 +1224,7 @@ mod tests {
         let anchor = |index: CommentIndex| Anchor {
             index,
             page: 0,
-            top: Length::ZERO,
+            line: LINE_AT_TOP,
         };
         // No anchor, and an anchor of a hidden comment only, show no balloon.
         assert!(!markup.shows_a_balloon());
@@ -957,13 +1252,17 @@ mod tests {
             id: id.to_owned(),
             color: Rgb::BLACK,
             page: 0,
-            top: Length::from_units(top),
+            line: AnchorLine {
+                top: Length::from_units(top),
+                bottom: Length::from_units(top),
+                at: None,
+            },
         };
         markup.cell_anchor(anchor("1", 10));
         markup.cell_anchor(anchor("2", 20));
         // A table lays a row out again after it measures it, and the later place counts.
         markup.cell_anchor(anchor("1", 30));
-        let tops: Vec<i64> = markup.cells.iter().map(|a| a.top.units()).collect();
+        let tops: Vec<i64> = markup.cells.iter().map(|a| a.line.top.units()).collect();
         assert_eq!(tops, [30, 20]);
     }
 
@@ -973,8 +1272,14 @@ mod tests {
         let right = Length::from_points(540).unwrap();
         let left = right + super::dots(super::BALLOON_START);
         let anchor = Length::from_points(100).unwrap();
-        let straight =
-            super::connector_line(&device, right, left, anchor, anchor, super::BALLOON_LINE);
+        let straight = super::connector_line(
+            &device,
+            right,
+            left,
+            anchor,
+            anchor,
+            super::rgb(crate::params::BALLOON_LINE),
+        );
         assert_eq!(straight.len(), 1);
         let stepped = super::connector_line(
             &device,
@@ -982,7 +1287,7 @@ mod tests {
             left,
             anchor,
             Length::from_points(140).unwrap(),
-            super::BALLOON_LINE,
+            super::rgb(crate::params::BALLOON_LINE),
         );
         assert_eq!(stepped.len(), 3);
     }

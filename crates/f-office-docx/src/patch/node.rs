@@ -2,11 +2,11 @@
 //! element, an element replaced or removed, an attribute added, replaced or removed, and the
 //! text of an element replaced or removed.
 
-use std::ops::Range;
+use f_office_xml::{
+    AttributeSpan, Document, Equality, Limits as XmlLimits, NodeId, NodeKind, escaped,
+};
 
-use f_office_xml::{Document, Equality, Limits as XmlLimits, NodeId, NodeKind};
-
-use super::build::{end_tag_start, escaped, start_tag_end, wrap_empty};
+use super::build::{end_tag_start, fragment, wrap_empty};
 use super::path::{QualifiedName, Selected};
 use super::text::check_characters;
 use super::tree::Tree;
@@ -62,12 +62,9 @@ fn element(
                         // A prepend stays after the start tag and an append before the end tag, so
                         // that they come first and last among the additions at their place: new
                         // properties stay before the marks of a comment.
-                        None if pos == Position::Prepend => sided(
-                            edit,
-                            start_tag_end(tree.bytes, span.start),
-                            value,
-                            Side::After,
-                        ),
+                        None if pos == Position::Prepend => {
+                            sided(edit, tree.start_tag(node)?.end, value, Side::After)
+                        }
                         None => sided(edit, end_tag_start(tree.bytes, &span), value, Side::Before),
                     }
                 }
@@ -110,8 +107,7 @@ fn parses_at(
     limits: &XmlLimits,
 ) -> Result<usize, PatchFault> {
     let fragment =
-        Document::parse_fragment(xml.as_bytes(), &doc.namespaces_in_scope(scope), limits)
-            .map_err(PatchFault::XmlNotValid)?;
+        fragment(xml, &doc.namespaces_in_scope(scope), limits).map_err(PatchFault::XmlNotValid)?;
     let parsed = fragment.document();
     Ok(fragment
         .nodes()
@@ -140,9 +136,8 @@ fn expect_element(
     limits: &XmlLimits,
 ) -> Result<(), PatchFault> {
     let expect = expect.ok_or(PatchFault::Shape(ShapeFault::NoExpect))?;
-    let expected =
-        Document::parse_fragment(expect.as_bytes(), &doc.namespaces_in_scope(node), limits)
-            .map_err(PatchFault::ExpectNotXml)?;
+    let expected = fragment(expect, &doc.namespaces_in_scope(node), limits)
+        .map_err(PatchFault::ExpectNotXml)?;
     let found = expected.document();
     let nodes: Vec<NodeId> = expected
         .nodes()
@@ -163,51 +158,28 @@ fn expect_element(
     }
 }
 
-/// One attribute of a start tag as the part writes it: the bytes from the white space before
-/// its name to its closing quote, its name and the bytes of its value between the quotes.
-struct Written {
-    whole: Range<usize>,
-    name: String,
-    value: Range<usize>,
-}
-
-/// The attributes of the start tag at `start` of `bytes`, as written, which parsed.
-fn written_attributes(bytes: &[u8], start: usize) -> Vec<Written> {
-    let end = start_tag_end(bytes, start);
-    let byte = |index: usize| bytes.get(index).copied().unwrap_or(b'>');
-    // The first index from `from` whose byte `go` does not take, or the end of the tag.
-    let skip = |from: usize, go: &dyn Fn(u8) -> bool| {
-        let mut at = from;
-        while at < end && go(byte(at)) {
-            at += 1;
-        }
-        at
-    };
-    let mut at = skip(start + 1, &|b| {
-        !b.is_ascii_whitespace() && !matches!(b, b'/' | b'>')
-    });
-    let mut found = Vec::new();
-    loop {
-        let space = at;
-        at = skip(at, &|b| b.is_ascii_whitespace());
-        if at >= end || matches!(byte(at), b'/' | b'>') {
-            return found;
-        }
-        let name_start = at;
-        at = skip(at, &|b| !b.is_ascii_whitespace() && b != b'=');
-        let name =
-            String::from_utf8_lossy(bytes.get(name_start..at).unwrap_or_default()).into_owned();
-        at = skip(at, &|b| b != b'"' && b != b'\'');
-        let quote = byte(at);
-        let value_start = at + 1;
-        at = skip(value_start, &|b| b != quote);
-        found.push(Written {
-            whole: space..at + 1,
-            name,
-            value: value_start..at,
-        });
-        at += 1;
-    }
+/// Where the attribute `name` of the namespace `namespace` of the element `node` stands in the
+/// part, as the part writes it; a namespace declaration is no such attribute.
+fn written(
+    tree: &Tree<'_>,
+    node: NodeId,
+    (name, namespace): (&QualifiedName, Option<&str>),
+) -> Result<AttributeSpan, PatchFault> {
+    let doc = tree.doc;
+    let element = doc.element(node).ok_or(PatchFault::NoAttribute)?;
+    let index = (element.attributes.into_iter())
+        .position(|attribute| {
+            let declaration = matches!(
+                (attribute.name.prefix, attribute.name.local),
+                (Some("xmlns"), _) | (None, "xmlns")
+            );
+            !declaration
+                && attribute.name.local == name.local
+                && attribute.name.namespace.map(|ns| doc.namespace_uri(ns)) == namespace
+        })
+        .ok_or(PatchFault::NoAttribute)?;
+    doc.attribute_span(node, index)
+        .map_err(|_| PatchFault::NoAttribute)
 }
 
 /// The splices of a change of the attribute `name`, of the namespace `namespace`, of the
@@ -222,21 +194,6 @@ fn attribute(
     let doc = tree.doc;
     let span = tree.checked_span(node)?;
     let current = doc.attribute(node, namespace, &name.local);
-    let written = || {
-        written_attributes(tree.bytes, span.start)
-            .into_iter()
-            .find(|attribute| {
-                let (prefix, local) = match attribute.name.split_once(':') {
-                    Some((prefix, local)) => (Some(prefix), local),
-                    None => (None, attribute.name.as_str()),
-                };
-                prefix != Some("xmlns")
-                    && attribute.name != "xmlns"
-                    && local == name.local
-                    && prefix.and_then(|prefix| doc.prefix_namespace(node, prefix)) == namespace
-            })
-            .ok_or(PatchFault::NoAttribute)
-    };
     match change {
         NodeShape::Add { pos, value } => {
             if pos.is_some() {
@@ -251,12 +208,10 @@ fn attribute(
                 return Err(PatchFault::AttributePrefix(prefix.clone()));
             }
             check_characters(value, false)?;
-            let end = start_tag_end(tree.bytes, span.start);
-            let point = if tree.bytes.get(end.saturating_sub(2)) == Some(&b'/') {
-                end - 2
-            } else {
-                end - 1
-            };
+            // An empty-element tag ends in `/>`, a start tag in `>`.
+            let tag = tree.start_tag(node)?;
+            let close = if tag.end == span.end { 2 } else { 1 };
+            let point = tag.end.saturating_sub(close);
             Ok(vec![Splice::new(
                 edit,
                 point..point,
@@ -269,14 +224,18 @@ fn attribute(
                 return Err(PatchFault::ExpectDiffers);
             }
             check_characters(value, false)?;
-            Ok(vec![Splice::new(edit, written()?.value, escaped(value))])
+            let written = written(tree, node, (name, namespace))?;
+            // The value may stand in either quotation mark.
+            let value = escaped(value).replace('\'', "&apos;");
+            Ok(vec![Splice::new(edit, written.value, value)])
         }
         NodeShape::Remove { expect } => {
             let current = current.ok_or(PatchFault::NoAttribute)?;
             if expect.is_some_and(|expect| expect != current) {
                 return Err(PatchFault::ExpectDiffers);
             }
-            Ok(vec![Splice::new(edit, written()?.whole, String::new())])
+            let written = written(tree, node, (name, namespace))?;
+            Ok(vec![Splice::new(edit, written.whole, String::new())])
         }
     }
 }
@@ -311,7 +270,7 @@ fn text(
             vec![Splice::new(edit, span, wrapped)]
         });
     }
-    let open = start_tag_end(tree.bytes, span.start);
+    let open = tree.start_tag(node)?.end;
     let close = end_tag_start(tree.bytes, &span);
     Ok(vec![Splice::new(edit, open..close, content)])
 }

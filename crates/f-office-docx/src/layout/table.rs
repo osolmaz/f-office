@@ -30,7 +30,7 @@ use crate::table::{
 };
 pub(super) use clips::CellClips;
 use keeps::Around;
-use merges::Merges;
+use merges::{FirstPart, Merges};
 pub(super) use rows::CellFloor;
 use shape::{Shape, TableGrid};
 
@@ -136,9 +136,8 @@ struct Slot<'t> {
     /// The dot that a line's center on exactly half a dot is rounded away from (see
     /// `TableGrid::halves_away_from`).
     halves_away_from: Option<Length>,
-    /// What the cell's upright text start loses to the half twip of the table's place (see
-    /// `TableGrid::text_rest`).
-    text_rest: Length,
+    /// What the start of the cell's text takes from its table (see `TableGrid::text_start`).
+    text_start: shape::TextStart,
     /// The outer edge of the table in fixed-point points (see `TableGrid::outer_place`).
     outer_place: Option<crate::grid::FixedPlace>,
     margins: Sides<Length>,
@@ -287,7 +286,8 @@ impl Slot<'_> {
                 spacing: gaps.spacing,
             }),
             upright: self.upright(),
-            text_rest: self.text_rest,
+            text_rest: self.text_start.rest,
+            edge_aligned: self.text_start.edge_aligned,
         };
         let room = decisions::cell_text_room(quirks, &parts);
         let (box_left, box_right) = match self.gaps {
@@ -1107,7 +1107,47 @@ impl Layout<'_> {
         whole_overflow_offset: Length,
         start_flow_shift: Length,
     ) -> RowsOutcome {
-        let paginate = paging != Paging::Whole;
+        let mut merges = Merges {
+            paginate: paging != Paging::Whole,
+            fits_by_top: paging == Paging::ByTop,
+            whole_overflow_offset,
+            start_flow_shift,
+            ..Merges::default()
+        };
+        self.laid_rows(shape, around, &mut merges);
+        RowsOutcome {
+            moved_whole: merges.moved_whole,
+            start_part_bottom: merges.start_part_bottom,
+        }
+    }
+
+    /// The bottom of the part of `shape`'s table that the column or page holds where its rows
+    /// start at the current place and break at the column's end as the rows of a table in the
+    /// flow do: of the part above that end, or of the whole table where it fits. A trial, which
+    /// leaves the layout as it found it and starts no column or page.
+    fn first_part_bottom(&mut self, shape: &mut Shape) -> Length {
+        let mark = self.mark();
+        let trial = self.output.start_trial();
+        let mut merges = Merges {
+            paginate: true,
+            first_part: FirstPart::Measured,
+            ..Merges::default()
+        };
+        self.laid_rows(shape, None, &mut merges);
+        let bottom = match merges.first_part {
+            FirstPart::EndsAt(bottom) => bottom,
+            FirstPart::GoesOn | FirstPart::Measured => self.y,
+        };
+        self.output.end_trial(trial, false);
+        self.rewind(&mark);
+        bottom
+    }
+
+    /// Lays out the rows of `shape`'s table from the current place with `merges`, which says
+    /// how they break, and the line below the last of them. Rows that stop at the end of their
+    /// first column or page (`FirstPart::Measured`) leave the rest of the table out.
+    fn laid_rows(&mut self, shape: &mut Shape, around: Option<Around<'_>>, merges: &mut Merges) {
+        let paginate = merges.paginate;
         self.warn_of_table_features(&shape.grid);
         // The table takes the next number of its story, which the line records of its cells
         // keep.
@@ -1117,19 +1157,12 @@ impl Layout<'_> {
             table: self.output.tables,
             widths: shape.grid.column_widths_drawn(),
         });
-        let mut merges = Merges {
-            paginate,
-            fits_by_top: paging == Paging::ByTop,
-            whole_overflow_offset,
-            start_flow_shift,
-            ..Merges::default()
-        };
         // A table in a cell of a row that splits breaks between the parts of the cell as a
         // table of the body breaks between pages.
         let mut holder = if paginate { None } else { self.take_holder() };
         for index in 0..shape.grid.table.rows.len() {
             if let Some(fragment) = holder.as_mut() {
-                self.carried_row(shape, index, &mut merges, fragment);
+                self.carried_row(shape, index, merges, fragment);
                 continue;
             }
             // A chain of kept rows that does not fit starts the next page.
@@ -1137,19 +1170,18 @@ impl Layout<'_> {
                 && self.chain_moves(shape, index, around)
             {
                 merges.cut_turned();
-                self.row_to_next_page(shape, (index, self.y), &mut merges);
+                self.row_to_next_page(shape, (index, self.y), merges);
             }
-            self.row(shape, index, paginate, &mut merges);
+            if merges.first_part.stopped() {
+                break;
+            }
+            self.row(shape, index, paginate, merges);
         }
         self.advance_space(shape.bottom_border(shape.grid.table.rows.len().saturating_sub(1)));
         if let Some(holder) = holder {
             self.give_holder_back(holder);
         }
         self.table_number = outer;
-        RowsOutcome {
-            moved_whole: merges.moved_whole,
-            start_part_bottom: merges.start_part_bottom,
-        }
     }
 
     /// Realigns an inline body table's shape to `[left, left + width]`, optionally updating

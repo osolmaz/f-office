@@ -1,14 +1,16 @@
 import type { ReactNode } from "react";
+import { fixedValue } from "@f-office/docs/chrome";
 import { useDocs, useDocsInternal } from "./docs-provider.js";
 import { PageMenu } from "./page-menu.js";
+import { PageHud, ZoomHud } from "./page-zoom-hud.js";
 import { ReviewSidebar } from "./review-sidebar.js";
 import { DocsStart } from "./start.js";
 import { cn } from "./ui/utils.js";
 
 /**
  * Document canvas area inside {@link DocsProvider}: renders `<f-office-docs>` declaratively
- * using React 19 native custom-element support, plus the right-click context menu, empty state,
- * and drag-and-drop overlay.
+ * using React 19 native custom-element support, plus the transient page and zoom HUDs,
+ * right-click context menu, empty state, and drag-and-drop overlay.
  */
 export function DocsCanvas({
   emptyState,
@@ -18,7 +20,7 @@ export function DocsCanvas({
   emptyState?: ReactNode;
   className?: string;
 }) {
-  const { state, elementRef, review } = useDocs();
+  const { state, calls, elementRef, review } = useDocs();
   const { file, dragging, generation, menu, moduleUrls, attachElement } =
     useDocsInternal();
   const progress = state.progress;
@@ -68,6 +70,25 @@ export function DocsCanvas({
           />
         </div>
         <PageMenu request={menu} elementRef={elementRef} />
+        {file !== null ? (
+          <>
+            <PageHud
+              key={`page-hud-${String(generation)}`}
+              currentPage={state.page + 1}
+              pageCount={state.pageCount}
+              onJumpToPage={(page) => {
+                calls.goToPage(page - 1);
+              }}
+            />
+            <ZoomHud
+              key={`zoom-hud-${String(generation)}`}
+              zoom={state.zoomFactor}
+              onZoomChange={(factor) => {
+                calls.setZoom(fixedValue(factor));
+              }}
+            />
+          </>
+        ) : null}
         {file === null && (emptyState ?? <DocsStart />)}
         {dragging && (
           <div className="pointer-events-none absolute inset-0 grid place-items-center bg-background/85 text-lg font-medium">

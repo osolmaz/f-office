@@ -357,6 +357,71 @@ fn hyphenates_configured_proofing_languages_beyond_default_set() {
     assert_eq!(story(&german_doc, TextStory::Body), [words]);
 }
 
+/// A pattern file of German for the test below: a few points, which leave the words of the
+/// test enough places to end a line.
+const GERMAN_TEST_PATTERNS: &str =
+    "\\patterns{\n1ge\n1keit\n1schaft\n1ver\n1zu\n1sch\n1be\n1de\n}\n";
+
+#[test]
+fn hyphenates_a_language_only_by_the_patterns_of_its_own_options() {
+    use crate::docx::Warning as DocxWarning;
+    use crate::{HyphenationLanguage, HyphenationPatterns, Warning};
+    let words = "Donaudampfschifffahrtsgesellschaft Verantwortungsbewusstsein \
+                 Rechtsschutzversicherungsgesellschaften Aufmerksamkeitsdefizit \
+                 Geschwindigkeitsbegrenzung Zusammengehoerigkeitsgefuehl";
+    let body = format!(
+        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:lang w:val="de-DE"/></w:rPr><w:t>{words}</w:t></w:r></w:p><w:sectPr>{SECTION}</w:sectPr>"#
+    );
+    let docx = docx(&body, &[], "<w:autoHyphenation/>");
+    // The lines of the document under a target that hyphenates German, with `patterns`, and
+    // the languages of the warnings of missing patterns with their counts.
+    let lay_out = |patterns: &HyphenationPatterns| {
+        let mut options = Options::default();
+        options.configuration.proofing_languages = Some(["de-DE".to_owned()].into());
+        options.hyphenation_patterns = patterns.clone();
+        let opened = Document::open(&docx, &carlito(), &options).unwrap();
+        let lines: Vec<TextLine> = (0..opened.value.page_count())
+            .flat_map(|page| opened.value.text_map(page))
+            .collect();
+        let missing: Vec<(HyphenationLanguage, u32)> = opened
+            .warnings
+            .iter()
+            .filter_map(|(warning, count)| match warning {
+                Warning::Docx(DocxWarning::HyphenationPatternsMissing { language, .. }) => {
+                    Some((*language, count))
+                }
+                _ => None,
+            })
+            .collect();
+        (lines, missing)
+    };
+    let automatic = |lines: &[TextLine]| {
+        lines
+            .iter()
+            .filter(|line| line.hyphen == Some(EndHyphen::Automatic))
+            .count()
+    };
+    // Without German patterns, no word is hyphenated, with one warning.
+    let lean = HyphenationPatterns::empty();
+    let (before, missing) = lay_out(&lean);
+    assert_eq!(automatic(&before), 0, "{before:?}");
+    assert_eq!(missing, [(HyphenationLanguage::German, 1)]);
+    // Patterns loaded into another value hyphenate the layouts of that value only.
+    let mut loaded = HyphenationPatterns::empty();
+    assert_eq!(
+        loaded.load(HyphenationLanguage::German, GERMAN_TEST_PATTERNS),
+        Ok(true)
+    );
+    let (hyphenated, missing) = lay_out(&loaded);
+    assert_ne!(automatic(&hyphenated), 0, "{hyphenated:?}");
+    assert_eq!(missing, []);
+    // A layout with the first value after the load gives the same lines and warning as before.
+    assert_eq!(
+        lay_out(&lean),
+        (before, vec![(HyphenationLanguage::German, 1)])
+    );
+}
+
 #[test]
 fn places_an_empty_line_where_it_starts_after_its_alignment() {
     let empty =

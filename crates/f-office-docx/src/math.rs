@@ -252,6 +252,15 @@ fn equation_edge_break(doc: &Document, eq: NodeId, trailing: bool) -> bool {
 }
 
 fn no_content(doc: &Document, child: NodeId) -> bool {
+    if doc
+        .attribute(child, Some(crate::ns::NOTE), "indent_del")
+        .is_some()
+        || doc
+            .attribute(child, Some(crate::ns::NOTE), "autofit_del")
+            .is_some()
+    {
+        return true;
+    }
     let marker = doc.element(child).is_some_and(|e| {
         doc.is(child, W, e.name.local)
             && matches!(
@@ -503,15 +512,14 @@ fn parse_outside_math(
             let start = part.items.len();
             parse_part_into(reader, node, (script, None, false), part);
             let end = part.items.len();
-            if let RunWrapper::Change { removed } = wrapper
+            if let RunWrapper::Change(change) = wrapper
                 && end > start
             {
                 let author = doc.attribute(node, Some(W), "author").unwrap_or("");
                 part.changes.push(ChangeSpan {
                     start,
                     end,
-                    author: author.to_owned(),
-                    removed,
+                    mark: reader.change_mark(change, author),
                 });
             }
         }

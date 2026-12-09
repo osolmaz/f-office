@@ -2,9 +2,8 @@
 //! `testing`, on the package builder of `f-office-opc`: the namespace of WordprocessingML, the
 //! root of a part, the main document and the parts that it names, written once.
 
-pub use f_office_opc::testing::{
-    Builder, CONTENT_TYPES, CONTENT_TYPES_PART, PACKAGE_RELATIONSHIPS, RELATIONSHIPS, zip,
-};
+pub use f_office_opc::CONTENT_TYPES_PART;
+pub use f_office_opc::testing::{Builder, CONTENT_TYPES, RELATIONSHIPS, zip};
 
 /// The source of paragraph IDs, for a test that builds a placed line
 /// ([`PlacedLine`](crate::PlacedLine)) without a layout.

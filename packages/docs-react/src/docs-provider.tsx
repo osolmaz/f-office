@@ -72,6 +72,7 @@ type Shown = {
   selected: boolean;
   outline: boolean;
   zoom: string;
+  zoomFactor: number;
   zoomSteps: readonly number[];
   page: number;
   pageCount: number;
@@ -84,6 +85,7 @@ const NOTHING_SHOWN: Shown = {
   selected: false,
   outline: false,
   zoom: "fixed:1",
+  zoomFactor: 1,
   zoomSteps: [],
   page: 0,
   pageCount: 0,
@@ -323,7 +325,11 @@ export function DocsProvider({
   const onViewChange = useEffectEvent((event: Event) => {
     const view = (event as CustomEvent<DocsEvents["viewchange"]>).detail;
     keeper?.keepView(view);
-    setShown((before) => ({ ...before, zoom: zoomValue(view) }));
+    setShown((before) => ({
+      ...before,
+      zoom: zoomValue(view),
+      zoomFactor: view.factor,
+    }));
   });
   const onOpenEvent = useEffectEvent((event: Event) => {
     const { pageCount, zoomSteps, complete } = (
@@ -539,6 +545,9 @@ export function DocsProvider({
       setZoom: (value) => {
         const { zoom, factor } = readZoom(value);
         elementRef.current?.setZoom(zoom, factor);
+      },
+      goToPage: (page) => {
+        elementRef.current?.goToPage(page);
       },
       setTheme,
       setFonts: (mode) => {
