@@ -29,7 +29,7 @@ use crate::chart::MissingFlags;
 use crate::ns::{V, W};
 use crate::props::{ListRef, ParaProps};
 use crate::reader::settings::{
-    BorderStyles, FontSizes, ListLevels, NumberFormats, TurnedPictures, VmlSizes,
+    BorderStyles, FontSizes, ListLevels, NumberFormats, TextChildren, TurnedPictures, VmlSizes,
 };
 use crate::styles::Styles;
 use crate::warnings::{
@@ -140,6 +140,10 @@ pub(crate) struct PartReader<'d> {
     /// How the part reads a run's font size: as the document's target reads it, for a part of
     /// a document ([`crate::parts::read_with`]), and as written for other readers.
     font_sizes: FontSizes,
+    /// How the part reads the elements that a run's text element holds: as the document's
+    /// target reads them, for a part of a document ([`crate::parts::read_with`]), and as the
+    /// text of all the element's descendants for other readers.
+    text_children: TextChildren,
     /// How the part reads the line style of a border side: as the document's target draws it,
     /// for a part of a document ([`crate::parts::read_with`]), and with a large gap style as
     /// one line for other readers.
@@ -180,6 +184,10 @@ pub(crate) struct PartReader<'d> {
     /// ([`crate::parts::read_with`]); `None` for other readers, which mark a tracked change in
     /// black.
     authors: Option<&'d AuthorPalette>,
+    /// The IDs of the comments whose range is open where the reader reads, in the order in
+    /// which the ranges start: a range opens at its `w:commentRangeStart` and closes at its
+    /// `w:commentRangeEnd`, also in a later paragraph.
+    open_comments: Vec<String>,
 }
 
 /// The last value that the readers made, which an equal next value shares: a run of paragraphs
@@ -232,6 +240,7 @@ impl<'d> PartReader<'d> {
             number_formats: NumberFormats::default(),
             vml_sizes: VmlSizes::default(),
             font_sizes: FontSizes::default(),
+            text_children: TextChildren::default(),
             border_styles: BorderStyles::default(),
             turned_pictures: TurnedPictures::default(),
             saved_date_picture: None,
@@ -244,7 +253,30 @@ impl<'d> PartReader<'d> {
             preserve_space,
             paragraph_properties: LastShared::default(),
             authors: None,
+            open_comments: Vec::new(),
         }
+    }
+
+    /// Opens the range of the comment of the range mark `node` (`w:commentRangeStart`), or
+    /// closes it at its end (`w:commentRangeEnd`); a mark without an ID changes nothing.
+    pub(crate) fn comment_range_mark(&mut self, node: NodeId) {
+        let doc = self.doc;
+        let Some(id) = doc.attribute(node, Some(W), "id") else {
+            return;
+        };
+        if doc.is(node, W, "commentRangeStart") {
+            if !self.open_comments.iter().any(|open| open == id) {
+                self.open_comments.push(id.to_owned());
+            }
+        } else if doc.is(node, W, "commentRangeEnd") {
+            self.open_comments.retain(|open| open != id);
+        }
+    }
+
+    /// The IDs of the comments whose range is open where the reader reads, in the order in
+    /// which the ranges start.
+    pub(crate) fn open_comments(&self) -> &[String] {
+        &self.open_comments
     }
 
     /// The direct properties `props` of a paragraph, shared with those of the paragraph read
@@ -372,6 +404,7 @@ impl<'d> PartReader<'d> {
             .with_number_formats(self.number_formats)
             .with_vml_sizes(self.vml_sizes)
             .with_font_sizes(self.font_sizes)
+            .with_text_children(self.text_children)
             .with_border_styles(self.border_styles)
             .with_turned_pictures(self.turned_pictures)
             .with_saved_date_picture(self.saved_date_picture)
@@ -531,6 +564,14 @@ impl<'d> PartReader<'d> {
         self
     }
 
+    /// The reader, which reads the elements that a run's text element holds as `children`
+    /// says.
+    #[must_use]
+    pub(crate) const fn with_text_children(mut self, children: TextChildren) -> Self {
+        self.text_children = children;
+        self
+    }
+
     /// The reader, which reads the line style of a border side as `styles` says.
     #[must_use]
     pub(crate) const fn with_border_styles(mut self, styles: BorderStyles) -> Self {
@@ -590,6 +631,11 @@ impl<'d> PartReader<'d> {
     /// How the part reads a run's font size.
     pub(crate) const fn font_sizes(&self) -> FontSizes {
         self.font_sizes
+    }
+
+    /// How the part reads the elements that a run's text element holds.
+    pub(crate) const fn text_children(&self) -> TextChildren {
+        self.text_children
     }
 
     /// How the part writes numbers in the formats of `ST_NumberFormat`.

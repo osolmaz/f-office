@@ -207,28 +207,198 @@ pub(crate) fn read_cell_shading(reader: &mut PartReader, node: NodeId) -> Option
     })
 }
 
+/// The 16 colors that a highlight names (`ST_HighlightColor`), in the order of
+/// [`HIGHLIGHT_COLORS`]. A table of the 16 colors in that order gives each its red, green and
+/// blue ([`Self::in_table`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HighlightColor {
+    /// `black`.
+    Black,
+    /// `blue`.
+    Blue,
+    /// `cyan`.
+    Cyan,
+    /// `green`.
+    Green,
+    /// `magenta`.
+    Magenta,
+    /// `red`.
+    Red,
+    /// `yellow`.
+    Yellow,
+    /// `white`.
+    White,
+    /// `darkBlue`.
+    DarkBlue,
+    /// `darkCyan`.
+    DarkCyan,
+    /// `darkGreen`.
+    DarkGreen,
+    /// `darkMagenta`.
+    DarkMagenta,
+    /// `darkRed`.
+    DarkRed,
+    /// `darkYellow`.
+    DarkYellow,
+    /// `darkGray`.
+    DarkGray,
+    /// `lightGray`.
+    LightGray,
+}
+
+impl HighlightColor {
+    /// The 16 colors in the order of [`HIGHLIGHT_COLORS`].
+    pub(crate) const ALL: [Self; 16] = [
+        Self::Black,
+        Self::Blue,
+        Self::Cyan,
+        Self::Green,
+        Self::Magenta,
+        Self::Red,
+        Self::Yellow,
+        Self::White,
+        Self::DarkBlue,
+        Self::DarkCyan,
+        Self::DarkGreen,
+        Self::DarkMagenta,
+        Self::DarkRed,
+        Self::DarkYellow,
+        Self::DarkGray,
+        Self::LightGray,
+    ];
+
+    /// The color's red, green and blue in `table`, a table of the 16 names in the order of
+    /// [`HIGHLIGHT_COLORS`].
+    pub(crate) fn in_table(self, table: &[(&str, [u8; 3]); 16]) -> [u8; 3] {
+        let [
+            black,
+            blue,
+            cyan,
+            green,
+            magenta,
+            red,
+            yellow,
+            white,
+            dark_blue,
+            dark_cyan,
+            dark_green,
+            dark_magenta,
+            dark_red,
+            dark_yellow,
+            dark_gray,
+            light_gray,
+        ] = table.map(|(_, rgb)| rgb);
+        match self {
+            Self::Black => black,
+            Self::Blue => blue,
+            Self::Cyan => cyan,
+            Self::Green => green,
+            Self::Magenta => magenta,
+            Self::Red => red,
+            Self::Yellow => yellow,
+            Self::White => white,
+            Self::DarkBlue => dark_blue,
+            Self::DarkCyan => dark_cyan,
+            Self::DarkGreen => dark_green,
+            Self::DarkMagenta => dark_magenta,
+            Self::DarkRed => dark_red,
+            Self::DarkYellow => dark_yellow,
+            Self::DarkGray => dark_gray,
+            Self::LightGray => light_gray,
+        }
+    }
+}
+
+/// A run's highlight (`w:highlight`): `none`, no highlight, also over the style's, or a
+/// color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Highlight {
+    /// `none`.
+    None,
+    /// One of the 16 colors.
+    Color(HighlightColor),
+}
+
+impl Highlight {
+    /// The highlight's color, or `None` for `none`.
+    pub(crate) fn color(self) -> Option<HighlightColor> {
+        match self {
+            Self::None => None,
+            Self::Color(color) => Some(color),
+        }
+    }
+}
+
 /// `ST_HighlightColor`: `none`, no highlight, or one of the 16 colors of
 /// [`HIGHLIGHT_COLORS`], each with its name there. Text outside the type counts as
 /// missing, so the run takes its style's highlight, where F-Office read it as no highlight
 /// before.
-pub(super) const HIGHLIGHT: &Values<Option<[u8; 3]>> = &Values::new(&[
-    own("none", None),
-    own(HIGHLIGHT_COLORS[0].0, Some(HIGHLIGHT_COLORS[0].1)),
-    own(HIGHLIGHT_COLORS[1].0, Some(HIGHLIGHT_COLORS[1].1)),
-    own(HIGHLIGHT_COLORS[2].0, Some(HIGHLIGHT_COLORS[2].1)),
-    own(HIGHLIGHT_COLORS[3].0, Some(HIGHLIGHT_COLORS[3].1)),
-    own(HIGHLIGHT_COLORS[4].0, Some(HIGHLIGHT_COLORS[4].1)),
-    own(HIGHLIGHT_COLORS[5].0, Some(HIGHLIGHT_COLORS[5].1)),
-    own(HIGHLIGHT_COLORS[6].0, Some(HIGHLIGHT_COLORS[6].1)),
-    own(HIGHLIGHT_COLORS[7].0, Some(HIGHLIGHT_COLORS[7].1)),
-    own(HIGHLIGHT_COLORS[8].0, Some(HIGHLIGHT_COLORS[8].1)),
-    own(HIGHLIGHT_COLORS[9].0, Some(HIGHLIGHT_COLORS[9].1)),
-    own(HIGHLIGHT_COLORS[10].0, Some(HIGHLIGHT_COLORS[10].1)),
-    own(HIGHLIGHT_COLORS[11].0, Some(HIGHLIGHT_COLORS[11].1)),
-    own(HIGHLIGHT_COLORS[12].0, Some(HIGHLIGHT_COLORS[12].1)),
-    own(HIGHLIGHT_COLORS[13].0, Some(HIGHLIGHT_COLORS[13].1)),
-    own(HIGHLIGHT_COLORS[14].0, Some(HIGHLIGHT_COLORS[14].1)),
-    own(HIGHLIGHT_COLORS[15].0, Some(HIGHLIGHT_COLORS[15].1)),
+pub(super) const HIGHLIGHT: &Values<Highlight> = &Values::new(&[
+    own("none", Highlight::None),
+    own(
+        HIGHLIGHT_COLORS[0].0,
+        Highlight::Color(HighlightColor::ALL[0]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[1].0,
+        Highlight::Color(HighlightColor::ALL[1]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[2].0,
+        Highlight::Color(HighlightColor::ALL[2]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[3].0,
+        Highlight::Color(HighlightColor::ALL[3]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[4].0,
+        Highlight::Color(HighlightColor::ALL[4]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[5].0,
+        Highlight::Color(HighlightColor::ALL[5]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[6].0,
+        Highlight::Color(HighlightColor::ALL[6]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[7].0,
+        Highlight::Color(HighlightColor::ALL[7]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[8].0,
+        Highlight::Color(HighlightColor::ALL[8]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[9].0,
+        Highlight::Color(HighlightColor::ALL[9]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[10].0,
+        Highlight::Color(HighlightColor::ALL[10]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[11].0,
+        Highlight::Color(HighlightColor::ALL[11]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[12].0,
+        Highlight::Color(HighlightColor::ALL[12]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[13].0,
+        Highlight::Color(HighlightColor::ALL[13]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[14].0,
+        Highlight::Color(HighlightColor::ALL[14]),
+    ),
+    own(
+        HIGHLIGHT_COLORS[15].0,
+        Highlight::Color(HighlightColor::ALL[15]),
+    ),
 ]);
 
 /// `ST_ThemeColor`: each slot of the theme's color scheme, the text and background names as

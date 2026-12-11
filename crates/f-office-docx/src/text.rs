@@ -9,9 +9,10 @@ use f_office_fonts::{
 use f_office_units::Length;
 
 use crate::character_class::{CharacterClass, in_code_page_1252};
-use crate::props::{BidiLanguageClass, EastAsianScript, FontRef, RunProps};
+use crate::props::{BidiLanguageClass, EastAsianScript, FontRef, Highlight, RunProps};
 use crate::styles::{
-    EastAsianCharset, EntryScript, FontClass, FontEntry, FontTable, SpaceBalance, Theme,
+    EastAsianCharset, EntryScript, EntrySet, FontClass, FontEntry, FontTable, SetSource,
+    SpaceBalance, Theme,
 };
 use crate::{ChosenFace, FaceMetrics, Fonts};
 
@@ -213,15 +214,50 @@ impl SplitClass {
 const BIG5_YAHEI_NAME: FamilyName = FamilyName::from_static("標楷體");
 
 /// The font that Word draws both the East Asian and the Latin text of a missing font with
-/// when the font's entry in the font table names an East Asian character set.
-fn charset_stand_in(name: &FamilyName, charset: EastAsianCharset) -> FamilyName {
+/// when the font's entry in the font table names an East Asian character set: the font of the
+/// name, where the name has its own, or else the font that `of_set` gives for the one font of
+/// the set.
+fn charset_stand_in(
+    name: &FamilyName,
+    charset: EastAsianCharset,
+    of_set: impl FnOnce(FamilyName) -> FamilyName,
+) -> FamilyName {
     match charset {
         EastAsianCharset::Big5 if *name == BIG5_YAHEI_NAME => MISSING_EAST_ASIAN,
-        EastAsianCharset::Big5 => FamilyName::from_static("Microsoft JhengHei"),
-        EastAsianCharset::Gb2312 => MISSING_EAST_ASIAN,
-        EastAsianCharset::ShiftJis => FamilyName::from_static("Yu Gothic"),
-        EastAsianCharset::Hangul => FamilyName::from_static("Malgun Gothic"),
+        EastAsianCharset::Big5 => of_set(FamilyName::from_static("Microsoft JhengHei")),
+        EastAsianCharset::Gb2312 => of_set(MISSING_EAST_ASIAN),
+        EastAsianCharset::ShiftJis => of_set(FamilyName::from_static("Yu Gothic")),
+        EastAsianCharset::Hangul => of_set(FamilyName::from_static("Malgun Gothic")),
     }
+}
+
+/// The serif font of an East Asian set, which a missing font whose font table entry names the
+/// set and the font class roman gives way to where the target decides by the class: `MingLiU`
+/// for Big5 that only the Unicode range of Bopomofo names, `PMingLiU` for other Big5; Shift JIS has
+/// none.
+const fn charset_serif(set: EntrySet) -> Option<FamilyName> {
+    match (set.set, set.source) {
+        (EastAsianCharset::ShiftJis, _) => None,
+        (EastAsianCharset::Hangul, _) => Some(FamilyName::from_static("Batang")),
+        (EastAsianCharset::Gb2312, _) => Some(FamilyName::from_static("SimSun")),
+        (EastAsianCharset::Big5, SetSource::CodePage) => Some(FamilyName::from_static("PMingLiU")),
+        (EastAsianCharset::Big5, SetSource::BopomofoRange) => {
+            Some(FamilyName::from_static("MingLiU"))
+        }
+    }
+}
+
+/// What a missing font's font table entry gives its text, by the target's choice of the parts
+/// of the entry that name an East Asian set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissingFontSet {
+    /// The font of this set draws its Latin and its East Asian text.
+    Set(EntrySet),
+    /// No set: its East Asian text takes `Microsoft YaHei`.
+    YaHei,
+    /// No set: its East Asian text starts from the Latin fallback, which has no East Asian
+    /// glyphs, and takes the fonts that Word tries for missing glyphs.
+    LatinFallback,
 }
 
 /// The script of the text that a face is chosen for.
@@ -314,9 +350,15 @@ pub const LINE_END_HYPHEN: char = '\u{E02D}';
 /// The glyphs of a run that come right after a format character (U+200B to U+200F, U+202A
 /// to U+202E, U+FEFF), which draws nothing and which the shaper leaves out: their indices in
 /// the glyphs that the shaper pushes. The zero width non-joiner among them stops the joining
-/// of the letters on its two sides first.
+/// of the letters on its two sides first. The direction marks among them (U+200E, U+200F) are
+/// also noted with their characters, for the line's fit ([`Glyph::fit_face`]).
 #[derive(Default)]
-struct FormatCharacters(Vec<usize>);
+struct FormatCharacters {
+    /// The indices of the glyphs that come right after a format character.
+    after: Vec<usize>,
+    /// The direction marks, each with the index of the glyph that comes right after it.
+    marks: Vec<(usize, char)>,
+}
 
 impl FormatCharacters {
     /// Notes the character `ch` of the run's text, which the shaper looks at while the next
@@ -326,7 +368,10 @@ impl FormatCharacters {
             ch.and_then(script::invisible_kind),
             Some(script::InvisibleKind::Format)
         ) {
-            self.0.push(at);
+            self.after.push(at);
+        }
+        if let Some(mark @ ('\u{200E}' | '\u{200F}')) = ch {
+            self.marks.push((at, mark));
         }
     }
 
@@ -338,9 +383,39 @@ impl FormatCharacters {
         }
     }
 
+    /// Gives the face that each noted direction mark takes as a character of a run whose faces
+    /// are `faces`, as the fit face ([`Glyph::fit_face`]) to the glyph after the mark, or to the
+    /// run's last glyph for a mark at the end of the run, whose glyphs start at `start`, where
+    /// the glyph has no fit face of its own: the face of its slot, or in the complex script slot
+    /// of a run whose other characters of complex script text keep the letters' face while the
+    /// line's fit counts them in the face of the missing font's Latin text
+    /// ([`OthersFace::Fitted`]), that face. `all_complex` says whether every character of the
+    /// run takes the complex script slot.
+    fn fit_marks(&self, faces: &RunFaces, all_complex: bool, out: &mut [Glyph], start: usize) {
+        for &(at, mark) in &self.marks {
+            let slot = face_slot(mark, false, (all_complex, faces.hinted));
+            let face = match (slot, faces.complex_others) {
+                (FaceSlot::Complex, Some(OthersFace::Fitted(fitted))) => Some(fitted),
+                _ => faces.of(slot, mark),
+            };
+            let index = if at < out.len() {
+                Some(at)
+            } else {
+                out.len().checked_sub(1)
+            };
+            if let Some(glyph) = index
+                .filter(|&index| index >= start)
+                .and_then(|index| out.get_mut(index))
+                .filter(|glyph| glyph.fit_face.is_none())
+            {
+                glyph.fit_face = face;
+            }
+        }
+    }
+
     /// Marks each noted glyph of `out` (`Glyph::left_out_before`).
-    fn mark(self, out: &mut [Glyph]) {
-        for at in self.0 {
+    fn mark(&self, out: &mut [Glyph]) {
+        for &at in &self.after {
             if let Some(glyph) = out.get_mut(at) {
                 glyph.left_out_before = LeftOutBefore::FormatCharacter;
             }
@@ -405,9 +480,10 @@ use look::{
     math_ink_below, math_size_and_rise, outline, scale, size_and_rise, spread, superscript_cap,
 };
 pub use radical::RadicalLengths;
+pub(crate) use script::mirror;
 use script::{
     FaceSlot, HintLanguage, HintedLatin, HintedSet, SymbolFont, complex_script, face_slot,
-    font_side, mirror, mirrored, numeric_at, symbol_stand_in, takes_east_asian_face, upper,
+    font_side, mirrored, numeric_at, symbol_stand_in, takes_east_asian_face, upper,
 };
 pub(crate) use shadow::legacy_offset;
 
@@ -1241,7 +1317,7 @@ impl<'a> Shaper<'a> {
             f_office_units::div_round((base_units + kern_units) * per_em, em)
         };
         Some(
-            f_office_units::binary32::Binary32::nearest(
+            f_office_units::binary::Binary32::nearest(
                 i128::from(device_scaled),
                 i128::from(device_avg),
             )
@@ -1769,9 +1845,9 @@ impl<'a> Shaper<'a> {
 
     /// Gives each glyph of `glyphs`, the glyphs of a run whose faces are `faces`, that is an other
     /// character of its complex script text and keeps the letters' face where the line's fit
-    /// counts it in another face ([`OthersFace::Fitted`]), the difference of its advance in that
-    /// face and in its own ([`Glyph::fit_difference`]). `all_complex` says whether every
-    /// character of the run takes the complex script slot.
+    /// counts it in another face ([`OthersFace::Fitted`]), that face ([`Glyph::fit_face`]) and
+    /// the difference of its advance in that face and in its own ([`Glyph::fit_difference`]).
+    /// `all_complex` says whether every character of the run takes the complex script slot.
     fn count_fit_differences(&self, faces: &RunFaces, all_complex: bool, glyphs: &mut [Glyph]) {
         let (Some(OthersFace::Fitted(fitted)), Some(letters)) =
             (faces.complex_others, faces.complex)
@@ -1784,6 +1860,7 @@ impl<'a> Shaper<'a> {
                 && !complex_script(g.ch)
                 && face_slot(g.ch, false, (all_complex, faces.hinted)) == FaceSlot::Complex
         }) {
+            glyph.fit_face = Some(fitted);
             if let (Some(fit), Some(own)) =
                 (self.glyph(fitted, glyph.ch), self.glyph(letters, glyph.ch))
             {
@@ -1971,7 +2048,7 @@ impl<'a> Shaper<'a> {
                 (props.underline, props.strike),
                 props.changed.unwrap_or(false),
             ),
-            background: background(props),
+            background: background(props, &self.settings),
             background_source: face::BackgroundSource::Shading,
             rise,
             raised,
@@ -2049,7 +2126,7 @@ impl<'a> Shaper<'a> {
             }
         }
         face.color = color;
-        face.background_source = if props.highlight.and_then(crate::props::Color::rgb).is_some() {
+        face.background_source = if props.highlight.and_then(Highlight::color).is_some() {
             face::BackgroundSource::Highlight
         } else {
             face::BackgroundSource::Shading
@@ -2317,6 +2394,7 @@ impl<'a> Shaper<'a> {
             all_complex,
             out.get_mut(start..).unwrap_or_default(),
         );
+        format_characters.fit_marks(&faces, all_complex, out, start);
         self.finish_run(props, out.get_mut(start..).unwrap_or_default());
     }
 
@@ -2868,6 +2946,7 @@ impl<'a> Shaper<'a> {
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             fit_difference: Length::ZERO,
+            fit_face: None,
             written: self.written_width(f, shaped.glyph),
             part: false,
             label: false,
@@ -2946,6 +3025,26 @@ impl<'a> Shaper<'a> {
             face.scale(units)
         };
         glyph.advance += scaled(own_units) - scaled(old_units);
+    }
+
+    /// The glyph that the page draws for `glyph`, with its written width: its own glyph, or,
+    /// where its face lacks its character, the glyph that the target draws in its place, such as
+    /// the face's space glyph for white space. The glyph's widths on the line stay those of its
+    /// own glyph.
+    pub(crate) fn drawn_id(&self, glyph: &Glyph) -> (u32, Option<u16>) {
+        if glyph.id != 0 {
+            return (glyph.id, glyph.written);
+        }
+        let Some(face) = self.faces().get(glyph.face) else {
+            return (glyph.id, glyph.written);
+        };
+        match self
+            .settings
+            .missing_glyph(glyph.ch, self.fonts.glyph(face.font, ' '))
+        {
+            0 => (glyph.id, glyph.written),
+            id => (id, self.written_width(face, id)),
+        }
     }
 
     /// The glyph whose widths the glyph `glyph` takes ([`Self::width_glyph_of`]): its own id
@@ -4016,6 +4115,7 @@ impl<'a> Shaper<'a> {
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             fit_difference: Length::ZERO,
+            fit_face: None,
             written,
             part: false,
             label: false,
@@ -4798,9 +4898,12 @@ impl<'a> Shaper<'a> {
         let first = written
             .and_then(|f| f.split_once(','))
             .map(|(head, _)| FamilyName::new(head.trim()));
-        // A missing font whose font table entry names an East Asian character set gives way
-        // to that set's font for East Asian and Latin text, and any other missing East Asian
-        // font to Microsoft YaHei for East Asian text.
+        // A missing font whose font table entry names an East Asian set gives way to that set's
+        // font for East Asian and Latin text. The entry names it by its character set, or,
+        // where the target reads the signature too, by the signature's code pages or range of
+        // Bopomofo, for a name that the target has no substitute of its own for. The East Asian
+        // text of any other missing font takes Microsoft YaHei, or, where the target reads the
+        // signature, starts from the target's substitute or the fallback of a missing font.
         // A named complex script font that is missing gives way to Arial for complex script
         // text, or, where the target decides by the font table, to a font by its entry; text
         // that names no font keeps Word's default.
@@ -4808,12 +4911,34 @@ impl<'a> Shaper<'a> {
             self.settings
                 .missing_complex_font(|| self.missing_complex_by_table(family))
         };
-        let charset = family.and_then(|family| {
-            let set = self.table.east_asian_charset(family)?;
-            Some(charset_stand_in(family, set))
+        let set = family.map(|family| {
+            let charset = self.table.east_asian_charset(family).map(|set| EntrySet {
+                set,
+                source: SetSource::CodePage,
+            });
+            self.settings.missing_font_set(charset, || {
+                self.fonts
+                    .family_substitute_name(family)
+                    .is_none()
+                    .then(|| self.table.signature_set(family))
+                    .flatten()
+            })
         });
+        let charset = family.zip(set).and_then(|(family, set)| {
+            let MissingFontSet::Set(set) = set else {
+                return None;
+            };
+            Some(charset_stand_in(family, set.set, |set_font| {
+                self.settings
+                    .charset_face(set_font, set, || self.table.entry(family))
+            }))
+        });
+        let unset = match set {
+            Some(MissingFontSet::LatinFallback) => None,
+            Some(MissingFontSet::YaHei | MissingFontSet::Set(_)) | None => Some(MISSING_EAST_ASIAN),
+        };
         let of_script = match script {
-            Script::EastAsian => [charset, Some(MISSING_EAST_ASIAN)],
+            Script::EastAsian => [charset, unset],
             Script::Complex => [family.map(complex), None],
             Script::Latin | Script::ComplexOthers => [charset, None],
         };

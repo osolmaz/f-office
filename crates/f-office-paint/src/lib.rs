@@ -30,7 +30,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use f_office_fonts::FontId;
-use f_office_units::binary32::Binary32;
+use f_office_units::binary::Binary32;
 use f_office_units::{Length, div_round, div_round_i128};
 
 mod color_effect;
@@ -1585,6 +1585,7 @@ pub struct Writer {
     palette_density: Option<PaletteDensity>,
     picture_crop: PictureCrop,
     alpha_mix: AlphaMix,
+    color_effects: ColorEffectsOrder,
     linear_limit: LinearLimit,
 }
 
@@ -1628,6 +1629,20 @@ impl PictureCrop {
     pub const fn keeps_visible_part(self) -> bool {
         !matches!(self, Self::WholeFileUnderClip)
     }
+}
+
+/// When a writer applies a picture's color effects, such as gray or black and white, to a
+/// picture that it resamples ([`Writer::with_color_effects`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ColorEffectsOrder {
+    /// To the resampled pixels: the writer resamples the file's pixels and the picture's
+    /// effects apply as the picture is drawn.
+    AfterResampling,
+    /// To the file's own pixels: the writer applies the picture's effects first, resamples
+    /// the result and writes it, so a black and white picture keeps the filter's gray levels
+    /// at its edges.
+    BeforeResampling,
 }
 
 /// The quality of the tables of ITU-T T.81 Annex K at which a writer writes a JPEG picture
@@ -1864,6 +1879,7 @@ impl Writer {
                 palette_density: None,
                 picture_crop: PictureCrop::WholeFileUnderClip,
                 alpha_mix: AlphaMix::Plain,
+                color_effects: ColorEffectsOrder::AfterResampling,
                 linear_limit: DEFAULT_LINEAR_LIMIT,
             })
         } else {
@@ -1983,6 +1999,25 @@ impl Writer {
     #[must_use]
     pub const fn alpha_mix(&self) -> AlphaMix {
         self.alpha_mix
+    }
+
+    /// The same writer, which applies a picture's color effects to a picture that it
+    /// resamples as `order` says ([`ColorEffectsOrder`]). A new writer applies them after the
+    /// resampling.
+    #[must_use]
+    pub const fn with_color_effects(self, order: ColorEffectsOrder) -> Self {
+        Self {
+            color_effects: order,
+            ..self
+        }
+    }
+
+    /// When the writer applies a picture's color effects to a picture that it resamples
+    /// ([`Self::with_color_effects`]). This crate holds no decoder, so the output stage
+    /// resamples the files.
+    #[must_use]
+    pub const fn color_effects(&self) -> ColorEffectsOrder {
+        self.color_effects
     }
 
     /// The same writer, whose filter resamples the pictures that `limit` names by the linear

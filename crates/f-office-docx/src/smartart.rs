@@ -398,18 +398,11 @@ fn run_props(
     let size = reader.bounded_font_size(
         hundredths * base.scale / DRAWING_WHOLE / (PERCENT / HALF_POINTS_PER_POINT),
     );
-    // `kern` names the smallest size, in hundredths of a point, at which the run is kerned
-    // (ECMA-376 Part 1, 21.1.2.3.9), and a value below 0 does not read. The threshold in half
-    // points is the smallest whole one at or above it, and 0 kerns every size. A run without
-    // a value that reads keeps the `w:kern` that the layout gives it from the styles part.
-    let per_half_point = PERCENT / HALF_POINTS_PER_POINT;
+    // A `kern` of 0 kerns every size, as the standard says. A run without a `kern` that reads
+    // keeps the `w:kern` that the layout gives it from the styles part.
     let kern = rpr
-        .and_then(|n| {
-            reader.or_missing_in(n, (None, "kern"), |value| {
-                f_office_drawingml::integer(value).filter(|hundredths| *hundredths >= 0)
-            })
-        })
-        .map(|hundredths| ((hundredths + per_half_point - 1) / per_half_point).max(1));
+        .and_then(|n| reader.kerned_size(n))
+        .map(|half_points| half_points.max(1));
     let on = |name: &str| attribute(name).is_some_and(f_office_drawingml::boolean);
     let font = rpr
         .and_then(|n| doc.child(n, A, "latin"))

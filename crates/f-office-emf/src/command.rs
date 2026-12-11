@@ -9,6 +9,7 @@ use crate::geometry::{Part, Point, Rectangle, Size};
 use crate::map::{Affine, MapMode};
 use crate::player::{BLACK, WHITE};
 use crate::read;
+use crate::stroke::Join;
 use crate::{Horizontal, RecordType, TextAlign, Vertical, Warning, Warnings, codes};
 
 /// What a decoder made of a record.
@@ -512,16 +513,19 @@ pub(crate) struct Pen {
     pub(crate) width: Option<f64>,
     pub(crate) style: PenStyle,
     pub(crate) cap: StrokeCap,
+    pub(crate) join: Join,
 }
 
 impl Pen {
-    /// A solid pen of `color` and `width` with round caps.
+    /// A solid pen of `color` and `width` with round caps and miter joins, as a pen that states no
+    /// join draws.
     pub(crate) const fn solid(color: Option<Rgb>, width: Option<f64>) -> Self {
         Self {
             color,
             width,
             style: PenStyle::Solid,
             cap: StrokeCap::Round,
+            join: Join::Miter,
         }
     }
 }
@@ -635,6 +639,20 @@ pub(crate) const fn pen_cap(style: u32) -> StrokeCap {
     }
 }
 
+/// Decodes the join style of a geometric extended pen from its `PS_JOIN_*` bits (round when they
+/// hold none). A pen that states no join, a cosmetic one or one of `CreatePen`, draws miter
+/// joins.
+pub(crate) const fn pen_join(style: u32) -> Join {
+    if style & codes::PS_GEOMETRIC == 0 {
+        return Join::Miter;
+    }
+    match style & codes::PS_JOIN_MASK {
+        codes::PS_JOIN_BEVEL => Join::Bevel,
+        codes::PS_JOIN_MITER => Join::Miter,
+        _ => Join::Round,
+    }
+}
+
 /// Whether a brush style fills as the player fills: solid (`BS_SOLID`) or not at all
 /// (`BS_NULL`). Hatches and patterns are not drawn.
 pub(crate) fn plain_brush(style: u32) -> bool {
@@ -662,6 +680,7 @@ pub(crate) fn pen(
         width: (width > 0.0).then_some(width),
         style: pen_style(style, None),
         cap: pen_cap(style),
+        join: Join::Miter,
     }
 }
 

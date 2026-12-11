@@ -7,7 +7,9 @@
 
 use f_office_units::Length;
 use f_office_units::measure::{decimal_thousandths, universal_measure};
-use f_office_units::scale::{HALF_POINTS_PER_POINT, THOUSANDTHS, TWIPS_PER_INCH, TWIPS_PER_POINT};
+use f_office_units::scale::{
+    HALF_POINTS_PER_POINT, PERCENT, THOUSANDTHS, TWIPS_PER_INCH, TWIPS_PER_POINT,
+};
 use f_office_xml::NodeId;
 
 use crate::params::{MAX_FONT_SIZE, MAX_LINE_MULTIPLE};
@@ -61,6 +63,18 @@ impl PartReader<'_> {
             self.limit_reached(Limit::LineMultiple);
         }
         n.clamp(-MAX_LINE_MULTIPLE, MAX_LINE_MULTIPLE)
+    }
+
+    /// The smallest kerned size, in half points, of the DrawingML run properties `node`: their
+    /// `kern` (ECMA-376 Part 1, 21.1.2.3.9), the smallest size in hundredths of a point at
+    /// which the run's characters are kerned, as the smallest whole half point at or above it.
+    /// A value below 0 or not a number does not read, with a warning.
+    pub(crate) fn kerned_size(&mut self, node: NodeId) -> Option<i64> {
+        let per_half_point = PERCENT / HALF_POINTS_PER_POINT;
+        self.or_missing_in(node, (None, "kern"), |value| {
+            f_office_drawingml::integer(value).filter(|hundredths| *hundredths >= 0)
+        })
+        .map(|hundredths| (hundredths + per_half_point - 1) / per_half_point)
     }
 
     /// The whole number of the attribute `name` of `node`, as [`whole`] reads it, such as a

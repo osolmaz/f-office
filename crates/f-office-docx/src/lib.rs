@@ -201,6 +201,9 @@ pub enum KerningTable {
     FaceSource,
     /// The face's `kern` table alone: no pair of a face without one.
     KernTable,
+    /// The `kern` feature of `GPOS` alone: no pair of a face without one, whatever its `kern`
+    /// table holds.
+    KernFeature,
 }
 
 /// One command of a glyph's outline in whole font units, with y growing upwards from the
@@ -792,6 +795,45 @@ pub(crate) fn layout_with_fonts(
     lay_out_parsed(package, parsed, (fonts, art), &profile)
 }
 
+/// What [`read_unlaid`] gives: the paragraphs and tables of the body, the tracked revisions and
+/// the comments of a DOCX package, read without the layout and so without fonts. No text block
+/// has pages, and no revision or comment has boxes.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Unlaid {
+    /// The paragraphs and tables of the body in order, without pages.
+    pub text_blocks: Vec<TextBlock>,
+    /// Tracked revisions, without boxes.
+    pub revisions: Vec<Revision>,
+    /// Comments, without boxes.
+    pub comments: Vec<CommentInfo>,
+}
+
+/// Reads a DOCX package as [`layout_lines`] does, up to the layout, and gives what a reader of
+/// the document lists without it, with the warnings of the reading.
+///
+/// # Errors
+///
+/// Returns an error when the configuration does not resolve, or the package or one of its parts
+/// cannot be read.
+pub fn read_unlaid(package: &Package, options: &Options) -> Result<Warned<Unlaid>, Error> {
+    let profile = options.profile().map_err(Error::Configuration)?;
+    let parsed = ParsedDocx::parse(package, options, &profile)?;
+    let toc = parsed.body.table_of_contents.as_ref();
+    let text_blocks = text_blocks::text_blocks(&parsed.body.blocks, &[], (&parsed.styles, toc));
+    // Without lines, the text map gives no boxes.
+    let text_map = TextMap::default();
+    let markup_mode = parsed.reader.effective_markup_mode();
+    let revisions = revisions::resolve(parsed.revisions, &text_blocks, &text_map, markup_mode);
+    let comments = comments::resolve(parsed.raw_comments, &text_blocks, &text_map);
+    let unlaid = Unlaid {
+        text_blocks,
+        revisions,
+        comments,
+    };
+    Ok(Warned::new(unlaid, parsed.warnings))
+}
+
 /// Parsed document parts shared between synchronous [`layout_lines`] and resumable
 /// [`PreparedDocx`].
 pub(crate) struct ParsedDocx {
@@ -799,6 +841,7 @@ pub(crate) struct ParsedDocx {
     pub(crate) quirks: quirks::Quirks,
     pub(crate) device: grid::Device,
     pub(crate) zone_minutes: i32,
+    pub(crate) screen: Option<configuration::ScreenPixels>,
     pub(crate) proofing_languages: Option<Vec<f_office_hyphenate::Language>>,
     pub(crate) hyphenation_patterns: HyphenationPatterns,
     pub(crate) main: String,
@@ -910,6 +953,7 @@ impl ParsedDocx {
             quirks,
             device,
             zone_minutes,
+            screen: profile.screen(),
             proofing_languages: profile.proofing_languages().map(<[_]>::to_vec),
             hyphenation_patterns: options.hyphenation_patterns.clone(),
             main,
@@ -950,6 +994,7 @@ fn lay_out_parsed(
         quirks,
         device,
         zone_minutes,
+        screen,
         proofing_languages,
         hyphenation_patterns,
         main,
@@ -994,6 +1039,7 @@ fn lay_out_parsed(
         file_name: file_name.as_deref(),
         properties,
         zone_minutes,
+        screen,
         earlier: EarlierPass::default(),
         balloon_label,
         art,
@@ -1013,7 +1059,7 @@ fn lay_out_parsed(
         pass,
         (&body, &styles, paragraphs),
         (html_divs, fonts, profile.writer()),
-        (revisions, raw_comments, markup_mode, &authors),
+        (revisions, raw_comments, markup_mode),
         warnings,
     )
 }
@@ -1035,11 +1081,10 @@ impl LaidOut {
             &dyn Fonts,
             f_office_paint::Writer,
         ),
-        (raw_revisions, raw_comments, markup_mode, authors): (
+        (raw_revisions, raw_comments, markup_mode): (
             Vec<revisions::RawRevision>,
             Vec<comments::RawComment>,
             MarkupMode,
-            &authors::AuthorPalette,
         ),
         mut warnings: Warnings,
     ) -> Result<Warned<Self>, Error> {
@@ -1056,11 +1101,7 @@ impl LaidOut {
         let text_map = TextMap::new(paragraphs, &lines, turned);
         let revisions = revisions::resolve(raw_revisions, &text_blocks, &text_map, markup_mode);
         let comments = comments::resolve(raw_comments, &text_blocks, &text_map);
-        let list = if markup_mode == MarkupMode::AllMarkup {
-            layout::markup::paint_comment_highlights(pass.list, &comments, authors)
-        } else {
-            pass.list
-        };
+        let list = pass.list;
         let bookmark_pages = pass.bookmarks.into_iter().collect();
         let laid_out = Self {
             text_blocks,

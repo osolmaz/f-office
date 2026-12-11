@@ -5,7 +5,7 @@
 //! in whole mm and in dots gives the frame side of the page's side, and the entry is `80 D u / R`,
 //! held as the nearest binary32 number.
 
-use f_office_units::binary32::Binary32;
+use f_office_units::binary::Binary32;
 use f_office_units::scale::{PERCENT, TENTHS, TENTHS_OF_MM_PER_INCH, THOUSANDTHS};
 use f_office_units::{Length, div_round, div_round_i128, lowest_terms};
 

@@ -2834,6 +2834,66 @@ fn draws_a_check_box_with_the_stroke_side_and_sizing_run_of_each_target() {
 }
 
 #[test]
+fn draws_a_check_box_of_a_right_to_left_paragraph_where_each_target_puts_it() {
+    use crate::quirks::{CheckBoxSide, RightToLeftCheckBoxPlace};
+    // A right-to-left paragraph that holds only a check box of 10 pt, whose runs are right to
+    // left.
+    let rpr = r#"<w:rPr><w:rtl/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>"#;
+    let body = format!(
+        concat!(
+            r#"<w:p><w:pPr><w:bidi/></w:pPr><w:r>{rpr}<w:fldChar w:fldCharType="begin"><w:ffData><w:checkBox><w:sizeAuto/></w:checkBox></w:ffData></w:fldChar></w:r>"#,
+            r#"<w:r>{rpr}<w:instrText xml:space="preserve"> FORMCHECKBOX </w:instrText></w:r>"#,
+            r#"<w:r>{rpr}<w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+        ),
+        rpr = rpr
+    );
+    // Letter paper with margins of 1 inch: the line ends at 540 pt.
+    let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>"#;
+    let bytes = crate::tests::package(&body, "", page);
+    let package = f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+    let point = Length::from_points(1).unwrap();
+    let line_end = point * 540;
+    let mut places = Vec::new();
+    for target in crate::Target::all() {
+        let profile = crate::profile::Profile::of(target).unwrap();
+        let (device, quirks) = (profile.device(), profile.quirks());
+        let options = crate::Options {
+            configuration: crate::Configuration::of(target),
+            ..crate::Options::default()
+        };
+        let list = crate::layout(&package, (&Fake, &crate::ArtPictures::new()), &options)
+            .unwrap()
+            .value;
+        // The fake font's single line is its size, which is the box's cell.
+        let cell = device.snap(point * 10);
+        let stroke = device.snap(Length::from_units(point.units() * 72 / 100));
+        let side = match quirks.check_box_side {
+            CheckBoxSide::ThreeStrokes => cell - stroke * 3,
+            CheckBoxSide::ThreeStrokesAndDot => cell - stroke * 3 - device.dots(1),
+        };
+        let lefts = list.pages()[0]
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                f_office_paint::Item::Rect(r) => Some(r.x),
+                _ => None,
+            });
+        let left = lefts.min().unwrap();
+        match quirks.right_to_left_check_box_place {
+            // The square stands in its room, which ends at the line's end.
+            RightToLeftCheckBoxPlace::InRoom => {
+                assert!(left + side + stroke <= line_end, "{target}");
+            }
+            // The square starts right of the room's right end, the line's end.
+            RightToLeftCheckBoxPlace::PastRoom => assert!(left > line_end, "{target}"),
+        }
+        places.push(quirks.right_to_left_check_box_place);
+    }
+    assert!(places.contains(&RightToLeftCheckBoxPlace::InRoom));
+    assert!(places.contains(&RightToLeftCheckBoxPlace::PastRoom));
+}
+
+#[test]
 fn counts_check_box_widths_at_center_right_and_decimal_tab_stops() {
     let cb = concat!(
         r#"<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:checkBox><w:sizeAuto/></w:checkBox></w:ffData></w:fldChar></w:r>"#,

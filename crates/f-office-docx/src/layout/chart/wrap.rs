@@ -560,19 +560,7 @@ pub(super) fn truncate_with_ellipsis(
     }
     wrapped.lines.truncate(max_lines);
     if let Some(last) = wrapped.lines.last_mut() {
-        let mut base = last.trim_end_matches(' ').to_owned();
-        loop {
-            let candidate = format!("{base}\u{2026}");
-            if base.is_empty() || measure(&candidate)? <= limit {
-                *last = candidate;
-                break;
-            }
-            if let Some(shorter) = drop_last_token(&base) {
-                base = shorter.to_owned();
-            } else {
-                base.pop();
-            }
-        }
+        *last = cut_with_ellipsis(last, limit, &mut measure)?;
     }
     let mut widest = Length::ZERO;
     for line in &wrapped.lines {
@@ -583,6 +571,29 @@ pub(super) fn truncate_with_ellipsis(
     }
     wrapped.widest = widest;
     Some(())
+}
+
+/// The start of `text` cut short with `'\u{2026}'` so that it fits within `limit`: the trailing
+/// spaces left out, then whole trailing space- or hyphen-separated tokens dropped while the
+/// start with the ellipsis is wider than `limit`, then single characters once one token is
+/// left. The ellipsis alone when nothing fits.
+pub(super) fn cut_with_ellipsis(
+    text: &str,
+    limit: Length,
+    mut measure: impl FnMut(&str) -> Option<Length>,
+) -> Option<String> {
+    let mut base = text.trim_end_matches(' ').to_owned();
+    loop {
+        let candidate = format!("{base}\u{2026}");
+        if base.is_empty() || measure(&candidate)? <= limit {
+            return Some(candidate);
+        }
+        if let Some(shorter) = drop_last_token(&base) {
+            base = shorter.to_owned();
+        } else {
+            base.pop();
+        }
+    }
 }
 
 /// Drops the last space- or internal-hyphen-separated token from `text` (preserving a hyphen

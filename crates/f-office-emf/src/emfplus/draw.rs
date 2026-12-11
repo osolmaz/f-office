@@ -252,7 +252,12 @@ pub(super) fn stroke_figures(
         if let Some(pat) = pattern.as_deref() {
             commands.extend(stroke::dashed_line(&pts, half, pat, pen.cap)?);
         } else {
-            commands.extend(stroke::line(&pts, half, pen.cap, figure.closed)?);
+            commands.extend(stroke::line(
+                &pts,
+                half,
+                (pen.cap, pen.join),
+                figure.closed,
+            )?);
         }
     }
     fill_commands(commands, pen.color, FillRule::NonZero)

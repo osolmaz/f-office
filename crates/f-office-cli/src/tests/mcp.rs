@@ -19,8 +19,9 @@ use crate::Environment;
 use crate::args::OutputKind;
 use crate::context::{Context, GlobalOptions};
 use crate::convert::{self, ConvertRequest};
-use crate::mcp::{DocumentTool, Server, ToolAccess};
+use crate::mcp::Server;
 use crate::output::Notes;
+use crate::tools::{DocumentTool, ToolAccess};
 
 /// A client of a server that runs in this process.
 type Client = RunningService<RoleClient, ClientConfig>;
@@ -449,6 +450,116 @@ async fn refuses_page_images_past_the_limits_of_one_result() {
     client.cancel().await.unwrap();
 }
 
+/// The width and the height of each image of a result, from its PNG file.
+fn image_sizes(result: &CallToolResult) -> Vec<(u32, u32)> {
+    (result.content.iter())
+        .filter_map(|block| block.as_image())
+        .map(|image| {
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(&image.data)
+                .unwrap();
+            let decoder = png::Decoder::new(std::io::Cursor::new(png));
+            let info = decoder.read_info().unwrap();
+            (info.info().width, info.info().height)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn draws_a_region_of_one_page_at_a_higher_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let client = connect(context(&[]), false).await;
+    let result = call(
+        &client,
+        "convert",
+        json!({
+            "file": text(&file), "to": "png", "pages": {"first": 2, "last": 2}, "dpi": 300,
+            "region": {"left_pt": 72, "top_pt": 72, "width_pt": 144, "height_pt": 36}
+        }),
+    )
+    .await;
+    let shown = json!({"left_pt": 72.0, "top_pt": 72.0, "width_pt": 144.0, "height_pt": 36.0});
+    assert_eq!(
+        reply(&result)["pages"],
+        json!([{"page": 2, "width_px": 600, "height_px": 150, "region": shown}])
+    );
+    assert_eq!(image_sizes(&result), [(600, 150)]);
+    // At 72 pixels per inch a pixel is a point: the image shows the part of the box on the page,
+    // from 0 to 20 points across, and from 0 to 11 points down, widened to whole pixels.
+    let cut = call(
+        &client,
+        "convert",
+        json!({
+            "file": text(&file), "to": "png", "pages": {"first": 1, "last": 1}, "dpi": 72,
+            "region": {"left_pt": -10, "top_pt": 0.5, "width_pt": 30, "height_pt": 10}
+        }),
+    )
+    .await;
+    assert_eq!(
+        reply(&cut)["pages"][0]["region"],
+        json!({"left_pt": 0.0, "top_pt": 0.0, "width_pt": 20.0, "height_pt": 11.0})
+    );
+    assert_eq!(image_sizes(&cut), [(20, 11)]);
+    assert_eq!(names(dir.path()), ["doc.docx"]);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn refuses_a_region_that_is_not_one_box_on_one_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &two_pages());
+    let (file, folder) = (text(&file), text(dir.path()));
+    let outdir = dir.path().join("out");
+    let outdir = text(&outdir);
+    let client = connect(context(&[]), false).await;
+    let first = json!({"first": 1, "last": 1});
+    let region = json!({"left_pt": 72, "top_pt": 72, "width_pt": 144, "height_pt": 36});
+    let cases = [
+        (
+            json!({"file": file, "to": "pdf", "outdir": outdir, "region": region}),
+            "\"region\" is a part of a page image",
+        ),
+        (
+            json!({"file": file, "to": "png", "region": region}),
+            "give \"pages\" with one page",
+        ),
+        (
+            json!({"file": file, "to": "png", "pages": {"first": 1, "last": 2}, "region": region}),
+            "give \"pages\" with one page",
+        ),
+        (
+            json!({"file": file, "to": "png", "pages": first, "dpi": 601, "region": region}),
+            "\"dpi\"",
+        ),
+        (
+            json!({"file": file, "to": "png", "pages": first, "region":
+                {"left_pt": 72, "top_pt": 72, "width_pt": 0, "height_pt": 36}}),
+            "is not a box",
+        ),
+        (
+            json!({"file": file, "to": "png", "pages": first, "region":
+                {"left_pt": 10000, "top_pt": 72, "width_pt": 144, "height_pt": 36}}),
+            "lies outside page 1",
+        ),
+        (
+            json!({"file": file, "to": "png", "pages": first, "dpi": 600, "region":
+                {"left_pt": 0, "top_pt": 0, "width_pt": 612, "height_pt": 792}}),
+            "error[limit-exceeded]",
+        ),
+        (
+            json!({"file": folder, "to": "png", "outdir": outdir, "region": region}),
+            "multiple inputs or a folder",
+        ),
+    ];
+    for (arguments, part) in cases {
+        let message = error(&call(&client, "convert", arguments.clone()).await);
+        assert!(message.contains(part), "{arguments}: {message}");
+    }
+    assert_eq!(names(dir.path()), ["doc.docx"]);
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn fails_with_a_tool_error_that_names_the_fix() {
     let dir = tempfile::tempdir().unwrap();
@@ -708,6 +819,7 @@ fn a_cancelled_call_leaves_no_file() {
         outdir: Some(outdir.clone()),
         pages: None,
         dpi: None,
+        region: None,
         markup_mode: crate::args::MarkupArg::NoMarkup,
         overwrite: false,
     };
@@ -853,5 +965,5 @@ fn the_other_tools_read_their_file_and_diff_names_none() {
 fn arguments_that_the_tool_refuses_give_no_access() {
     assert!(access("edit", json!({"file": "a.docx"})).is_err());
     assert!(access("new", json!({"file": "a.docx", "unknown": 1})).is_err());
-    assert!(DocumentTool::named("workspace_state").is_none());
+    assert!(DocumentTool::named("status").is_none());
 }

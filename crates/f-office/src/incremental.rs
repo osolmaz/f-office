@@ -327,6 +327,7 @@ fn post_process_list(
             jpeg_sample: writer.jpeg_sample(),
             crop: writer.picture_crop(),
             alpha_mix: writer.alpha_mix(),
+            color_effects: writer.color_effects(),
             resampling: &|pixels, palette, image| {
                 writer.resampled_size(pixels, (image.width, image.height), palette)
             },

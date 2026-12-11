@@ -1636,7 +1636,7 @@ impl<'p, 'o> Planner<'p, 'o> {
                 };
                 self.additions.reserve_name(&name);
                 if let Some(kind) = kind {
-                    self.additions.content_type(index, &name, kind);
+                    self.additions.content_type(index, &name, kind)?;
                 }
                 if let Some(rel) = rel {
                     let kind = kind.ok_or_else(|| {

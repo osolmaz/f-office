@@ -63,6 +63,14 @@ pub const MODE_15_NUMBER: u32 = 15;
 /// - status: measured
 pub const COMPOUND_LINE_THICK_PARTS: i64 = 3;
 
+/// The compatibility mode of Word 2010, from which Word for Windows fills a highlight in the
+/// colors of `SIX_WEB_HIGHLIGHT_COLORS`; in the modes before it, and without a mode, it takes
+/// those of `HIGHLIGHT_COLORS`.
+///
+/// - unit: compatibility mode
+/// - status: measured
+pub const WEB_HIGHLIGHT_MODE: CompatibilityMode = CompatibilityMode::Mode14;
+
 /// The compatibility mode of Word 2010, from which Word joins standard ligatures that a run
 /// turns on.
 ///
@@ -433,6 +441,15 @@ pub const CHART_AXIS_STEPS: i64 = 10;
 /// - status: measured
 pub const CHART_AXIS_LABEL_ROOM: Length = points(10);
 
+/// The single lines of the chart text, beyond one for each major unit, that the plot area must
+/// hold where the count of major units of a deleted value axis is limited: n units fit when
+/// n plus this many lines of the chart text fit the height of the plot area without category
+/// labels below it.
+///
+/// - unit: lines
+/// - status: measured
+pub const CHART_DELETED_AXIS_LINES: i64 = 2;
+
 /// The largest power of ten, up or down, that the digits of a cached chart value may carry. A
 /// value beyond it does not read, so its chart keeps its empty frame. The 17 digits of a double
 /// carry a power from about -340 to 292, so the limit holds every value that a double can hold.
@@ -517,6 +534,14 @@ pub const CHART_FORMAT_RED: Rgb = Rgb {
 /// - unit: half-points
 /// - status: specified
 pub const CHART_TEXT_SIZE: i64 = 20;
+
+/// The smallest size at which the text of a chart's title or of an axis title is kerned when
+/// neither the title nor the chart space's text (`c:txPr` of `c:chartSpace`) writes `kern`:
+/// 12 pt, as if it wrote `kern="1200"`.
+///
+/// - unit: half-points
+/// - status: measured
+pub const CHART_TITLE_KERN: i64 = 24;
 
 /// The size of a chart title that writes none, in a chart that names its chart style in Word's
 /// form (`c14:style`) and whose chart space's text writes no size, where the target draws a
@@ -851,6 +876,66 @@ pub const CHART_PIE_OUTER_END_WIDTH: (i64, i64) = (127, 125);
 /// - status: measured
 pub const CHART_PIE_OUTER_END_SLIDE: i64 = 3;
 
+/// How far beyond the circle, on its slice's bisector, a pie's data label at the best fit that
+/// does not fit inside its slice puts the near corner or side of its text box without insets:
+/// 2.1 pt.
+///
+/// - unit: points
+/// - status: fitted
+pub const CHART_PIE_BEST_FIT_OUTSIDE_GAP: Length = point_parts(21, 10);
+
+/// How far a pie's data label at the best fit inside its slice, hung from its hanging point on
+/// the bisector, stands inside the circle beyond that point's distance to the farthest corner of
+/// its text box without insets: the point stands this gap and that distance from the circle,
+/// 3.75 pt.
+///
+/// - unit: points
+/// - status: fitted
+pub const CHART_PIE_BEST_FIT_CORNER_GAP: Length = point_parts(375, 100);
+
+/// The pixels on which a pie's data label at the best fit stands: the top left corner of its text
+/// box on lines of the face's win line lies on whole pixels counted from the top left corner of
+/// the chart's frame, its row counted up from the frame's bottom.
+///
+/// - unit: pixels per inch
+/// - status: measured
+pub const CHART_PIE_BEST_FIT_PIXELS_PER_INCH: i64 = 96;
+
+/// The gap across between the text of a pie's moved data label and the end of its leader line,
+/// when the line ends beside the text on its first baseline.
+///
+/// - unit: points
+/// - status: measured
+pub const CHART_LEADER_SIDE_GAP: Length = emus(19_050);
+
+/// The length of the last piece of a pie's leader line, from its bend to its end at the label,
+/// at right angles to the side of the label's text where it ends.
+///
+/// - unit: points
+/// - status: measured
+pub const CHART_LEADER_BEND: Length = emus(57_150);
+
+/// How far the start of a pie's leader line on its slice's arc must lie from the label's text
+/// for the label to get a line: beside the text (from its left or right side), or above or below
+/// its lines (from the top of the first line or the bottom of the last). A label whose line
+/// would start nearer on both gets no line.
+///
+/// - unit: points
+/// - status: measured
+pub const CHART_LEADER_LEAST_GAPS: (Length, Length) = (emus(65_659), emus(76_200));
+
+/// The width of a pie's leader lines when their properties write no line (`a:ln`).
+///
+/// - unit: points
+/// - status: measured
+pub const CHART_LEADER_WIDTH: Length = emus(12_700);
+
+/// The color of a pie's leader lines when their properties write no line (`a:ln`): `000000`.
+///
+/// - unit: RGB
+/// - status: measured
+pub const CHART_LEADER_COLOR: Rgb = Rgb { r: 0, g: 0, b: 0 };
+
 /// The distance from the chart frame's top to the plot area's top, less the title's lines.
 ///
 /// - unit: points
@@ -1015,8 +1100,9 @@ pub const CHART_LINES_BOTTOM: Length = point_parts(1_836, PERCENT);
 /// - unit: thousandths of a point
 /// - status: measured
 pub const CHART_TURNED_LABEL_LEFT: Length = point_parts(10_906, THOUSANDTHS);
-/// The share of the chart frame's height above which the room of turned category labels below
-/// the plot area makes Word cut them short, which F-Office does not draw: a half.
+/// The share of the chart frame's height above which the room of category labels turned 90
+/// degrees below the plot area makes Word wrap them into lines side by side, and above which
+/// F-Office leaves out labels turned 45 degrees beside a manual plot area: a half.
 ///
 /// - unit: a share, as numerator and denominator
 /// - status: limit
@@ -2038,6 +2124,42 @@ pub const ARABIC_CODE_PAGE_BIT: u32 = 6;
 /// - status: specified
 pub const LATIN_CODE_PAGE_BIT: u32 = 0;
 
+/// The bit of the code page 932, Shift JIS, in the `w:csb0` field of a font table entry's font
+/// signature.
+///
+/// - unit: bit number
+/// - status: specified
+pub const SHIFT_JIS_CODE_PAGE_BIT: u32 = 17;
+
+/// The bit of the code page 936, GB 2312, in the `w:csb0` field of a font table entry's font
+/// signature.
+///
+/// - unit: bit number
+/// - status: specified
+pub const GB2312_CODE_PAGE_BIT: u32 = 18;
+
+/// The bit of the code page 949, Korean Wansung, in the `w:csb0` field of a font table entry's
+/// font signature.
+///
+/// - unit: bit number
+/// - status: specified
+pub const WANSUNG_CODE_PAGE_BIT: u32 = 19;
+
+/// The bit of the code page 950, Big5, in the `w:csb0` field of a font table entry's font
+/// signature.
+///
+/// - unit: bit number
+/// - status: specified
+pub const BIG5_CODE_PAGE_BIT: u32 = 20;
+
+/// The bit of the Unicode range Bopomofo in the `w:usb1` field of a font table entry's font
+/// signature, which holds the ranges 32 to 63 of `ulUnicodeRange` in the OpenType `OS/2` table:
+/// the range 51.
+///
+/// - unit: bit number
+/// - status: specified
+pub const BOPOMOFO_RANGE_BIT: u32 = 19;
+
 /// The length of the script subtag of a language tag (BCP 47, RFC 5646 section 2.2.3), such as
 /// `Arab` in `tzm-Arab-MA`, by which the script of a bidi language (`w:lang w:bidi`) is read.
 ///
@@ -2471,6 +2593,20 @@ pub const THREE_D_BLACK_BANDS: [[u8; 3]; 3] = [[192, 192, 192], [96, 96, 96], [0
 /// - status: measured
 pub const THREE_D_WHITE_BANDS: [[u8; 3]; 3] = [[255, 255, 255], [160, 160, 160], [128, 128, 128]];
 
+/// The light and the dark shade of a line of the style `inset` or `outset` in the automatic
+/// color, on a target that draws such lines in two shades (`DepthShades::SpacedTables`).
+///
+/// - unit: red, green and blue
+/// - status: measured
+pub const DEPTH_AUTO_SHADES: [[u8; 3]; 2] = [[240, 240, 240], [160, 160, 160]];
+
+/// The dark shade of a line of the style `inset` or `outset` in a color is each channel of the
+/// color divided by this, rounded down: half of it.
+///
+/// - unit: parts of a channel
+/// - status: measured
+pub const DEPTH_DARK_PARTS: u8 = 2;
+
 /// The most items of a page's body with which a target that draws a table line or a paragraph
 /// border line as its dashes draws them: a piece of a line whose dashes would take the page
 /// beyond this many items is drawn whole, with the warning `limit-reached`
@@ -2508,6 +2644,32 @@ pub const HIGHLIGHT_COLORS: [(&str, [u8; 3]); 16] = [
     ("darkYellow", [128, 128, 0]),
     ("darkGray", [128, 128, 128]),
     ("lightGray", [192, 192, 192]),
+];
+
+/// The colors of the highlight names (`ST_HighlightColor`) in which Word for Windows fills a
+/// highlighted run from `WEB_HIGHLIGHT_MODE`, in the order of `HIGHLIGHT_COLORS`: that table's
+/// color for 10 names, and for `darkBlue`, `darkCyan`, `darkGreen`, `darkRed`, `darkGray` and
+/// `lightGray` the color of the same name in the web's list of named colors.
+///
+/// - unit: red, green and blue
+/// - status: measured
+pub const SIX_WEB_HIGHLIGHT_COLORS: [(&str, [u8; 3]); 16] = [
+    ("black", [0, 0, 0]),
+    ("blue", [0, 0, 255]),
+    ("cyan", [0, 255, 255]),
+    ("green", [0, 255, 0]),
+    ("magenta", [255, 0, 255]),
+    ("red", [255, 0, 0]),
+    ("yellow", [255, 255, 0]),
+    ("white", [255, 255, 255]),
+    ("darkBlue", [0, 0, 139]),
+    ("darkCyan", [0, 139, 139]),
+    ("darkGreen", [0, 100, 0]),
+    ("darkMagenta", [128, 0, 128]),
+    ("darkRed", [139, 0, 0]),
+    ("darkYellow", [128, 128, 0]),
+    ("darkGray", [169, 169, 169]),
+    ("lightGray", [211, 211, 211]),
 ];
 
 /// The share in percent of the foreground color in each percent pattern of shading (`ST_Shd`,
@@ -2948,6 +3110,96 @@ pub const CONNECTOR_DOT: Length = point_parts(14, PERCENT);
 /// - status: measured
 pub const CONNECTOR_STEP: Length = point_parts(28, PERCENT);
 
+/// The base of a change mark, the triangle that marks the anchor of a change of formatting or
+/// of a deleted cell at the end of a round balloon's connector, on the page: 2.88 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHANGE_MARK_BASE: Length = point_parts(288, PERCENT);
+
+/// The height of a change mark, from its base to its tip, on the page: 3.00 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHANGE_MARK_HEIGHT: Length = point_parts(300, PERCENT);
+
+/// How far the middle of a change mark's base lies below the middle of the level line that it
+/// ends, on the paper: 0.06 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CHANGE_MARK_DROP: Length = point_parts(6, PERCENT);
+
+/// The width of the line about a change mark, on the paper: 0.144 pt.
+///
+/// - unit: thousandths of a point
+/// - status: measured
+pub const CHANGE_MARK_LINE: Length = point_parts(144, THOUSANDTHS);
+
+/// Where the tip of the change mark of a change of a paragraph's properties lies right of the
+/// text column, on the page: 0.09 pt. The mark points left, and the short level line from the
+/// connector's elbow ends at its base.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const PARAGRAPH_CHANGE_MARK_TIP: Length = point_parts(9, PERCENT);
+
+/// How far the top of the bar of a comment's bracket lies below the top of its line in whole
+/// pixels of the layout device, on the page: 0.47 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const BRACKET_TOP_INSET: Length = point_parts(47, PERCENT);
+
+/// How far the bottom of the bar of a comment's bracket lies above the bottom of its line in
+/// whole pixels of the layout device, on the page: 0.20 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const BRACKET_BOTTOM_INSET: Length = point_parts(20, PERCENT);
+
+/// How far the left edge of the bar of an opening bracket lies left of the left edge of the
+/// fill of the comment's range, on the page: 0.25 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const OPENING_BRACKET_GAP: Length = point_parts(25, PERCENT);
+
+/// How far the left edge of the bar of a closing bracket lies right of the right edge of the
+/// fill of the comment's range, on the page: 0.23 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const CLOSING_BRACKET_GAP: Length = point_parts(23, PERCENT);
+
+/// The width of the bar and of the serifs of a comment's bracket, on the paper: 0.14 pt.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const BRACKET_LINE: Length = point_parts(14, PERCENT);
+
+/// How far the middle of each serif of a comment's bracket runs across and up or down, on the
+/// page: 0.24 pt, two dots of 600 per inch.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const BRACKET_SERIF_RUN: Length = point_parts(24, PERCENT);
+
+/// Where the middle of a serif of a comment's bracket starts from the end of the middle of its
+/// bar, on the page: 0.12 pt above it for the top serif, and 0.12 pt below it and 0.12 pt
+/// toward the range for the bottom serif.
+///
+/// - unit: hundredths of a point
+/// - status: measured
+pub const BRACKET_SERIF_START: Length = point_parts(12, PERCENT);
+
+/// The color of a deleted table cell's round balloon, of its line, its connector and its
+/// change mark, whoever deleted it.
+///
+/// - unit: red, green and blue
+/// - status: measured
+pub const DELETED_CELL_COLOR: [u8; 3] = [239, 112, 188];
+
 /// The extra offset of the page from the top of the paper.
 ///
 /// - unit: tenths of a device dot
@@ -3337,6 +3589,16 @@ pub const VML_PICTURE_PIXELS_PER_INCH: i64 = 96;
 /// - unit: steps per whole
 /// - status: measured
 pub const VML_PICTURE_SCALE_STEPS: i64 = 1_000;
+
+/// The steps of a millimeter in which a target under `WmfForm::ScreenForm` holds the own size
+/// of the WMF file of a VML picture, inline or floating, rounded down, before it rounds that size
+/// to whole pixels of the screen, and the origin of the bounding box of the WMF file of a
+/// DrawingML picture, rounded to the nearest, a half down, where its box starts: hundredths of a
+/// millimeter.
+///
+/// - unit: steps per millimeter
+/// - status: measured
+pub const WMF_SIZE_STEPS_PER_MILLIMETER: u64 = 100;
 
 /// The coordinates of a wrap polygon across a drawing's width and height: from 0 to 21,600.
 ///
@@ -3859,6 +4121,49 @@ pub const SMALLEST_FONT_SIZE: i64 = 1;
 /// - unit: half-points
 /// - status: measured
 pub const TEMPLATE_FONT_SIZE: i64 = 24;
+
+/// The color scheme of the Office theme of Word's default template since 2023, the theme of the
+/// fonts Aptos and Aptos Display, from `a:dk1` to `a:folHlink`, which a document without a theme
+/// part takes for its theme colors on a target with that template.
+///
+/// - unit: red, green and blue
+/// - status: measured
+pub const OFFICE_2023_THEME_COLORS: [[u8; 3]; 12] = [
+    [0x00, 0x00, 0x00],
+    [0xFF, 0xFF, 0xFF],
+    [0x0E, 0x28, 0x41],
+    [0xE8, 0xE8, 0xE8],
+    [0x15, 0x60, 0x82],
+    [0xE9, 0x71, 0x32],
+    [0x19, 0x6B, 0x24],
+    [0x0F, 0x9E, 0xD5],
+    [0xA0, 0x2B, 0x93],
+    [0x4E, 0xA7, 0x2E],
+    [0x46, 0x78, 0x86],
+    [0x96, 0x60, 0x7D],
+];
+
+/// The color scheme of the Office theme of Word's default template from 2013 to 2022, the theme
+/// of the fonts Calibri and Calibri Light, from `a:dk1` to `a:folHlink`, which a document without
+/// a theme part takes for its theme colors on a target with that template: the colors of that
+/// theme's own theme part.
+///
+/// - unit: red, green and blue
+/// - status: derived
+pub const OFFICE_2013_THEME_COLORS: [[u8; 3]; 12] = [
+    [0x00, 0x00, 0x00],
+    [0xFF, 0xFF, 0xFF],
+    [0x44, 0x54, 0x6A],
+    [0xE7, 0xE6, 0xE6],
+    [0x44, 0x72, 0xC4],
+    [0xED, 0x7D, 0x31],
+    [0xA5, 0xA5, 0xA5],
+    [0xFF, 0xC0, 0x00],
+    [0x5B, 0x9B, 0xD5],
+    [0x70, 0xAD, 0x47],
+    [0x05, 0x63, 0xC1],
+    [0x95, 0x4F, 0x72],
+];
 
 /// The largest font size that a run's `w:sz` or `w:szCs` gives: 2^28 half-points. A larger size
 /// reads as the limit, with the warning `limit-reached` (`Limit::FontSize`), so that a size is

@@ -5,6 +5,7 @@ mod borders;
 mod box_corners;
 mod breaks;
 mod dashes;
+mod fit_room;
 mod frame_bands;
 mod frame_lefts;
 mod frame_pieces;

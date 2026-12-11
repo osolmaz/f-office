@@ -91,12 +91,18 @@ describe("<FOfficeDocs /> headless React 19 wrapper", () => {
 
     el!.dispatchEvent(
       new CustomEvent("open", {
-        detail: { pageCount: 3, zoomSteps: [1], headings: 1, complete: false },
+        detail: {
+          pageCount: 3,
+          zoomSteps: [1],
+          headings: 1,
+          complete: false,
+          empty: false,
+        },
       }),
     );
     el!.dispatchEvent(
       new CustomEvent("pageschange", {
-        detail: { pageCount: 5, headings: 2, complete: true },
+        detail: { pageCount: 5, headings: 2, complete: true, empty: false },
       }),
     );
     el!.dispatchEvent(
@@ -137,11 +143,13 @@ describe("<FOfficeDocs /> headless React 19 wrapper", () => {
       zoomSteps: [1],
       headings: 1,
       complete: false,
+      empty: false,
     });
     expect(onPagesChange).toHaveBeenCalledWith({
       pageCount: 5,
       headings: 2,
       complete: true,
+      empty: false,
     });
     expect(onProgress).toHaveBeenCalledWith({
       stage: "layout",
@@ -310,6 +318,7 @@ describe("<FOfficeDocs /> headless React 19 wrapper", () => {
                   kind: "opened",
                   pageCount: 1,
                   zoomSteps: [0.5, 1, 2],
+                  empty: false,
                   outline: [{ text: "Intro", level: 0 }],
                   memoryBytes: 1024,
                   reqId,

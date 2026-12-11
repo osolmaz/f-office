@@ -1,4 +1,4 @@
-use super::color::parse_color;
+use super::color::{Highlight, HighlightColor, parse_color};
 use super::{
     Alignment, Borders, Color, FontRef, HtmlAutoSpacing, LineSpacing, ListLevel, ListRef,
     OutlineColor, ParaProps, RunProps, TabKind, TabStop, TextOutline, TextShadow, VerticalAlign,
@@ -375,13 +375,19 @@ fn reads_shading_with_its_pattern() {
 fn reads_highlights_and_paragraph_shading() {
     let doc = parse(r#"<w:highlight w:val="yellow"/><w:shd w:val="clear" w:fill="FF0000"/>"#);
     let run = RunProps::read(&mut PartReader::new(&doc), doc.root().unwrap());
-    assert_eq!(run.highlight, Some(Color::Rgb([255, 255, 0])));
+    assert_eq!(
+        run.highlight,
+        Some(Highlight::Color(HighlightColor::Yellow))
+    );
     assert_eq!(run.shading, Some(Color::Rgb([255, 0, 0])));
-    for (name, rgb) in [("darkBlue", [0, 0, 128]), ("lightGray", [192, 192, 192])] {
+    for (name, color) in [
+        ("darkBlue", HighlightColor::DarkBlue),
+        ("lightGray", HighlightColor::LightGray),
+    ] {
         let doc = parse(&format!(r#"<w:highlight w:val="{name}"/>"#));
         assert_eq!(
             RunProps::read(&mut PartReader::new(&doc), doc.root().unwrap()).highlight,
-            Some(Color::Rgb(rgb))
+            Some(Highlight::Color(color))
         );
     }
     let highlight = |value: &str| {
@@ -389,7 +395,7 @@ fn reads_highlights_and_paragraph_shading() {
         RunProps::read(&mut PartReader::new(&doc), doc.root().unwrap()).highlight
     };
     let read = ["none", "Yellow", "", "pink"].map(highlight);
-    assert_eq!(read, [Some(Color::Auto), None, None, None]);
+    assert_eq!(read, [Some(Highlight::None), None, None, None]);
     let doc = parse(r#"<w:shd w:val="clear" w:fill="00FF00"/>"#);
     let para = ParaProps::read(&mut PartReader::new(&doc), doc.root().unwrap());
     assert_eq!(para.shading, Some(Color::Rgb([0, 255, 0])));

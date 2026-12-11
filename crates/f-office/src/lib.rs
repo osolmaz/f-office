@@ -22,6 +22,7 @@ mod review;
 mod search;
 #[cfg(any(test, feature = "development"))]
 pub mod suite;
+mod unlaid;
 
 pub use blank::{BlankDocument, BlankError, PageSize, blank_document};
 pub use block_paths::text_block_paths;
@@ -34,6 +35,7 @@ pub use outline::OutlineEntry;
 pub use redline::redline;
 pub use review::{CommentInfo, MarkupMode, PageBox, Revision, RevisionKind};
 pub use search::{MatchBox, SearchOptions, SearchQuery, TextMatch};
+pub use unlaid::UnlaidDocument;
 
 #[cfg(any(test, feature = "development"))]
 use f_office_docx::PlacedLine;

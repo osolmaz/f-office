@@ -184,6 +184,21 @@ impl Renderer {
             .map_err(Error::Hyphenation)
     }
 
+    /// The fonts and the hyphenation patterns that the renderer has now, for a call of a base
+    /// tool of `foffice` in a page ([`f_office_cli::call_tool`]), so that the call lays out as the
+    /// renderer does. The tools draw no art page borders, as `foffice` draws none.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Busy`] while the renderer adds a font.
+    pub fn tool_layout(&self) -> Result<f_office_cli::ToolLayout, Error> {
+        let fonts = self.fonts.try_borrow().map_err(|_| Error::Busy)?.clone();
+        Ok(f_office_cli::ToolLayout::new(
+            fonts,
+            self.hyphenation.clone(),
+        ))
+    }
+
     /// `options` with the renderer's hyphenation patterns in place of their own: the renderer
     /// lays out with its patterns, as with its fonts and its art pictures.
     pub(crate) fn with_patterns(&self, options: &Options) -> Options {
@@ -390,6 +405,16 @@ impl Document {
     #[must_use]
     pub fn page_count(&self) -> u32 {
         count(self.laid_out.page_count())
+    }
+
+    /// Whether the pages laid out so far draw nothing, as the one page of a new document with
+    /// one empty paragraph. The document is empty when this holds once its layout is complete.
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.laid_out
+            .pages()
+            .iter()
+            .all(|page| page.items().is_empty())
     }
 
     /// Exports the body text as UTF-8 plain text.

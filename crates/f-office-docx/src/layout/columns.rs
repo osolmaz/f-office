@@ -1107,6 +1107,9 @@ impl Layout<'_> {
             same_baseline: _,
             line_floor: _,
             last_bar: _,
+            // A paragraph's first line starts it and its last line takes it (`add_fit_room`), so
+            // it holds nothing between the blocks and rows where the marks are taken.
+            paragraph_fit_room: _,
             // Each paragraph sets it as its lines start and clears it when its fill comes
             // (`paragraph`), so it holds nothing between the blocks and rows where the marks
             // are taken.

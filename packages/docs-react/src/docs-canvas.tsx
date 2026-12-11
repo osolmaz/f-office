@@ -10,14 +10,21 @@ import { cn } from "./ui/utils.js";
 /**
  * Document canvas area inside {@link DocsProvider}: renders `<f-office-docs>` declaratively
  * using React 19 native custom-element support, plus the transient page and zoom HUDs,
- * right-click context menu, empty state, and drag-and-drop overlay.
+ * right-click context menu, empty state, hint over an empty document, and drag-and-drop overlay.
  */
 export function DocsCanvas({
   emptyState,
+  emptyDocument,
   className,
 }: {
   /** Optional custom empty state shown before a document is opened (defaults to {@link DocsStart}). */
   emptyState?: ReactNode;
+  /**
+   * Optional hint shown over the first page while the open document is empty, such as what to
+   * do with a new document. It is never part of the document, and it goes away as soon as the
+   * document has content. Its box is the page, and `--f-office-pt` is one point of the page.
+   */
+  emptyDocument?: ReactNode;
   className?: string;
 }) {
   const { state, calls, elementRef, review } = useDocs();
@@ -67,7 +74,11 @@ export function DocsCanvas({
             {...(moduleUrls?.dictionaries
               ? { dictionaries: moduleUrls.dictionaries }
               : {})}
-          />
+          >
+            {emptyDocument !== undefined ? (
+              <div slot="empty-document">{emptyDocument}</div>
+            ) : null}
+          </f-office-docs>
         </div>
         <PageMenu request={menu} elementRef={elementRef} />
         {file !== null ? (

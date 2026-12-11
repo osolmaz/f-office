@@ -73,8 +73,8 @@ pub(crate) fn execute(
     notes: &mut dyn Notes,
 ) -> Result<Done<NewReply>, Failure> {
     let file = &request.file;
-    context.check_allowed(file)?;
-    check_new(file, request.overwrite, Choice::File)?;
+    context.files().check_allowed(file)?;
+    check_new(context.files(), file, request.overwrite, Choice::File)?;
     let docx = blank_document(&request.options).map_err(|error| match error {
         BlankError::Margins => Failure::new(ErrorKind::Usage, error.to_string()),
         _ => Failure::new(
@@ -86,7 +86,7 @@ pub(crate) fn execute(
         ),
     })?;
     stop_if_cancelled(notes)?;
-    write_new(file, &docx, Choice::File)?;
+    write_new(context.files(), file, &docx, Choice::File)?;
     Ok(Done {
         reply: NewReply { file: file.clone() },
         next: Some(Next::Read { file: file.clone() }),

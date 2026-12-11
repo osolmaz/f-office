@@ -8,7 +8,7 @@ use f_office_xml::NodeId;
 use f_office_xml::enumeration::{Case, Values, another, own};
 
 use super::border::{BORDER_LINE, Border, LineStyle};
-use super::color::{HIGHLIGHT, parse_color, read_text_color, read_underline_color};
+use super::color::{HIGHLIGHT, Highlight, parse_color, read_text_color, read_underline_color};
 use super::{Color, SetIn, overlay, read_shading};
 use crate::ns::{W, W14};
 use crate::on_off::{self, off_also_for_none};
@@ -35,13 +35,18 @@ pub enum FontRef {
 }
 
 impl FontRef {
-    /// The font that the typeface of a DrawingML run names (`a:latin typeface`): the theme's
-    /// minor or major Latin font for the references `+mn-lt` and `+mj-lt`, else the family of
-    /// that name.
+    /// The font that the typeface of a DrawingML run names (`a:latin`, `a:cs` or `a:ea`): the
+    /// theme's minor or major Latin, complex script or East Asian font for the references
+    /// `+mn-lt`, `+mj-lt`, `+mn-cs`, `+mj-cs`, `+mn-ea` and `+mj-ea`, else the family of that
+    /// name.
     pub(crate) fn of_typeface(face: &str) -> Self {
         match face {
             "+mn-lt" => Self::MinorLatin,
             "+mj-lt" => Self::MajorLatin,
+            "+mn-cs" => Self::MinorBidi,
+            "+mj-cs" => Self::MajorBidi,
+            "+mn-ea" => Self::MinorEastAsia,
+            "+mj-ea" => Self::MajorEastAsia,
             name => Self::Name(name.to_owned()),
         }
     }
@@ -78,7 +83,7 @@ pub struct RunProps {
     /// The fill behind the text (`w:shd`).
     pub shading: Option<Color>,
     /// The highlight behind the text (`w:highlight`), which covers the shading.
-    pub highlight: Option<Color>,
+    pub highlight: Option<Highlight>,
     /// Show all letters as capitals.
     pub caps: Option<bool>,
     /// Show lower-case letters as smaller capitals.
@@ -1617,11 +1622,7 @@ impl RunProps {
             // inserted mark, mark the line in the margin.
             "rPrChange" | "ins" | "moveTo" => self.changed = Some(true),
             "shd" => self.shading = read_shading(reader, child),
-            "highlight" => {
-                self.highlight = reader
-                    .enumeration(child, "val", HIGHLIGHT)
-                    .map(|rgb| rgb.map_or(Color::Auto, Color::Rgb));
-            }
+            "highlight" => self.highlight = reader.enumeration(child, "val", HIGHLIGHT),
             "vertAlign" => self.vertical = reader.enumeration(child, "val", RUN_V_ALIGN),
             "position" => {
                 self.position = reader

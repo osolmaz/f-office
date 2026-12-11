@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
+use f_office::MarkupMode;
 use f_office::edit::TrackChanges;
-use f_office::{MarkupMode, Options};
 use serde::Serialize;
 
 use crate::Done;
@@ -59,8 +59,9 @@ pub(crate) struct RedlineReply {
     pub(crate) file: PathBuf,
     /// Number of tracked revisions in the output document.
     pub(crate) revisions: usize,
-    /// Page count of the redlined document under `AllMarkup`.
-    pub(crate) pages: usize,
+    /// Page count of the redlined document under `AllMarkup`, or none when the host has no
+    /// fonts.
+    pub(crate) pages: Option<usize>,
 }
 
 /// Runs `foffice redline`.
@@ -83,19 +84,25 @@ pub(crate) fn run(args: &RedlineArgs, context: &Context, out: &mut Out<'_>) -> R
 /// # Errors
 ///
 /// When a path is not allowed, `out` exists without `overwrite`, an input cannot be read,
-/// redlining fails, the output fails to open, or `out` cannot be written.
+/// redlining fails, the output fails to open (to lay out when the host has fonts, to read when
+/// it has none), or `out` cannot be written.
 pub(crate) fn execute(
     request: &RedlineRequest,
     context: &Context,
     notes: &mut dyn Notes,
 ) -> Result<Done<RedlineReply>, Failure> {
-    context.check_allowed(&request.original)?;
-    context.check_allowed(&request.revised)?;
-    context.check_allowed(&request.out)?;
-    check_new(&request.out, request.overwrite, Choice::Out)?;
+    context.files().check_allowed(&request.original)?;
+    context.files().check_allowed(&request.revised)?;
+    context.files().check_allowed(&request.out)?;
+    check_new(
+        context.files(),
+        &request.out,
+        request.overwrite,
+        Choice::Out,
+    )?;
 
-    let original = document::read(&request.original)?;
-    let revised = document::read(&request.revised)?;
+    let original = document::read(&request.original, context)?;
+    let revised = document::read(&request.revised, context)?;
     let mut track = TrackChanges::new(request.author.clone());
     track.date.clone_from(&request.date);
     track.enable_in_settings = request.enable_track_revisions;
@@ -104,11 +111,14 @@ pub(crate) fn execute(
         .map_err(|error| failure_of_edit(&request.original, &error))?;
 
     let layered = context.layered()?;
-    let fonts = context.fonts(notes)?;
-    let mut opts = Options::default();
-    opts.configuration = layered.configuration.clone();
-    opts.markup_mode = MarkupMode::AllMarkup;
-    let opened = f_office::Document::open(&edited.value.docx, fonts, &opts).map_err(|error| {
+    let fonts = context.layout_fonts(notes)?;
+    let opened = document::opened_bytes(
+        &edited.value.docx,
+        fonts,
+        (layered, context),
+        MarkupMode::AllMarkup,
+    )
+    .map_err(|error| {
         Failure::new(
             ErrorKind::EditNotMade,
             format!(
@@ -121,7 +131,12 @@ pub(crate) fn execute(
     notes.warnings(&opened.warnings);
 
     stop_if_cancelled(notes)?;
-    write_new(&request.out, &edited.value.docx, Choice::Out)?;
+    write_new(
+        context.files(),
+        &request.out,
+        &edited.value.docx,
+        Choice::Out,
+    )?;
 
     let revisions = opened.value.revisions().len();
     let pages = opened.value.page_count();
@@ -149,7 +164,9 @@ fn print(reply: &RedlineReply, out: &mut Out<'_>) {
                 "{}\t{}\t{}",
                 escaped(&file),
                 reply.revisions,
-                reply.pages
+                reply
+                    .pages
+                    .map_or_else(String::new, |pages| pages.to_string())
             ));
         }
         Format::Human => {
@@ -158,10 +175,10 @@ fn print(reply: &RedlineReply, out: &mut Out<'_>) {
                 "{} {}  {}",
                 p.success("wrote"),
                 p.success(reply.file.display()),
-                p.dim(format_args!(
-                    "{} revisions  {} pages",
-                    reply.revisions, reply.pages
-                ))
+                p.dim(match reply.pages {
+                    Some(pages) => format!("{} revisions  {pages} pages", reply.revisions),
+                    None => format!("{} revisions", reply.revisions),
+                })
             ));
         }
     }

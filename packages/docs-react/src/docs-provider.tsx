@@ -77,6 +77,7 @@ type Shown = {
   page: number;
   pageCount: number;
   layoutComplete: boolean;
+  empty: boolean;
   progress: OpenProgress | null;
   fidelity: FidelityReport | null;
 };
@@ -90,6 +91,7 @@ const NOTHING_SHOWN: Shown = {
   page: 0,
   pageCount: 0,
   layoutComplete: true,
+  empty: false,
   progress: null,
   fidelity: null,
 };
@@ -332,7 +334,7 @@ export function DocsProvider({
     }));
   });
   const onOpenEvent = useEffectEvent((event: Event) => {
-    const { pageCount, zoomSteps, complete } = (
+    const { pageCount, zoomSteps, complete, empty } = (
       event as CustomEvent<DocsEvents["open"]>
     ).detail;
     const isComplete = complete ?? true;
@@ -342,6 +344,7 @@ export function DocsProvider({
       zoomSteps,
       page: 0,
       layoutComplete: isComplete,
+      empty,
       progress: isComplete ? null : before.progress,
     }));
     if (review.enabled) {
@@ -349,13 +352,14 @@ export function DocsProvider({
     }
   });
   const onPagesChange = useEffectEvent((event: Event) => {
-    const { pageCount, complete } = (
+    const { pageCount, complete, empty } = (
       event as CustomEvent<DocsEvents["pageschange"]>
     ).detail;
     setShown((before) => ({
       ...before,
       pageCount,
       layoutComplete: complete,
+      empty,
       progress: complete ? null : before.progress,
     }));
   });

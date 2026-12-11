@@ -106,6 +106,9 @@ pub struct Context<'a> {
     /// The time zone of the machine, in minutes east of UTC, in which a target that writes a
     /// date property as its local date writes it (the last layer's that sets one).
     pub zone_minutes: i32,
+    /// The screen of the machine, on whose pixels a target draws the WMF picture of an inline
+    /// VML picture, or none for a target that draws nothing on them.
+    pub screen: Option<crate::configuration::ScreenPixels>,
     /// What an earlier pass found, or nothing in a first pass.
     pub earlier: EarlierPass,
     /// The paragraph ID of the text that the layout builds for a balloon that shows no
@@ -1451,6 +1454,10 @@ pub struct Layout<'a> {
     endnote_notice: endnotes::EndnoteNotice,
     /// Bottom of the text (`y + text_bottom`) of the most recently advanced line.
     last_line_text_end: Length,
+    /// The page of the lines of the paragraph being laid out that have been placed on it, and
+    /// the sum of their fit rooms ([`line::height::LineBox::fit_room`]), which comes below the
+    /// paragraph's last line.
+    paragraph_fit_room: (usize, Length),
     /// The comments, and where the body's lines put their anchors.
     comment_markup: markup::CommentMarkup<'a>,
     /// For a story, such as a header or a text box, the section of the page that it is on,
@@ -1840,6 +1847,7 @@ impl<'a> Layout<'a> {
             endnote: None,
             endnote_notice: endnotes::EndnoteNotice::default(),
             last_line_text_end: Length::ZERO,
+            paragraph_fit_room: (0, Length::ZERO),
             comment_markup: markup::CommentMarkup::new(&context.comments),
             page: None,
             story_notes: Length::ZERO,

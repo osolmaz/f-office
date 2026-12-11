@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use f_office_jpeg::{Samples, coefficients, decode, encode};
 use f_office_paint::{
-    AlphaMix, DisplayList, Image, ImageFault, ImageFormat, ImageItem, Item, LinearLimit,
-    MAX_DECODED_BYTES, MAX_DECODED_BYTES_TO_WRITE_AGAIN, Orientation, Page, PaletteClass,
-    PictureCrop, Resampler, decode_file, testing::zero_png,
+    AlphaMix, ColorEffectsOrder, DisplayList, Image, ImageFault, ImageFormat, ImageItem, Item,
+    LinearLimit, MAX_DECODED_BYTES, MAX_DECODED_BYTES_TO_WRITE_AGAIN, Orientation, Page,
+    PaletteClass, PictureCrop, Resampler, decode_file, testing::zero_png,
 };
 
 use super::{
@@ -44,6 +44,7 @@ fn rewriting(quality: Option<f_office_paint::JpegQuality>, resampling: Resamplin
         jpeg_sample: None,
         crop: PictureCrop::WholeFileUnderClip,
         alpha_mix: AlphaMix::Plain,
+        color_effects: ColorEffectsOrder::AfterResampling,
         resampling,
     }
 }
@@ -765,6 +766,7 @@ fn lazy_cropped_lossless_jpeg_keeps_clip_and_emits_warning() {
             jpeg_sample: None,
             crop: PictureCrop::VisiblePart,
             alpha_mix: AlphaMix::Plain,
+            color_effects: ColorEffectsOrder::AfterResampling,
             resampling: &|_, _, _| None,
         },
         &mut warnings,
@@ -813,6 +815,7 @@ fn rewrites_crops_and_resamples_four_component_cmyk_jpeg_to_rgb() {
             jpeg_sample: None,
             crop: PictureCrop::VisiblePart,
             alpha_mix: AlphaMix::Plain,
+            color_effects: ColorEffectsOrder::AfterResampling,
             resampling: &|(w, h), _, _| Some(((w / 2, h / 2), Resampler::Filter(COUNT))),
         },
         &mut warnings,
@@ -890,6 +893,7 @@ fn skips_lossy_jpeg_rewrite_and_subpixel_crops_color_effect_pictures() {
             jpeg_sample: None,
             crop: PictureCrop::VisiblePartAtScale,
             alpha_mix: AlphaMix::Plain,
+            color_effects: ColorEffectsOrder::AfterResampling,
             resampling: &|_, _, _| None,
         },
         &mut warnings,
@@ -975,6 +979,7 @@ fn resamples_turned_pictures_and_crops_orthogonal_turned_pictures() {
             jpeg_sample: None,
             crop: PictureCrop::VisiblePartAtScale,
             alpha_mix: AlphaMix::Plain,
+            color_effects: ColorEffectsOrder::AfterResampling,
             resampling: &|(w, h), _, item| {
                 (item.width.units() == 100).then_some(((w / 2, h / 2), Resampler::Filter(COUNT)))
             },
@@ -1120,6 +1125,7 @@ fn rewrites_bmp_and_metafile_dib_pictures_like_png() {
             jpeg_sample: None,
             crop: PictureCrop::VisiblePartAtScale,
             alpha_mix: AlphaMix::Plain,
+            color_effects: ColorEffectsOrder::AfterResampling,
             resampling: &|(w, h), palette, _| {
                 (palette == Some(PaletteClass::OneBit))
                     .then_some(((w / 2, h), Resampler::CentrePixel))
@@ -1178,6 +1184,7 @@ fn writes_pictures_and_metafile_dibs_inside_clipped_table_cells() {
             jpeg_sample: None,
             crop: PictureCrop::VisiblePartAtScale,
             alpha_mix: AlphaMix::Plain,
+            color_effects: ColorEffectsOrder::AfterResampling,
             resampling: &|_, _, _| None,
         },
         &mut warnings,
@@ -1274,6 +1281,7 @@ fn parses_and_rewrites_gif_and_tiff_pictures() {
             jpeg_sample: None,
             crop: PictureCrop::VisiblePartAtScale,
             alpha_mix: AlphaMix::Plain,
+            color_effects: ColorEffectsOrder::AfterResampling,
             resampling: &|(w, h), _, _| Some(((w / 2, h / 2), Resampler::Filter(COUNT))),
         },
         &mut warnings,
@@ -1348,4 +1356,66 @@ fn writes_transparent_rgba_and_gray_alpha_pngs_via_premultiplied_jpeg_below_shar
     assert_eq!(dec.get_pixel(4, 4).0, [0, 0, 0, 0]);
     assert_eq!(dec.get_pixel(24, 32).0[3], 128);
     assert_eq!(dec.get_pixel(64, 32).0[3], 255);
+}
+
+/// A PNG file of 8 by 2 RGB pixels in columns of one pixel, dark and light by turns.
+fn stripes_png() -> Arc<[u8]> {
+    let image = image::RgbImage::from_fn(8, 2, |x, _| {
+        image::Rgb(if x % 2 == 0 { [60; 3] } else { [200; 3] })
+    });
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png.into()
+}
+
+#[test]
+fn applies_color_effects_before_or_after_resampling_as_the_writer_says() {
+    use f_office_paint::{ColorEffect, ImageColor};
+
+    let black_and_white =
+        ImageColor::from_effects(vec![ColorEffect::BiLevel { threshold: 50_000 }]);
+    let area = LinearLimit::Pixels(std::num::NonZeroU32::new(1).unwrap());
+    let written = |order| {
+        let mut image = Image::new(stripes_png());
+        image.color = black_and_white.clone();
+        let item = Item::Image(ImageItem {
+            x: Length::ZERO,
+            y: Length::ZERO,
+            width: Length::from_units(64),
+            height: Length::from_units(16),
+            clip: None,
+            turn: None,
+            image,
+        });
+        let list = write_pictures_again(
+            DisplayList::new(vec![page(vec![item])]),
+            Rewriting {
+                color_effects: order,
+                ..rewriting(None, &|(w, h), _, _| {
+                    Some(((w / 2, h / 2), Resampler::Filter(area)))
+                })
+            },
+        );
+        let Item::Image(out) = &list.pages()[0].items()[0] else {
+            panic!("the picture stays a picture");
+        };
+        let file = out.image.load_bytes().unwrap();
+        let samples = decode_file(&file, ImageFormat::Png, MAX_DECODED_BYTES)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(samples.dimensions(), (4, 1));
+        (out.image.color.clone(), samples.into_raw())
+    };
+    // Black and white first: each written pixel is the mean of a black and a white column, a
+    // middle gray, and the picture draws with no effect left.
+    let (color, samples) = written(ColorEffectsOrder::BeforeResampling);
+    assert_eq!(color, ImageColor::Original);
+    assert!(samples.iter().all(|level| (127..=128).contains(level)));
+    // The resampling first: the mean of the two columns, which the effect turns white as the
+    // picture is drawn.
+    let (color, samples) = written(ColorEffectsOrder::AfterResampling);
+    assert_eq!(color, black_and_white);
+    assert!(samples.iter().all(|&level| level == 130));
 }

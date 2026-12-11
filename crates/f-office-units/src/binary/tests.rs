@@ -1,4 +1,4 @@
-use super::{Binary32, Rounding};
+use super::{Binary32, Binary64, Rounding};
 
 /// The bit pattern of binary single precision for a normal `number`.
 fn bits(number: Binary32) -> u32 {
@@ -356,7 +356,7 @@ fn the_scaled_quotient_has_one_or_two_bits_more_than_a_mantissa_for_any_top() {
         (top, of_bits(&mut sequence, i128::BITS - 1).cast_unsigned())
     }));
     for (top, bottom) in fractions {
-        let (quotient, _, _) = super::scaled_quotient(top, bottom);
+        let (quotient, _, _) = super::scaled_quotient(top, bottom, Binary32::BITS);
         assert!(
             (mantissa..mantissa << 2).contains(&quotient),
             "{top}/{bottom}: {quotient}"
@@ -763,4 +763,100 @@ fn a_whole_number_beyond_an_i64_saturates() {
             assert_eq!(rounded, whole, "{number:?}");
         }
     }
+}
+
+/// A random finite binary64 number of either sign from about 2^-60 to 2^60, from its bits.
+fn double_operand(sequence: &mut Sequence) -> f64 {
+    let fraction = sequence.next() >> 12;
+    let exponent = 1_023 - 60 + sequence.next() % 121;
+    f64::from_bits((sequence.next() & (1 << 63)) | (exponent << 52) | fraction)
+}
+
+/// The number of the native `value`.
+fn double(value: f64) -> Binary64 {
+    Binary64::from_bits(value.to_bits()).unwrap_or(Binary64::ZERO)
+}
+
+/// The native number of `number`.
+fn native_double(number: Binary64) -> f64 {
+    f64::from_bits(number.to_bits().unwrap_or(0))
+}
+
+/// Each operation on the native numbers `one` and `other` and the factor against native
+/// binary64.
+// Native binary64 arithmetic is the reference that the whole numbers must give, and the floor
+// of a number from 2^-60 to 2^60 is exact in binary64.
+#[allow(
+    clippy::float_arithmetic,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+fn compare_with_native_double(one: f64, other: f64, factor: i64) {
+    let (first, second) = (double(one), double(other));
+    let case = format!("{one:e} and {other:e}, factor {factor}");
+    assert_eq!(native_double(first), one, "{case}");
+    assert_eq!(native_double(first.plus(second)), one + other, "{case}");
+    assert_eq!(native_double(first.minus(second)), one - other, "{case}");
+    assert_eq!(
+        native_double(first.times(factor)),
+        one * factor as f64,
+        "{case}"
+    );
+    assert_eq!(native_double(first.over(second)), one / other, "{case}");
+    assert_eq!(first.compare(second), one.total_cmp(&other), "{case}");
+    assert_eq!(first.floor() as f64, one.floor(), "{case}");
+}
+
+#[test]
+fn agrees_with_native_binary64_on_random_operands() {
+    // Each native operation rounds its exact result once to the nearest binary64 number, a tie
+    // to the even mantissa.
+    let mut sequence = Sequence(0xB64);
+    for _ in 0..200_000 {
+        let (one, other) = (double_operand(&mut sequence), double_operand(&mut sequence));
+        compare_with_native_double(one, other, sequence.whole(true));
+    }
+}
+
+#[test]
+fn sums_and_divides_a_pies_values_as_double_precision_does() {
+    // The pie 30.1, 26.4, 23, 21.7, 19.1, 13.8 and 5.9 sums to 140.00000000000003 from the
+    // first value to the last, and 30.1 times 100 over that total is 21.499999999999996.
+    let values = [30.1, 26.4, 23.0, 21.7, 19.1, 13.8, 5.9].map(double);
+    let total = values
+        .iter()
+        .fold(Binary64::ZERO, |sum, &value| sum.plus(value));
+    assert_eq!(native_double(total), 140.000_000_000_000_03);
+    let share = values[0].times(100).over(total);
+    assert_eq!(native_double(share), 21.499_999_999_999_996);
+    assert_eq!(share.plus(Binary64::nearest(1, 2)).floor(), 21);
+}
+
+#[test]
+fn reads_and_writes_the_bits_of_binary64() {
+    // Zero, one, the smallest normal number and the largest finite number keep their bits, of
+    // either sign.
+    for bits in [
+        0,
+        0x3ff0_0000_0000_0000,
+        0x0010_0000_0000_0000,
+        0x7fef_ffff_ffff_ffff,
+    ] {
+        for bits in [bits, bits | (1 << 63)] {
+            let back = Binary64::from_bits(bits).and_then(Binary64::to_bits);
+            assert_eq!(back, Some(if bits == 1 << 63 { 0 } else { bits }));
+        }
+    }
+}
+
+#[test]
+fn reads_a_subnormal_and_no_infinity_and_writes_no_number_beyond_the_largest() {
+    // The smallest subnormal number keeps its value with a mantissa of 53 bits; an infinity
+    // and a NaN are no number; a number beyond the largest has no bits.
+    let tiny = Binary64::from_bits(1).unwrap_or(Binary64::ZERO);
+    assert_eq!((tiny.mantissa, tiny.exponent), (1 << 52, -1_126));
+    assert_eq!(Binary64::from_bits(0x7ff0_0000_0000_0000), None);
+    assert_eq!(Binary64::from_bits(0x7ff8_0000_0000_0000), None);
+    let largest = Binary64::from_bits(0x7fef_ffff_ffff_ffff).unwrap_or(Binary64::ZERO);
+    assert_eq!(largest.times(2).to_bits(), None);
 }

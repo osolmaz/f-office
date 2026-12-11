@@ -163,6 +163,8 @@ pub(crate) enum Choice {
     Dpi,
     /// Page images in place of a PDF file.
     ToPng,
+    /// The part of one page that a page image shows.
+    Region,
 }
 
 impl Choice {
@@ -183,6 +185,8 @@ impl Choice {
             (Self::Dpi, Front::Mcp) => "\"dpi\"",
             (Self::ToPng, Front::CommandLine) => "--to png",
             (Self::ToPng, Front::Mcp) => "\"to\": \"png\"",
+            (Self::Region, Front::CommandLine) => "--region",
+            (Self::Region, Front::Mcp) => "\"region\"",
         }
     }
 }

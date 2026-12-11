@@ -142,11 +142,7 @@ export type MenuRequest = {
 
 /** Stage of progressive document opening reported via `"progress"` events. */
 export type OpenProgressStage =
-  | "engine"
-  | "scan"
-  | "fonts"
-  | "layout"
-  | "render";
+  "engine" | "scan" | "fonts" | "layout" | "render";
 
 /** Structured progress snapshot emitted while opening and incrementally paginating a document. */
 export type OpenProgress = {
@@ -233,6 +229,8 @@ export const openedSchema = z.object({
   smallestZoom: z.number(),
   /** Whether full-document pagination finished already (false while Pages 2..N stream). */
   complete: z.boolean().default(true),
+  /** Whether the document is empty: its layout is complete, and none of its pages draws anything. */
+  empty: z.boolean(),
   blocksDone: z.number().int().optional(),
   blocksTotal: z.number().int().optional(),
   pass: z.number().int().optional(),
@@ -247,6 +245,8 @@ export const layoutStepSchema = z.object({
   outline: z.array(outlineEntrySchema),
   invalidatedPages: z.array(z.number().int()),
   complete: z.boolean(),
+  /** Whether the document is empty: its layout is complete, and none of its pages draws anything. */
+  empty: z.boolean(),
   blocksDone: z.number().int(),
   blocksTotal: z.number().int(),
   pass: z.number().int(),
@@ -392,6 +392,7 @@ export type FromWorker =
       outline: OutlineEntry[];
       invalidatedPages: number[];
       complete: boolean;
+      empty: boolean;
       blocksDone: number;
       blocksTotal: number;
       pass: number;

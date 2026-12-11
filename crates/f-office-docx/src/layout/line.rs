@@ -1301,6 +1301,7 @@ impl Layout<'_> {
         let entry_start = self.items.len();
         let drawn = self.emit_for_line(line, props, origin, (alignment, shift.offset), &place);
         self.record_paragraph_band(entry_start, before, size.height, props, place.last);
+        self.note_line_comments(line, (&size, rule, base), &drawn, &place);
         self.output.placed.push(super::PlacedLine {
             paragraph: place.paragraph,
             page: self.output.pages.len(),
@@ -1340,24 +1341,113 @@ impl Layout<'_> {
             markup_scale: None,
             text: line_text(line, (origin.x, &drawn.edges), &drawn.order, place.last),
         });
-        let edges =
-            super::markup::LineEdges::new((self.y, size.height), &drawn.edges, &drawn.order);
-        self.note_comments(line, (place.paragraph, place.index, place.last), &edges);
         self.line_number(props, line, base);
         let bar_args = ((mark, place.last), (before, size.height));
         self.line_change_bar(line, props, bar_args.0, bar_args.1, paginate);
         self.advance_line(&size);
+        self.add_fit_room(size.fit_room, (place.index, place.last));
         self.break_after_line(line, (paginate, place.last));
     }
 
+    /// Adds the fit room `room` of a line of the paragraph being laid out, its line `index`,
+    /// to the fit room of the paragraph's lines on the line's page, and below the paragraph's
+    /// `last` line moves the cursor down by that sum: Word for Windows measures the height of a
+    /// paragraph with the faces of its lines' fit, but places each line with the faces that draw
+    /// it, so the room comes below the paragraph and no line of it moves.
+    fn add_fit_room(&mut self, room: Length, (index, last): (usize, bool)) {
+        let page = self.output.pages.len();
+        let (on, held) = &mut self.paragraph_fit_room;
+        if index == 0 || *on != page {
+            *on = page;
+            *held = Length::ZERO;
+        }
+        *held += room;
+        if last {
+            let room = std::mem::take(held);
+            if room > Length::ZERO {
+                self.advance_space(room);
+            }
+        }
+    }
+
+    /// Notes the anchors of the comments on `line` of the place `place` and the fills of their
+    /// ranges: the line's box `size` with the spacing `rule` lies at the current top and draws
+    /// on the baseline `base`, and its pieces lie where `drawn` drew them.
+    fn note_line_comments(
+        &mut self,
+        line: &Line,
+        (size, rule, base): (&height::LineBox, LineSpacing, Length),
+        drawn: &draw::DrawnSteps,
+        place: &LinePlace,
+    ) {
+        // A comment's fill takes the text's box from the baseline that the line draws on.
+        let fill = super::decisions::comment_fill(
+            &self.context.quirks,
+            (self.y, self.y + size.height),
+            rule,
+            self.line_highlight_band(line, size, base),
+        );
+        // A comment's bracket takes the line's heights in whole pixels, where the line holds a
+        // part of a comment's range.
+        let bracket = self.comment_markup.holds_ranges(place.paragraph).then(|| {
+            super::decisions::comment_bracket(
+                &self.context.quirks,
+                (self.y, self.y + size.height),
+                base,
+                || self.line_pixel_heights(line),
+            )
+        });
+        let edges = super::markup::LineEdges::new(
+            (self.y, size.height),
+            (fill, bracket),
+            &drawn.edges,
+            &drawn.order,
+        );
+        self.note_comments(line, (place.paragraph, place.index, place.last), &edges);
+    }
+
+    /// The largest height above the baseline and the largest depth below it of the glyphs of
+    /// `line`, each in whole pixels of the layout device at its face's size, the face's
+    /// **pixel heights** with its external leading in whole pixels above; `None` for a line
+    /// with no glyph of a face whose pixel heights are known.
+    fn line_pixel_heights(&self, line: &Line) -> Option<(Length, Length)> {
+        let mut faces: Vec<FaceIndex> = line
+            .placed
+            .iter()
+            .filter_map(|placed| match &placed.piece {
+                Piece::Glyph(glyph) => Some(glyph.face),
+                _ => None,
+            })
+            .collect();
+        faces.dedup();
+        let shaper = &self.shaper;
+        let (ascent, descent) = faces
+            .into_iter()
+            .filter_map(|index| {
+                let face = shaper.faces().get(index)?;
+                let pels = self.device.count(face.size, crate::grid::Rounding::HalfUp);
+                let (ascent, descent) =
+                    shaper.whole_pixel_heights(index, u16::try_from(pels).ok()?)?;
+                let metrics = face.metrics;
+                let leading = f_office_units::div_round(
+                    i64::from(metrics.line_top.saturating_sub(metrics.script_top)) * pels,
+                    i64::from(metrics.units_per_em.max(1)),
+                );
+                Some((ascent + leading, descent))
+            })
+            .reduce(|(a, d), (other_a, other_d)| (a.max(other_a), d.max(other_d)))?;
+        Some((self.device.dots(ascent), self.device.dots(descent)))
+    }
+
     /// The unified `(top, bottom)` vertical band for run highlights (`w:highlight`) and run
-    /// shading (`w:rPr/w:shd`) on `line`, in whole device dots around `unrounded_baseline`.
+    /// shading (`w:rPr/w:shd`) on `line`, in whole device dots around `baseline`: the line's
+    /// unrounded baseline for these, and the baseline that it draws on for a comment's fill.
     /// Covers the line's full text ascent (including non-rule inline objects) and descent.
     fn line_highlight_band(
         &self,
         line: &Line,
         size: &height::LineBox,
-        unrounded_baseline: Length,
+        baseline: Length,
     ) -> (Length, Length) {
         let object_ascent = line
             .placed
@@ -1379,8 +1469,8 @@ impl Layout<'_> {
             .unwrap_or(Length::ZERO);
         let ascent = size.ascent.max(object_ascent);
         (
-            self.device.snap(unrounded_baseline - ascent),
-            self.device.snap(unrounded_baseline + size.descent),
+            self.device.snap(baseline - ascent),
+            self.device.snap(baseline + size.descent),
         )
     }
 

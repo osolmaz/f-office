@@ -3,7 +3,7 @@ use f_office_paint::{FillRule, ImageFormat, Item, PathCommand, Point, Rgb, Turn}
 use f_office_units::Length;
 
 use crate::{
-    Drawing, FontHeight, Frame, Horizontal, RecordType, Text, TextAlign, Vertical, Warning,
+    Drawing, FontHeight, Frame, Horizontal, RecordType, Spacing, Text, TextAlign, Vertical, Warning,
 };
 
 /// What an EMF file draws, without its warnings, for the tests that do not read them.
@@ -129,13 +129,13 @@ fn fills_and_strokes_a_rectangle_in_the_frame() {
         (line.color, line.fill_rule),
         (Rgb { r: 0, g: 0, b: 0 }, FillRule::NonZero)
     );
-    // Four pieces of one closed outline each.
+    // Four bands and the miter joins of the four corners, of one closed outline each.
     let closes = line
         .commands
         .iter()
         .filter(|c| **c == PathCommand::Close)
         .count();
-    assert_eq!(closes, 4);
+    assert_eq!(closes, 8);
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn gives_the_text_of_a_text_record_with_its_font() {
             text: "Hi".to_owned(),
             face: "Arial".to_owned(),
             height: FontHeight::Em(units(24)),
-            logical_height: 12,
+            logical_height: Some(12),
             weight: 700,
             italic: true,
             underline: false,
@@ -221,7 +221,7 @@ fn gives_the_text_of_a_text_record_with_its_font() {
             },
             // The frame stretches the picture twice as far down as across: the line is laid
             // out at the scale down the page, and the turn halves it across.
-            advances: Some(vec![units(12), units(14)]),
+            spacing: Spacing::Given(vec![units(12), units(14)]),
             turn: Some(Turn {
                 xx: Turn::SCALE / 2,
                 yx: 0,
@@ -317,10 +317,10 @@ fn turns_advanced_text_with_the_world_transform() {
     // a glyph goes right; the em's height across the baseline is 1 pt a logical unit.
     let units = |points: i64| pt(points).units();
     assert_eq!(
-        (text.height, text.advances.clone(), text.turn),
+        (text.height, text.spacing.clone(), text.turn),
         (
             FontHeight::Em(units(12)),
-            Some(vec![units(6), units(7)]),
+            Spacing::Given(vec![units(6), units(7)]),
             Some(Turn {
                 xx: 0,
                 yx: -2 * Turn::SCALE,
@@ -691,7 +691,10 @@ fn plays_a_wmf_file_into_its_frame() {
     assert_eq!((text.text.as_str(), text.face.as_str()), ("A€", "Arial"));
     assert_eq!((text.x, text.y), (pt(30).units(), pt(140).units()));
     assert_eq!(text.height, FontHeight::Em(pt(20).units()));
-    assert_eq!(text.advances, Some(vec![pt(4).units(), pt(5).units()]));
+    assert_eq!(
+        text.spacing,
+        Spacing::Given(vec![pt(4).units(), pt(5).units()])
+    );
 }
 
 /// The text of each drawing, in order.
@@ -1082,4 +1085,75 @@ fn emf_solid_line_honors_endcap_flat_round_and_square() {
     assert!(round_curve);
     assert_eq!((sq_min, sq_max), (pt(15).units(), pt(85).units()));
     assert!(!sq_curve);
+}
+
+/// The top of the ink of what `records` draw with pen 1 on a frame of 100 pt, where a device
+/// pixel is 1 pt, in points.
+fn top_of_stroke(pen: Vec<u8>, figure: Vec<u8>) -> f64 {
+    let bytes = file(&[pen, record(codes::EMR_SELECTOBJECT, &le(&[1])), figure]);
+    let box_100 = Frame {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: pt(100),
+        height: pt(100),
+    };
+    let mut top = i64::MAX;
+    for drawing in play(&bytes, box_100).unwrap() {
+        if let Drawing::Item(Item::Path(path)) = drawing {
+            for command in path.commands {
+                let points = match command {
+                    PathCommand::MoveTo(p) | PathCommand::LineTo(p) => vec![p],
+                    PathCommand::CubicTo(a, b, c) => vec![a, b, c],
+                    PathCommand::QuadTo(a, b) => vec![a, b],
+                    PathCommand::Close => vec![],
+                };
+                top = points.iter().map(|p| p.y.units()).fold(top, i64::min);
+            }
+        }
+    }
+    crate::map::units_f64(Length::from_units(top)) / crate::map::units_f64(pt(1))
+}
+
+/// A polyline or polygon record of `kind` through `points` in device pixels.
+fn poly_record(kind: u32, points: &[(i32, i32)]) -> Vec<u8> {
+    let mut fields = vec![0, 0, 100, 100, i32::try_from(points.len()).unwrap()];
+    fields.extend(points.iter().flat_map(|&(x, y)| [x, y]));
+    record(kind, &le(&fields))
+}
+
+#[test]
+fn emf_strokes_join_each_corner_by_the_pen_and_cut_a_long_miter() {
+    // An extended pen of flat ends and the join of `join`, `width` pixels wide.
+    let ext = |join: u32, width: i32| {
+        let style = (codes::PS_GEOMETRIC | codes::PS_ENDCAP_FLAT | join).cast_signed();
+        record(
+            codes::EMR_EXTCREATEPEN,
+            &le(&[1, 0, 0, 0, 0, style, width, 0, 0, 0, 0]),
+        )
+    };
+    let plain = record(codes::EMR_CREATEPEN, &le(&[1, 0, 10, 0, 0]));
+    // A corner of 90 degrees at (50, 30) whose outer bisector points up the page.
+    let corner = [(20, 60), (50, 30), (80, 60)];
+    let open = || poly_record(codes::EMR_POLYLINE, &corner);
+    let near = |measured: f64, expected: f64| (measured - expected).abs() < 0.001;
+    let half_diagonal = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    // A miter reaches the half width over sin 45 degrees past the corner, a bevel the half width
+    // times sin 45 degrees, and a round join the half width.
+    let miter = top_of_stroke(ext(codes::PS_JOIN_MITER, 10), open());
+    assert!(
+        near(miter, 30.0 - 5.0 / std::f64::consts::FRAC_1_SQRT_2),
+        "{miter}"
+    );
+    let bevel = top_of_stroke(ext(codes::PS_JOIN_BEVEL, 10), open());
+    assert!(near(bevel, 30.0 - half_diagonal), "{bevel}");
+    let round = top_of_stroke(ext(0, 10), open());
+    assert!(near(round, 25.0), "{round}");
+    // A pen that states no join draws miters, also at the closing corner of a polygon.
+    assert!(near(top_of_stroke(plain.clone(), open()), miter));
+    let closed = poly_record(codes::EMR_POLYGON, &[(50, 30), (80, 60), (20, 60)]);
+    assert!(near(top_of_stroke(plain, closed), miter));
+    // A miter of a corner of 3.8 degrees would reach 30 half widths; it is cut at 10.
+    let sharp = poly_record(codes::EMR_POLYLINE, &[(48, 90), (50, 30), (52, 90)]);
+    let cut = top_of_stroke(ext(codes::PS_JOIN_MITER, 4), sharp);
+    assert!(near(cut, 10.0), "{cut}");
 }

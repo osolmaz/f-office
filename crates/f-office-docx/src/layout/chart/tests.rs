@@ -7,23 +7,23 @@ use f_office_warnings::Warnings;
 use f_office_xml::{Document, Limits};
 
 use super::{
-    Clusters, LabelLines, MarkerPart, Scale, SideLines, ValueAxis, layout_edges, legend_props,
-    manual_plot, marker_span, room_units,
+    BelowLines, Clusters, LabelLines, MarkerPart, Scale, SideLines, ValueAxis, deleted_room_units,
+    layout_edges, legend_props, manual_plot, marker_span, room_units,
 };
 use crate::chart::{
     AxisForms, ChartGroup, Columns, DataLabelText, Decimal, LabelFormat, LayoutBox, LegendBox,
     LegendPlace, LegendText, LineForm, LineLook, PlotLayout, PlotPlace, Series, SeriesFill,
-    SeriesLabels, SetScale, StyleWidth, Title, all_digits,
+    SeriesLabels, SetScale, StyleWidth, Title, ValueLabels, all_digits,
 };
 use crate::chart::{BarStacking, DisplayUnits, SecondaryValueAxis};
 use crate::layout::testing::with_layout_on;
 use crate::params::{
     CHART_LEGEND_BOX_GRID_MARGIN, CHART_LEGEND_BOX_GRID_ROOM, CHART_LINES_OUTER_GAP,
-    CHART_PLOT_RIGHT,
+    CHART_LINES_UNTITLED_TOP, CHART_PLOT_RIGHT,
 };
 use crate::props::FontRef;
 use crate::quirks::ChartDisplayUnits;
-use crate::quirks::{ChartAxisOrder, ChartDataLabels, ChartPlotArea};
+use crate::quirks::{ChartAxisOrder, ChartAxisRoom, ChartDataLabels, ChartPlotArea};
 
 /// A chart of two series in two categories, with the file's `gap` and `overlap`.
 fn columns(gap: i64, overlap: i64) -> Columns {
@@ -253,9 +253,10 @@ fn places_the_plot_area_of_a_manual_layout_in_the_frame() {
         top: points(9),
         single_top: points(9),
         single_line: points(12),
+        taller_line: points(12),
     };
     let sides = SideLines {
-        left: lines,
+        left: Some(lines),
         below: lines,
     };
     assert_eq!(
@@ -420,6 +421,7 @@ fn places_the_axis_labels_from_the_label_lines() {
         top: points(9),
         single_top: points(9),
         single_line: points(12),
+        taller_line: points(12),
     };
     // The gap before the plot area is half the line and a third of the top; a value
     // label's baseline lies (10 + 9 - 3 × 3) / 4 pt below its value; a category
@@ -1056,6 +1058,314 @@ fn the_labels_lines_limit_the_units_of_an_automatic_axis() {
 }
 
 #[test]
+fn the_chart_texts_lines_limit_the_units_of_a_deleted_axis() {
+    let room = |height, line| deleted_room_units(hundredths(height), hundredths(line));
+    // Calibri at 10 pt in a plot area of 87.03 pt without category labels: 7 lines fit, so
+    // 5 units; in 85.03 pt 6 lines fit, so 4 units.
+    assert_eq!(room(8_703, 1_221), 5);
+    assert_eq!(room(8_503, 1_221), 4);
+    // Twelve lines just fit for ten units.
+    assert_eq!(room(14_652, 1_221), 10);
+    assert_eq!(room(14_651, 1_221), 9);
+    // A plot area of fewer than three lines still takes one unit, and the limit is ten.
+    assert_eq!(room(2_000, 1_221), 1);
+    assert_eq!(room(50_000, 1_221), 10);
+    assert_eq!(deleted_room_units(hundredths(8_703), Length::ZERO), 10);
+}
+
+#[test]
+fn a_deleted_value_axis_takes_its_units_from_the_chart_text() {
+    let shown = drawn_text_columns();
+    let deleted = Columns {
+        axis_forms: AxisForms {
+            value_labels: ValueLabels::Deleted,
+            ..AxisForms::default()
+        },
+        ..shown.clone()
+    };
+    let large_text = Columns {
+        text_size: 28,
+        ..deleted.clone()
+    };
+    let low_box = Columns {
+        plot_place: PlotPlace::Manual(PlotLayout {
+            inner: true,
+            edges: LayoutBox {
+                x: decimal("0.08"),
+                y: decimal("0.3"),
+                w: decimal("0.86"),
+                h: decimal("0.35"),
+            },
+        }),
+        ..deleted.clone()
+    };
+    let unlabeled = Columns {
+        axis_forms: AxisForms {
+            value_labels: ValueLabels::Hidden,
+            ..AxisForms::default()
+        },
+        ..shown.clone()
+    };
+    let unlabeled_large = Columns {
+        value_label_size: 40,
+        ..unlabeled.clone()
+    };
+    let charts = [
+        &deleted,
+        &large_text,
+        &low_box,
+        &unlabeled,
+        &unlabeled_large,
+    ];
+    let mut steps = vec![Vec::new(); charts.len()];
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(ChartAxisRoom::LabelLines)
+        },
+        |layout| {
+            for height in (60..=300).step_by(2) {
+                let frame = Edges {
+                    left: points(72),
+                    top: points(85),
+                    right: points(288),
+                    bottom: points(85 + height),
+                };
+                for (chart, out) in charts.iter().zip(steps.iter_mut()) {
+                    let (axis, _, _) = layout.font_line_axes_and_plot(chart, frame).unwrap();
+                    out.push(axis.steps);
+                }
+            }
+        },
+    );
+    let [deleted, large_text, low_box, unlabeled, unlabeled_large] = &steps[..] else {
+        panic!("{steps:?}");
+    };
+    // The chart text's size counts: a larger chart text takes fewer units.
+    assert!(
+        deleted.iter().zip(large_text).all(|(d, t)| t <= d),
+        "{deleted:?} {large_text:?}"
+    );
+    assert_ne!(deleted, large_text);
+    // A manual inner box takes the units of the automatic plot area.
+    assert_eq!(deleted, low_box);
+    // An axis whose labels are none keeps the rule of its own labels' lines.
+    assert_ne!(unlabeled, unlabeled_large);
+    assert_ne!(deleted, unlabeled);
+}
+
+#[test]
+fn absent_value_labels_take_no_half_line_at_the_top() {
+    // The parser gives absent value labels the category labels' size, as here.
+    let deleted = |size: i64, title: Option<Title>| Columns {
+        axis_forms: AxisForms {
+            value_labels: ValueLabels::Deleted,
+            ..AxisForms::default()
+        },
+        label_size: size,
+        value_label_size: size,
+        title,
+        ..drawn_text_columns()
+    };
+    let title = Title {
+        lines: 1,
+        size: 28,
+        exact_size: None,
+        font: FontRef::MinorLatin,
+        text: None,
+        corner: None,
+        overlay: false,
+    };
+    let small = deleted(18, None);
+    let large = deleted(40, None);
+    let none_large = Columns {
+        axis_forms: AxisForms {
+            value_labels: ValueLabels::Hidden,
+            ..AxisForms::default()
+        },
+        ..large.clone()
+    };
+    let shown_large = Columns {
+        axis_forms: AxisForms::default(),
+        value_label_size: 18,
+        ..large.clone()
+    };
+    let shown_large_values = Columns {
+        value_label_size: 40,
+        ..shown_large.clone()
+    };
+    let titled_small = deleted(18, Some(title.clone()));
+    let titled_large = deleted(40, Some(title));
+    let charts = [
+        &small,
+        &large,
+        &none_large,
+        &shown_large,
+        &shown_large_values,
+        &titled_small,
+        &titled_large,
+    ];
+    let frame = Edges {
+        left: points(72),
+        top: points(85),
+        right: points(504),
+        bottom: points(285),
+    };
+    let mut tops = Vec::new();
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(ChartAxisRoom::LabelLines)
+        },
+        |layout| {
+            for chart in charts {
+                let (_, _, plot) = layout.font_line_axes_and_plot(chart, frame).unwrap();
+                tops.push(plot.top - frame.top);
+            }
+        },
+    );
+    let [
+        small,
+        large,
+        none_large,
+        shown_large,
+        shown_large_values,
+        titled_small,
+        titled_large,
+    ] = tops[..]
+    else {
+        panic!("{tops:?}");
+    };
+    // Without labels at the left the top lies 11 pt below the frame at every size of the
+    // category labels, as with value labels at 9 pt.
+    for top in [small, large, none_large, shown_large] {
+        assert_eq!(top, CHART_LINES_UNTITLED_TOP, "{tops:?}");
+    }
+    // Value labels of 20 pt take half their line.
+    assert!(shown_large_values > CHART_LINES_UNTITLED_TOP, "{tops:?}");
+    // Under a title the category labels' size moves the top neither.
+    assert_eq!(titled_small, titled_large, "{tops:?}");
+}
+
+/// The plot areas of the unit ([`BelowLines::One`]) and the drawn plot areas of `charts` in a
+/// frame 432 pt wide and 240 pt tall, with the rules of the label lines.
+fn unit_and_drawn_plots(charts: &[Columns]) -> (Vec<Edges<Length>>, Vec<Edges<Length>>) {
+    let frame = Edges {
+        left: points(72),
+        top: points(85),
+        right: points(504),
+        bottom: points(325),
+    };
+    let mut units = Vec::new();
+    let mut drawn = Vec::new();
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(ChartAxisRoom::LabelLines)
+        },
+        |layout| {
+            for chart in charts {
+                let (axis, _, plot) = layout.font_line_axes_and_plot(chart, frame).unwrap();
+                let unit = layout
+                    .font_line_plot_in(chart, (&axis, None), frame, BelowLines::One)
+                    .unwrap();
+                units.push(unit);
+                drawn.push(plot);
+            }
+        },
+    );
+    (units, drawn)
+}
+
+#[test]
+fn counts_the_units_in_a_plot_area_of_the_value_labels_lines() {
+    let columns = |category: i64, value: i64, value_labels: ValueLabels| Columns {
+        axis_forms: AxisForms {
+            value_labels,
+            ..AxisForms::default()
+        },
+        label_size: category,
+        value_label_size: value,
+        ..drawn_text_columns()
+    };
+    let charts: Vec<Columns> = [
+        (18, 18, ValueLabels::Shown),
+        (56, 18, ValueLabels::Shown),
+        (18, 56, ValueLabels::Shown),
+        (18, 56, ValueLabels::Hidden),
+    ]
+    .into_iter()
+    .map(|(category, value, labels)| columns(category, value, labels))
+    .collect();
+    let (units, drawn) = unit_and_drawn_plots(&charts);
+    let [small, large_categories, large_values, hidden_values] = units[..] else {
+        panic!("{units:?}");
+    };
+    // The category labels' size does not move the plot area of the unit's top, and it moves
+    // its bottom only by the part of their line that the legend's room leaves (under half a
+    // point from 9 to 28 pt), where the drawn plot area takes their band.
+    assert_eq!(small.top, large_categories.top, "{units:?}");
+    let moved =
+        small.bottom.max(large_categories.bottom) - small.bottom.min(large_categories.bottom);
+    assert!(moved < points(1).div_toward_zero(2), "{units:?}");
+    assert!(drawn[0].bottom - drawn[1].bottom > points(10), "{drawn:?}");
+    // Value labels of 28 pt take their band below and half their line at the top, also where
+    // they are set to none, which the drawn plot area's top does not take.
+    assert!(large_values.bottom < small.bottom, "{units:?}");
+    assert!(large_values.top > small.top, "{units:?}");
+    assert_eq!(
+        (hidden_values.top, hidden_values.bottom),
+        (large_values.top, large_values.bottom),
+        "{units:?}"
+    );
+    assert_eq!(drawn[3].top, drawn[0].top, "{drawn:?}");
+}
+
+#[test]
+fn picks_the_unit_for_one_line_of_category_labels_before_they_turn() {
+    let short = drawn_text_columns();
+    let long = Columns {
+        category_names: Some(vec!["Abcdefghij".repeat(6), "Two".to_owned()]),
+        ..short.clone()
+    };
+    let frame = Edges {
+        left: points(72),
+        top: points(85),
+        right: points(288),
+        bottom: points(205),
+    };
+    let mut laid = Vec::new();
+    with_layout_on(
+        |p| {
+            p.with_variant(ChartPlotArea::FontLines)
+                .with_variant(ChartAxisRoom::LabelLines)
+        },
+        |layout| {
+            let line = layout.chart_line(&long, long.value_label_size).unwrap();
+            for chart in [&short, &long] {
+                let (axis, _, plot) = layout.font_line_axes_and_plot(chart, frame).unwrap();
+                laid.push((axis.steps, plot, room_units(plot.bottom - plot.top, line)));
+            }
+        },
+    );
+    let [
+        (short_steps, short_plot, _),
+        (long_steps, long_plot, long_room),
+    ] = laid[..]
+    else {
+        panic!("{laid:?}");
+    };
+    // The long name turns and lowers the plot area's bottom, so that its own height holds
+    // fewer units; the unit stays that of the plot area of one upright line.
+    assert!(
+        long_plot.bottom < short_plot.bottom,
+        "{long_plot:?} {short_plot:?}"
+    );
+    assert!(long_room < long_steps, "{long_room} {long_steps}");
+    assert_eq!(long_steps, short_steps);
+}
+
+#[test]
 fn an_axis_of_fewer_units_takes_the_next_unit_of_the_series() {
     let values = ["37", "89", "137", "64"];
     let mut chart = columns(150, 0);
@@ -1375,8 +1685,10 @@ fn centers_each_line_of_a_title_and_steps_its_baselines_by_the_single_line() {
     use crate::chart::TitleText;
     use crate::params::CHART_TITLE_LINE_TOP;
     let text = |lines: &[&str]| TitleText {
+        kern: 0,
         lines: lines.iter().map(|&line| line.to_owned()).collect(),
         font: FontRef::MinorLatin,
+        complex: crate::chart::ComplexText::default(),
         bold: false,
         italic: false,
         fill: None,
@@ -1447,6 +1759,269 @@ fn centers_each_line_of_a_title_and_steps_its_baselines_by_the_single_line() {
 }
 
 #[test]
+fn chart_text_draws_right_to_left_words_joined_in_the_chart_text_order() {
+    let chart = columns(219, -27);
+    crate::layout::testing::with_layout_of(
+        &crate::layout::testing::LamAlef,
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            let props = super::category_props(&chart, 20);
+            let drawn = |layout: &mut crate::layout::Layout<'_>, text: &str| {
+                let shaped = layout.chart_text(&props, text).unwrap();
+                let glyphs: usize = shaped.runs.iter().map(|run| run.glyphs.len()).sum();
+                (shaped.plain_text(), glyphs)
+            };
+            // The lam and the alef after it are one glyph, and the word reads from right to
+            // left.
+            assert_eq!(
+                drawn(layout, "\u{0627}\u{0644}\u{0633}\u{0644}\u{0627}\u{0645}"),
+                (
+                    "\u{0645}\u{0644}\u{0627}\u{0633}\u{0644}\u{0627}".to_owned(),
+                    5
+                )
+            );
+            // A number stands left of the word before it, and a space with that word.
+            assert_eq!(
+                drawn(layout, "\u{0645}\u{0646} 15").0,
+                "15 \u{0646}\u{0645}"
+            );
+            // Latin text keeps its order.
+            assert_eq!(drawn(layout, "Total 15").0, "Total 15");
+        },
+    );
+}
+
+/// The test fonts of the rule of the heights of chart text: the face "Tall Fake" reaches 1,000
+/// of the em's 1,000 units above the baseline and 300 below it, where the other faces reach 800
+/// and 200.
+const TALL: crate::layout::testing::Heights = crate::layout::testing::Heights {
+    family: "Tall Fake",
+    ascent: 1000,
+    descent: 300,
+};
+
+/// A chart of two series in two categories whose labels are 10 pt and whose complex script
+/// text takes the face "Tall Fake".
+fn tall_complex_columns() -> Columns {
+    Columns {
+        category_names: Some(vec!["One".to_owned(), "Two".to_owned()]),
+        category_complex_font: Some(FontRef::Name(TALL.family.to_owned())),
+        legend_complex_font: Some(FontRef::Name(TALL.family.to_owned())),
+        label_size: 20,
+        legend_size: 20,
+        value_label_size: 20,
+        ..named_columns()
+    }
+}
+
+/// The frame of 432 by 252 pt of the chart tests.
+fn test_frame() -> Edges<Length> {
+    Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    }
+}
+
+#[test]
+fn takes_the_heights_of_arabic_or_hebrew_chart_text_from_the_faces_that_draw_it() {
+    use super::labels::TextHeights;
+    let chart = tall_complex_columns();
+    crate::layout::testing::with_layout_of(
+        &TALL,
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            let props = super::category_props(&chart, 20);
+            let mut heights = |text: &str| layout.chart_text(&props, text).unwrap().heights;
+            let tall = Some(TextHeights {
+                top: points(10),
+                descent: points(3),
+            });
+            assert_eq!(heights("\u{0627}\u{0628}"), tall);
+            // Latin letters beside them take the top and the descent of the Latin face, which
+            // are smaller.
+            assert_eq!(heights("AB \u{0627}\u{0628}"), tall);
+            // A text without such letters stands on the lines of its run's face.
+            assert_eq!(heights("AB"), None);
+        },
+    );
+}
+
+#[test]
+fn stands_a_row_of_arabic_category_labels_on_the_heights_of_their_faces() {
+    let latin = tall_complex_columns();
+    let arabic = Columns {
+        category_names: Some(vec!["\u{0627}\u{0628}".to_owned(), "One".to_owned()]),
+        ..latin.clone()
+    };
+    let frame = test_frame();
+    crate::layout::testing::with_layout_of(
+        &TALL,
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            let lines = layout.label_lines(&latin).unwrap();
+            assert_eq!((lines.top, lines.line), (points(8), points(10)));
+            let latin_plot = layout
+                .font_line_plot(&latin, &ValueAxis::of(&latin).unwrap(), frame)
+                .unwrap();
+            let plot = layout
+                .font_line_plot(&arabic, &ValueAxis::of(&arabic).unwrap(), frame)
+                .unwrap();
+            // The row is as tall as the Arabic label's top and descent, 13 pt, where a row in
+            // the Latin face is 10 pt, so the plot area's bottom rises by 3 pt.
+            assert_eq!(latin_plot.bottom - plot.bottom, points(3));
+            // Each label stands its own top below the gap above the row: the Latin label where
+            // a row in the Latin face puts it, and the Arabic label 2 pt lower.
+            let items = layout.columns(&arabic, frame).unwrap().0;
+            let runs = runs_of(&items);
+            let baseline = |text: &str| runs.iter().find(|run| run.0.contains(text)).unwrap().2;
+            assert_eq!(
+                baseline("One"),
+                plot.bottom + lines.category_baseline().unwrap()
+            );
+            assert_eq!(baseline("\u{0628}") - baseline("One"), points(2));
+        },
+    );
+}
+
+#[test]
+fn stands_an_arabic_legend_name_its_own_top_below_the_top_of_its_row() {
+    let latin = tall_complex_columns();
+    let mut arabic = latin.clone();
+    arabic.series[0].name = Some("\u{0627}\u{0628}".to_owned());
+    let frame = test_frame();
+    crate::layout::testing::with_layout_of(
+        &TALL,
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            let latin_plot = layout
+                .font_line_plot(&latin, &ValueAxis::of(&latin).unwrap(), frame)
+                .unwrap();
+            let plot = layout
+                .font_line_plot(&arabic, &ValueAxis::of(&arabic).unwrap(), frame)
+                .unwrap();
+            // The legend keeps the room of its face.
+            assert_eq!(plot, latin_plot);
+            let items = layout.columns(&arabic, frame).unwrap().0;
+            let runs = runs_of(&items);
+            let baseline = |text: &str| runs.iter().find(|run| run.0.contains(text)).unwrap().2;
+            assert_eq!(baseline("\u{0628}") - baseline("Longer"), points(2));
+        },
+    );
+}
+
+#[test]
+fn takes_the_line_of_an_arabic_title_from_its_faces_and_the_title_face() {
+    use crate::chart::{ComplexText, TitleText};
+    let title = |line: &str| Title {
+        lines: 1,
+        size: 28,
+        exact_size: None,
+        font: FontRef::MinorLatin,
+        text: Some(TitleText {
+            kern: 0,
+            lines: vec![line.to_owned()],
+            font: FontRef::MinorLatin,
+            complex: ComplexText {
+                font: Some(FontRef::Name(TALL.family.to_owned())),
+                lang: None,
+            },
+            bold: false,
+            italic: false,
+            fill: None,
+            styled_lines: None,
+        }),
+        corner: None,
+        overlay: false,
+    };
+    let (latin, arabic) = (title("Ab"), title("\u{0627}\u{0628}"));
+    let frame = test_frame();
+    crate::layout::testing::with_layout_of(
+        &TALL,
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            let mut baseline = |title: &Title| {
+                let items = layout.chart_title(title, frame).unwrap();
+                runs_of(&items)[0].2
+            };
+            // At 14 pt the title's face reaches 11.2 pt above the baseline and 2.8 pt below
+            // it, and the face of the Arabic letters 14 pt and 4.2 pt: the Arabic title stands
+            // 2.8 pt lower, and its line is 4.2 pt taller.
+            assert_eq!(baseline(&arabic) - baseline(&latin), thousandths(2_800));
+            let mut height = |title: &Title| {
+                layout
+                    .title_block_height(title, frame, |_, size| Some(size))
+                    .unwrap()
+            };
+            assert_eq!(height(&arabic) - height(&latin), thousandths(4_200));
+        },
+    );
+}
+
+#[test]
+fn complex_face_takes_the_theme_face_for_the_script_of_the_language_or_letters() {
+    use super::labels::complex_face;
+    use super::order::LetterScript::{Arabic, Hebrew};
+    let theme = crate::styles::Theme {
+        scripts: crate::styles::MinorMajor {
+            minor: vec![
+                ("Arab".to_owned(), "Tahoma".to_owned()),
+                ("Hebr".to_owned(), "Courier New".to_owned()),
+            ],
+            major: Vec::new(),
+        },
+        ..crate::styles::Theme::default()
+    };
+    let named = FontRef::Name("Times New Roman".to_owned());
+    assert_eq!(complex_face(&theme, None, None, Arabic), "Tahoma");
+    assert_eq!(
+        complex_face(&theme, Some(&FontRef::MinorBidi), None, Hebrew),
+        "Courier New"
+    );
+    assert_eq!(
+        complex_face(&theme, None, Some("he-IL"), Hebrew),
+        "Courier New"
+    );
+    assert_eq!(
+        complex_face(&theme, Some(&FontRef::MinorBidi), Some("en-US"), Arabic),
+        "Arial"
+    );
+    assert_eq!(
+        complex_face(&theme, Some(&named), None, Arabic),
+        "Times New Roman"
+    );
+    let plain = crate::styles::Theme::default();
+    assert_eq!(complex_face(&plain, None, None, Hebrew), "Arial");
+}
+
+#[test]
+fn chart_text_steps_a_kerned_run_by_its_pair_kerning() {
+    let chart = columns(219, -27);
+    with_layout_on(
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            let mut width = |kern| {
+                let props = crate::props::RunProps {
+                    kern: Some(kern),
+                    ..super::chart_props(&chart, 28)
+                };
+                layout
+                    .chart_text(&props, "AVATAR To")
+                    .map(|text| text.width())
+            };
+            // A threshold of 0 kerns no size, and one above the size kerns nothing either.
+            let plain = width(0).unwrap();
+            assert_eq!(width(29), Some(plain));
+            // At or below the size, the pairs close up.
+            let kerned = width(28).unwrap();
+            assert!(kerned < plain, "{kerned:?} {plain:?}");
+            assert_eq!(width(1), Some(kerned));
+        },
+    );
+}
+
+#[test]
 fn puts_a_title_at_the_corner_of_its_manual_layout_centered_on_its_widest_line() {
     use crate::chart::{Decimal, LayoutCorner, TitleText};
     use crate::params::{CHART_TITLE_CORNER_LEFT, CHART_TITLE_CORNER_TOP};
@@ -1460,8 +2035,10 @@ fn puts_a_title_at_the_corner_of_its_manual_layout_centered_on_its_widest_line()
         exact_size: None,
         font: crate::props::FontRef::MinorLatin,
         text: Some(TitleText {
+            kern: 0,
             lines: vec!["Ab".to_owned(), "Wide".to_owned()],
             font: FontRef::MinorLatin,
+            complex: crate::chart::ComplexText::default(),
             bold: false,
             italic: false,
             fill: None,
@@ -1527,8 +2104,10 @@ fn breaks_a_title_wider_than_its_share_of_the_frame_at_its_spaces() {
         exact_size: None,
         font: crate::props::FontRef::MinorLatin,
         text: Some(TitleText {
+            kern: 0,
             lines: vec![line.to_owned()],
             font: FontRef::MinorLatin,
+            complex: crate::chart::ComplexText::default(),
             bold: false,
             italic: false,
             fill: None,
@@ -1609,8 +2188,10 @@ fn keeps_leading_and_double_spaces_and_trims_trailing_in_chart_titles() {
         exact_size: None,
         font: FontRef::MinorLatin,
         text: Some(TitleText {
+            kern: 0,
             lines: lines.iter().map(|s| (*s).to_owned()).collect(),
             font: FontRef::MinorLatin,
+            complex: crate::chart::ComplexText::default(),
             bold: false,
             italic: false,
             fill: None,
@@ -1701,10 +2282,12 @@ fn lays_out_mixed_format_chart_and_axis_titles() {
     use crate::chart::{AxisTitle, AxisTitles, TitleAlong, TitleParagraph, TitleRun, TitleText};
 
     let run = |text: &str, size: i64, bold: bool| TitleRun {
+        kern: 0,
         text: text.to_owned(),
         size,
         exact_size: None,
         font: FontRef::MinorLatin,
+        complex: crate::chart::ComplexText::default(),
         bold,
         italic: false,
         fill: None,
@@ -1715,8 +2298,10 @@ fn lays_out_mixed_format_chart_and_axis_titles() {
         default_exact_size: None,
     };
     let text = |lines: &[&str], styled: Vec<TitleParagraph>| TitleText {
+        kern: 0,
         lines: lines.iter().map(|s| (*s).to_owned()).collect(),
         font: FontRef::MinorLatin,
+        complex: crate::chart::ComplexText::default(),
         bold: true,
         italic: false,
         fill: None,
@@ -2712,7 +3297,7 @@ fn wraps_long_left_category_labels_of_horizontal_bars_at_spaces_and_hyphens() {
 fn with_deleted_value_axis(shown: &Columns) -> Columns {
     Columns {
         axis_forms: AxisForms {
-            value_deleted: true,
+            value_labels: ValueLabels::Deleted,
             ..AxisForms::default()
         },
         ..shown.clone()
@@ -2804,7 +3389,7 @@ fn ends_the_bars_of_a_deleted_value_axis_at_the_column_charts_right_edge() {
     };
     let deleted = Columns {
         axis_forms: AxisForms {
-            value_deleted: true,
+            value_labels: ValueLabels::Deleted,
             ..AxisForms::default()
         },
         ..shown.clone()
@@ -2978,6 +3563,46 @@ fn cuts_a_pie_with_negative_and_tiny_negative_values() {
 }
 
 #[test]
+fn moves_whole_percents_toward_a_sum_of_100_in_double_precision() {
+    // Word's percents of ties: the earlier of two equal moves takes the
+    // percent; a share of 21.5 that double precision holds as 21.499999999999996 rounds down,
+    // takes the missing percent and shows 23%, so the labels sum to 102; a share of 0.5 that
+    // the move lowers shows -1%.
+    let decimal = |text: &str| Decimal::parse(text).unwrap();
+    let percents = |texts: &[&str]| {
+        let values: Vec<_> = texts.iter().map(|text| Some(decimal(text))).collect();
+        super::pie::slice_percents(&values, None)
+            .unwrap()
+            .into_iter()
+            .map(Option::unwrap)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        percents(&["8.2", "3.2", "1.4", "1.2"]),
+        ["58%", "23%", "10%", "9%"]
+    );
+    assert_eq!(
+        percents(&["1250", "830", "410", "260", "140", "75", "35"]),
+        ["41%", "28%", "14%", "9%", "5%", "2%", "1%"]
+    );
+    assert_eq!(
+        percents(&["30.1", "26.4", "23", "21.7", "19.1", "13.8", "5.9"]),
+        ["23%", "19%", "16%", "16%", "14%", "10%", "4%"]
+    );
+    assert_eq!(percents(&["0.5", "50.5", "49"]), ["-1%", "51%", "49%"]);
+    assert_eq!(
+        percents(&["66", "107", "185", "227", "301", "304"]),
+        ["5%", "9%", "16%", "19%", "25%", "26%"]
+    );
+    // A blank slice keeps no percent and counts toward no total.
+    let blank = [Some(decimal("3")), None, Some(decimal("1"))];
+    assert_eq!(
+        super::pie::slice_percents(&blank, None),
+        Some(vec![Some("75%".to_owned()), None, Some("25%".to_owned())])
+    );
+}
+
+#[test]
 fn draws_a_3d_pie_as_one_picture_of_its_plot_area() {
     use crate::chart::PieView;
     use f_office_paint::ImageFormat;
@@ -3114,6 +3739,7 @@ fn draws_a_manual_2d_pie_in_its_box_without_shrinking_for_outside_labels() {
                 series: 0,
                 slices: vec![0; 2],
             },
+            leaders: None,
         };
         chart.series = vec![Series {
             fill: SeriesFill::Color(DrawColor::rgb(Rgb::default())),
@@ -3648,7 +4274,8 @@ fn a_part_of_a_ligature_draws_no_glyph_of_a_chart_text() {
     use crate::layout::testing::{LamAlef, with_layout_of};
     // A lam with an alef, one glyph of 1,000 units, and a yeh of 500 units, at 10 pt. The
     // alef, a part of the ligature, draws no glyph and takes no room, and its letter follows
-    // the lam in the ligature's text.
+    // the lam in the ligature's text. The Arabic word stands from right to left, so the yeh
+    // comes first from the left.
     with_layout_of(&LamAlef, crate::profile::Profile::clone, |layout| {
         let props = crate::props::RunProps {
             size: Some(20),
@@ -3675,8 +4302,8 @@ fn a_part_of_a_ligature_draws_no_glyph_of_a_chart_text() {
         assert_eq!(
             glyphs,
             [
-                (900, "\u{0644}\u{0627}", Length::ZERO),
-                (0x064A, "\u{064A}", points(10))
+                (0x064A, "\u{064A}", Length::ZERO),
+                (900, "\u{0644}\u{0627}", points(5))
             ]
         );
     });
@@ -3728,6 +4355,7 @@ fn gives_turned_labels_the_height_of_their_line_box_less_a_line() {
         top: points(9),
         single_top: points(9),
         single_line: points(12),
+        taller_line: points(12),
     };
     let upright = CategoryForm::Upright(vec![vec!["a".to_owned(), "b".to_owned()]]);
     assert_eq!(upright.room(lines), Some(points(12)));
@@ -3762,14 +4390,16 @@ fn reaches_left_by_the_label_that_most_passes_its_middle() {
 
 /// A chart without a legend and a title, the same chart with the axis titles "Amount" and
 /// "Quarter" at 10 pt, and the same chart with a value axis title too long for its side.
-fn axis_title_charts() -> [Columns; 3] {
+fn axis_title_charts() -> (Columns, Columns, Columns) {
     use crate::chart::{AxisTitle, AxisTitles, TitleAlong, TitleText};
     let title = |line: &str| {
         Some(Box::new(AxisTitle {
             size: 20,
             text: TitleText {
+                kern: 0,
                 lines: vec![line.to_owned()],
                 font: FontRef::MinorLatin,
+                complex: crate::chart::ComplexText::default(),
                 bold: false,
                 italic: false,
                 fill: None,
@@ -3791,7 +4421,7 @@ fn axis_title_charts() -> [Columns; 3] {
     };
     let titled = with_titles(title("Amount"), title("Quarter"));
     let long = with_titles(title(&"Amount ".repeat(40)), None);
-    [plain, titled, long]
+    (plain, titled, long)
 }
 
 /// The frame of the axis title tests, 432 by 252 pt.
@@ -3813,7 +4443,7 @@ type AxisTitleLayout = ([Edges<Length>; 2], LabelLines, Vec<Item>, Option<Vec<It
 /// titles, the lines of the chart's font at 10 pt, and the items of the titles and of the long
 /// title in the plot area with titles.
 fn axis_title_layout(fonts: &dyn crate::Fonts) -> AxisTitleLayout {
-    let [plain, titled, long] = axis_title_charts();
+    let (plain, titled, long) = axis_title_charts();
     let frame = axis_title_frame();
     let mut found = None;
     crate::layout::testing::with_layout_of(
@@ -3885,7 +4515,7 @@ fn assert_axis_title_places(fonts: &dyn crate::Fonts) {
 fn ends_the_text_of_a_unit_label_below_the_plot_area_top() {
     use crate::chart::{AxisTitles, TitleAlong};
     use crate::params::CHART_UNIT_LABEL_END;
-    let [_, middle, _] = axis_title_charts();
+    let (_, middle, _) = axis_title_charts();
     let mut top = middle.clone();
     let AxisTitles::Drawn {
         value: Some(title), ..
@@ -3940,13 +4570,15 @@ fn draws_multiline_and_trailing_empty_axis_titles() {
     use crate::chart::{AxisTitle, AxisTitles, TitleAlong, TitleText};
     use crate::layout::testing::Gapped;
     use crate::params::{CHART_AXIS_TITLE_GAP, CHART_CATEGORY_TITLE_BOTTOM};
-    let [plain, _, _] = axis_title_charts();
+    let (plain, _, _) = axis_title_charts();
     let make = |lines: &[&str]| {
         Some(Box::new(AxisTitle {
             size: 20,
             text: TitleText {
+                kern: 0,
                 lines: lines.iter().map(|s| (*s).to_owned()).collect(),
                 font: FontRef::MinorLatin,
+                complex: crate::chart::ComplexText::default(),
                 bold: false,
                 italic: false,
                 fill: None,
@@ -4214,8 +4846,10 @@ fn places_manual_axis_titles_and_keeps_scatter_manual_inner_right() {
         Some(Box::new(AxisTitle {
             size: 20,
             text: TitleText {
+                kern: 0,
                 lines: vec![text.to_owned()],
                 font: FontRef::MinorLatin,
+                complex: crate::chart::ComplexText::default(),
                 bold: false,
                 italic: false,
                 fill: None,
@@ -4613,7 +5247,7 @@ fn lays_out_combo_secondary_right_axis_with_independent_scale_and_right_legend()
 }
 
 #[test]
-fn formats_pie_hamilton_percents_and_two_line_default_separator() {
+fn formats_pie_whole_percents_and_two_line_default_separator() {
     use crate::chart::{
         DataLabelParts, DataLabelPosition, PercentMode, PieExplosion, PieLabelPlace,
     };
@@ -4628,6 +5262,7 @@ fn formats_pie_hamilton_percents_and_two_line_default_separator() {
             series: 0,
             slices: vec![0; 4],
         },
+        leaders: None,
     };
     chart.legend = None;
     chart.title = None;
@@ -4667,8 +5302,9 @@ fn formats_pie_hamilton_percents_and_two_line_default_separator() {
     let (items, _) = font_line_items(&chart);
     let runs = runs_of(&items);
     let texts: Vec<&str> = runs.iter().map(|(t, _, _)| *t).collect();
-    // Hamilton largest-remainder rounding on [5, 1, 2, 3] / 11 gives 46%, 9%, 18%, 27%,
-    // and omitted separator with `PercentMode::Integer` splits cat and percent onto two lines.
+    // The shares of [5, 1, 2, 3] / 11 round to 45%, 9%, 18% and 27%, and the missing percent
+    // goes to the share that the rounding lowered most, 46%; an omitted separator with
+    // `PercentMode::Integer` splits cat and percent onto two lines.
     for expected in ["A", "46%", "B", "9%", "C", "18%", "D", "27%"] {
         assert!(texts.contains(&expected), "missing {expected} in {texts:?}");
     }
@@ -5190,6 +5826,101 @@ fn draws_wrapped_category_labels_below_manual_inner_plot_areas() {
     );
 }
 
+/// Six columns whose sixth category is named by one word of a capital and `letters - 1` letters
+/// `fill`, without a legend, with a title or not.
+fn long_last_columns(letters: usize, fill: char, titled: bool) -> Columns {
+    let mut chart = named_columns();
+    for series in &mut chart.series {
+        series.values = vec![series.values[0]; 6];
+    }
+    let mut names: Vec<String> = (0..5).map(|k| format!("Name{k}abcdef")).collect();
+    names.push(
+        std::iter::once('L')
+            .chain(std::iter::repeat_n(fill, letters - 1))
+            .collect(),
+    );
+    Columns {
+        categories: 6,
+        category_names: Some(names),
+        legend: None,
+        title: if titled { chart.title.clone() } else { None },
+        ..chart
+    }
+}
+
+#[test]
+fn cuts_long_turned_category_labels_shorter_below_a_title() {
+    let label = |chart: &Columns| {
+        label_runs(chart, ChartPlotArea::FontLines)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .find(|text| text.starts_with('L'))
+            .unwrap_or_default()
+    };
+    let whole = label(&long_last_columns(20, 'm', false));
+    let bare = label(&long_last_columns(140, 'm', false));
+    let titled = label(&long_last_columns(140, 'm', true));
+    // A label whose turned line box fits keeps all its letters; a longer one keeps a start and
+    // an ellipsis, and a title, which moves the plot area's top down, leaves it fewer.
+    assert_eq!(whole.chars().count(), 20, "{whole}");
+    assert!(
+        bare.ends_with('\u{2026}') && titled.ends_with('\u{2026}'),
+        "{bare} {titled}"
+    );
+    assert!(
+        titled.chars().count() < bare.chars().count() && bare.chars().count() < 140,
+        "{bare} {titled}"
+    );
+}
+
+#[test]
+fn cuts_turned_category_labels_below_automatic_plot_areas_only() {
+    let frame = Edges {
+        left: Length::ZERO,
+        top: Length::ZERO,
+        right: points(432),
+        bottom: points(252),
+    };
+    let manual = PlotPlace::Manual(PlotLayout {
+        inner: true,
+        edges: LayoutBox {
+            x: decimal("0.12"),
+            y: decimal("0.01"),
+            w: decimal("0.80"),
+            h: decimal("0.27"),
+        },
+    });
+    let mut forms = Vec::new();
+    with_layout_on(
+        |p| p.with_variant(ChartPlotArea::FontLines),
+        |layout| {
+            for letters in [20, 60, 140] {
+                let automatic = long_last_columns(letters, 'm', false);
+                let beside = Columns {
+                    plot_place: manual,
+                    ..automatic.clone()
+                };
+                let mut cut = |chart: &Columns| {
+                    layout
+                        .below_form(chart, points(345), frame)
+                        .map(|form| form.turned_cuts.iter().any(Option::is_some))
+                };
+                forms.push((cut(&automatic), cut(&beside)));
+            }
+        },
+    );
+    // Below an automatic plot area a long label is cut. Beside a manual one, whose limit is not
+    // known, it stays whole while its room fits half the frame and is left out beyond that.
+    assert_eq!(
+        forms,
+        [
+            (Some(false), Some(false)),
+            (Some(true), None),
+            (Some(true), None)
+        ]
+    );
+}
+
 #[test]
 fn draws_turned_category_labels_below_manual_inner_plot_areas() {
     use super::categories::CategoryForm;
@@ -5258,8 +5989,10 @@ fn skips_room_for_overlay_chart_and_axis_titles_while_drawing_them() {
         bottom: points(252),
     };
     let title_text = |s: &str| TitleText {
+        kern: 0,
         lines: vec![s.to_owned()],
         font: FontRef::MinorLatin,
+        complex: crate::chart::ComplexText::default(),
         bold: true,
         italic: false,
         fill: None,
@@ -5315,9 +6048,13 @@ fn skips_room_for_overlay_chart_and_axis_titles_while_drawing_them() {
         |p| p.with_variant(ChartPlotArea::FontLines),
         |layout| {
             let lines = layout.label_lines(&untitled).unwrap();
-            let u_top = layout.title_room(&untitled, lines, frame).unwrap();
-            let o_top = layout.title_room(&overlaid, lines, frame).unwrap();
-            let n_top = layout.title_room(&normal, lines, frame).unwrap();
+            let sides = SideLines {
+                left: Some(lines),
+                below: lines,
+            };
+            let u_top = layout.title_room(&untitled, sides, frame).unwrap();
+            let o_top = layout.title_room(&overlaid, sides, frame).unwrap();
+            let n_top = layout.title_room(&normal, sides, frame).unwrap();
             let o_ax = layout.axis_title_rooms(&overlaid).unwrap();
             let n_ax = layout.axis_title_rooms(&normal).unwrap();
             let o_drawn = layout
@@ -5854,6 +6591,25 @@ fn lay_out_pie_labels(
     labels: DataLabelText,
     place: crate::chart::PieLabelPlace,
 ) -> (bool, Vec<(String, Length, Length)>) {
+    let (drawn, items) = lay_out_pie(vals, labels, place, None);
+    let glyph_starts = items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Glyphs(run) => run.glyphs.first().map(|g| (run.text, g.x, g.y)),
+            _ => None,
+        })
+        .collect();
+    (drawn, glyph_starts)
+}
+
+/// Runs pie chart layout on `vals` with `labels` at `place` and the leader lines `leaders`, in a
+/// frame of 432 by 252 pt, and returns whether it draws the data labels, and its items.
+fn lay_out_pie(
+    vals: &[i64],
+    labels: DataLabelText,
+    place: crate::chart::PieLabelPlace,
+    leaders: Option<crate::chart::LeaderLines>,
+) -> (bool, Vec<Item>) {
     use crate::chart::{ChartGroup, PieExplosion, SeriesFill, SeriesLabels};
     use f_office_drawingml::color::DrawColor;
 
@@ -5889,6 +6645,7 @@ fn lay_out_pie_labels(
             slices: vec![0; n],
         },
         outlines: vec![None; n],
+        leaders: leaders.map(Box::new),
     };
     let mut result = None;
     with_layout_on(
@@ -5900,21 +6657,14 @@ fn lay_out_pie_labels(
         },
         |layout| {
             let (items, drawn) = layout.columns(&chart, frame).unwrap();
-            let glyph_starts = items
-                .into_iter()
-                .filter_map(|item| match item {
-                    Item::Glyphs(run) => run.glyphs.first().map(|g| (run.text, g.x, g.y)),
-                    _ => None,
-                })
-                .collect();
-            result = Some((drawn.data_labels, glyph_starts));
+            result = Some((drawn.data_labels, items));
         },
     );
     result.unwrap()
 }
 
 #[test]
-fn places_moved_best_fit_and_zero_slice_pie_labels_and_rejects_unmoved_best_fit() {
+fn places_unmoved_and_moved_best_fit_and_zero_slice_pie_labels() {
     use crate::chart::{
         DataLabelPosition, PieLabelPlace, PointLabelLayout, PointLabelOverride, PointLabelSpec,
     };
@@ -5933,16 +6683,6 @@ fn places_moved_best_fit_and_zero_slice_pie_labels_and_rejects_unmoved_best_fit(
         )
     };
 
-    // Unmoved bestFit fails closed in layout.
-    assert!(
-        !lay_out_pie_labels(
-            &[40, 60],
-            pie_value_label(DataLabelPosition::BestFit),
-            PieLabelPlace::BestFit
-        )
-        .0
-    );
-
     // Moved bestFit at (0, 0) matches unmoved outEnd identically; large negative y clamps to frame.
     let (out_ok, out_glyphs) = lay_out_pie_labels(
         &[40, 60],
@@ -5954,6 +6694,16 @@ fn places_moved_best_fit_and_zero_slice_pie_labels_and_rejects_unmoved_best_fit(
     let (mov_ok, mov_glyphs) = lay_out_pie_labels(&[40, 60], moved_lbl, PieLabelPlace::BestFit);
     assert!(out_ok && mov_ok);
     assert_eq!(out_glyphs[0], mov_glyphs[0]);
+
+    // Unmoved bestFit on a flat pie stands at the best fit, inside these wide slices: drawn,
+    // and left of the outer end, toward the pie's center, on the first slice at the right.
+    let (fit_ok, fit_glyphs) = lay_out_pie_labels(
+        &[40, 60],
+        pie_value_label(DataLabelPosition::BestFit),
+        PieLabelPlace::BestFit,
+    );
+    assert!(fit_ok && fit_glyphs.len() == 2);
+    assert!(fit_glyphs[0].1 < out_glyphs[0].1);
     assert!(mov_glyphs[1].2 > Length::ZERO && mov_glyphs[1].2 < points(20));
 
     // Zero-value slice: deleted zero slice skips cleanly; undeleted zero slice draws at start.
@@ -5972,6 +6722,266 @@ fn places_moved_best_fit_and_zero_slice_pie_labels_and_rejects_unmoved_best_fit(
         PieLabelPlace::OuterEnd,
     );
     assert!(uz_ok && uz_glyphs.len() == 3 && uz_glyphs[1].0 == "0");
+}
+
+#[test]
+fn joins_a_moved_pie_label_to_its_slice_with_a_leader_line_only_where_the_pie_shows_them() {
+    use crate::chart::{
+        DataLabelPosition, LeaderLines, PieLabelPlace, PointLabelLayout, PointLabelOverride,
+        PointLabelSpec,
+    };
+    let point = |idx: usize, (dx, dy): (&str, &str)| {
+        (
+            idx,
+            PointLabelOverride::Custom(Box::new(PointLabelSpec {
+                label: pie_value_label(DataLabelPosition::BestFit),
+                rich_lines: None,
+                layout: PointLabelLayout::Offset {
+                    dx: decimal(dx),
+                    dy: decimal(dy),
+                },
+            })),
+        )
+    };
+    // The first label moves up and right, the second down and left, both far from the pie.
+    let mut labels = pie_value_label(DataLabelPosition::BestFit);
+    labels.point_overrides = vec![point(0, ("0.2", "-0.2")), point(1, ("-0.2", "0.2"))];
+    let shown = || {
+        Some(LeaderLines {
+            look: None,
+            dash: None,
+        })
+    };
+    let paths = |items: &[Item]| {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Path(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Each label adds one black line where the pie shows them, and none where it does not.
+    let (drawn, plain) = lay_out_pie(&[40, 60], labels.clone(), PieLabelPlace::BestFit, None);
+    let (_, lined) = lay_out_pie(&[40, 60], labels, PieLabelPlace::BestFit, shown());
+    assert!(drawn);
+    let black = |items: &[Item]| {
+        paths(items)
+            .into_iter()
+            .filter(|path| path.color == crate::params::CHART_LEADER_COLOR)
+            .count()
+    };
+    // The helper's slices are black too: the lines are the two black paths more.
+    assert_eq!(black(&lined), black(&plain) + 2);
+    assert_eq!(paths(&lined).len(), paths(&plain).len() + 2);
+}
+
+#[test]
+fn bends_a_leader_line_before_the_text_and_leaves_out_lines_that_turn_inward_or_start_near_it() {
+    use super::pie::leader_points;
+    let point = |x: i64, y: i64| Point {
+        x: points(x),
+        y: points(y),
+    };
+    let half = points(1).div_toward_zero(2);
+    let text = |(left, top, right, bottom): (i64, i64, i64, i64)| Edges {
+        left: points(left),
+        top: points(top),
+        right: points(right),
+        bottom: points(bottom),
+    };
+    let boxed = |inner: Edges<Length>| Edges {
+        left: inner.left - points(3),
+        top: inner.top - points(3).div_toward_zero(2),
+        right: inner.right + points(3),
+        bottom: inner.bottom + points(3).div_toward_zero(2),
+    };
+    let circle = (point(200, 200), points(100));
+    let line = |bisector: i64, edges: (i64, i64, i64, i64), baseline: Length| {
+        let inner = text(edges);
+        leader_points(
+            circle,
+            bisector,
+            (inner, boxed(inner)),
+            &[(inner, baseline)],
+        )
+    };
+    let right = 0;
+    let top = 270 * 60_000;
+    // Beside the text: through the bend 4.5 pt before the end, 1.5 pt before the text.
+    assert_eq!(
+        line(right, (320, 190, 330, 201), points(199)),
+        Some(vec![
+            point(300, 200),
+            Point {
+                x: points(314),
+                y: points(199)
+            },
+            Point {
+                x: points(318) + half,
+                y: points(199)
+            },
+        ])
+    );
+    // The start lies between the text and the bend: straight to the end.
+    assert_eq!(
+        line(top, (190, 70, 199, 81), points(79)),
+        Some(vec![
+            point(200, 100),
+            Point {
+                x: points(200) + half,
+                y: points(79)
+            }
+        ])
+    );
+    // Under the text: up to its bottom.
+    assert_eq!(
+        line(top, (195, 70, 205, 81), points(79)),
+        Some(vec![
+            point(200, 100),
+            Point {
+                x: points(200),
+                y: points(85) + half
+            },
+            point(200, 81)
+        ])
+    );
+    // A start 5.5 pt below the text, or a bend toward the center, or a text box on the disc: no
+    // line.
+    let near = Edges {
+        bottom: points(94) + half,
+        ..text((195, 80, 205, 0))
+    };
+    assert_eq!(
+        leader_points(circle, top, (near, boxed(near)), &[(near, points(92))]),
+        None
+    );
+    assert_eq!(line(top, (195, 85, 205, 96), points(94)), None);
+    assert_eq!(line(right, (280, 195, 290, 206), points(204)), None);
+}
+
+#[test]
+fn ends_a_side_leader_line_on_the_line_whose_baseline_lies_nearest_the_lines_nearest_point() {
+    use super::pie::leader_points;
+    let point = |x: i64, y: i64| Point {
+        x: points(x),
+        y: points(y),
+    };
+    let half = points(1).div_toward_zero(2);
+    let edges = |(left, top, right, bottom): (i64, i64, i64, i64)| Edges {
+        left: points(left),
+        top: points(top),
+        right: points(right),
+        bottom: points(bottom),
+    };
+    // The start lies at (300, 200), left of a label of two lines whose boxes touch at 208.
+    let circle = (point(200, 200), points(100));
+    let ends = |first: (i64, i64)| {
+        let lines = [
+            (edges((first.0, 196, first.1, 208)), points(205)),
+            (edges((320, 208, 350, 220)), points(217)),
+        ];
+        let text = edges((320, 196, 350, 220));
+        leader_points(circle, 0, (text, text), &lines)
+    };
+    // Lines of the same width: the nearest point lies on the first line's side at the start's
+    // height, nearest the first baseline.
+    assert_eq!(
+        ends((320, 350)),
+        Some(vec![
+            point(300, 200),
+            Point {
+                x: points(314),
+                y: points(205)
+            },
+            Point {
+                x: points(318) + half,
+                y: points(205)
+            },
+        ])
+    );
+    // A narrow first line: the nearest point is the wide second line's top corner, 9 pt from
+    // its baseline and 10.4 pt from the first baseline's end. The line ends beside the second
+    // line.
+    assert_eq!(
+        ends((330, 340)),
+        Some(vec![
+            point(300, 200),
+            Point {
+                x: points(314),
+                y: points(217)
+            },
+            Point {
+                x: points(318) + half,
+                y: points(217)
+            },
+        ])
+    );
+}
+
+#[test]
+fn leaves_out_a_leader_line_whose_start_lies_near_the_text() {
+    use super::pie::leader_points;
+    let half = points(1).div_toward_zero(2);
+    let boxed = |inner: Edges<Length>| Edges {
+        left: inner.left - points(3),
+        top: inner.top - points(3).div_toward_zero(2),
+        right: inner.right + points(3),
+        bottom: inner.bottom + points(3).div_toward_zero(2),
+    };
+    let circle = (
+        Point {
+            x: points(200),
+            y: points(200),
+        },
+        points(100),
+    );
+    // Up and right of the center, the start just left of the text and below it: a straight line
+    // to the end, drawn when the start lies 6 pt or more below the text's lines. 5.9 pt below:
+    // none; 6.2 pt: a line.
+    let diagonal = 315 * 60_000;
+    let (start, _) =
+        f_office_drawingml::custom::circle_arc(circle.0, circle.1, [diagonal, 0]).unwrap();
+    let below = |gap: Length| {
+        let inner = Edges {
+            left: start.x + half,
+            top: start.y - gap - points(11),
+            right: start.x + points(10),
+            bottom: start.y - gap,
+        };
+        leader_points(
+            circle,
+            diagonal,
+            (inner, boxed(inner)),
+            &[(inner, inner.bottom - points(2))],
+        )
+    };
+    assert_eq!(below(points(59).div_toward_zero(10)), None);
+    assert_eq!(
+        below(points(62).div_toward_zero(10)).map(|line| line.len()),
+        Some(2)
+    );
+    // The start 1 pt below the text and left of it: drawn when it lies 5.17 pt or more left of
+    // the text. 5 pt: none; 5.4 pt: a line.
+    let beside = |gap: Length| {
+        let inner = Edges {
+            left: start.x + gap,
+            top: start.y - points(12),
+            right: start.x + gap + points(10),
+            bottom: start.y - points(1),
+        };
+        leader_points(
+            circle,
+            diagonal,
+            (inner, boxed(inner)),
+            &[(inner, inner.bottom - points(1))],
+        )
+    };
+    assert_eq!(beside(points(5)), None);
+    assert_eq!(
+        beside(points(54).div_toward_zero(10)).map(|line| line.len()),
+        Some(2)
+    );
 }
 
 #[test]
@@ -6465,8 +7475,10 @@ fn secondary_title(
         title: crate::chart::AxisTitle {
             size: 20,
             text: crate::chart::TitleText {
+                kern: 0,
                 lines: lines.iter().map(|s| (*s).into()).collect(),
                 font: FontRef::Name("Calibri".into()),
+                complex: crate::chart::ComplexText::default(),
                 bold: false,
                 italic: false,
                 fill: None,
@@ -6613,8 +7625,10 @@ fn sizes_chart_title_at_sub_half_point_exact_length() {
         exact_size,
         font: FontRef::MinorLatin,
         text: Some(TitleText {
+            kern: 0,
             lines: vec!["Results".into()],
             font: FontRef::MinorLatin,
+            complex: crate::chart::ComplexText::default(),
             bold: true,
             italic: false,
             fill: None,
@@ -7794,6 +8808,7 @@ fn shapes_and_paints_multiface_chart_text_continuously_upright_and_turned() {
         ],
         lead: points(2),
         trail: Length::ZERO,
+        heights: None,
     };
     let text = make();
     assert_eq!(text.width(), points(17));
@@ -7876,7 +8891,7 @@ fn clamped_manual_inner_plot(
             let lines = layout.label_lines(&chart).unwrap();
             let sides = layout.plot_side_lines(&chart, lines).unwrap();
             let widest = layout.widest_label(&chart, &axis).unwrap();
-            out = Some((plot, widest + sides.left.label_gap().unwrap(), sides));
+            out = Some((plot, widest + sides.left_gap().unwrap(), sides));
         },
     );
     out.unwrap()
@@ -7940,7 +8955,7 @@ fn clamps_manual_inner_plot_area_into_frame_preserving_span_until_collision() {
         (
             frame.right,
             raw_right.right - raw_right.left,
-            frame.top + sides.left.line.div_toward_zero(2),
+            frame.top + sides.left_half_line(),
             frame.bottom - (CHART_LINES_OUTER_GAP + sides.below.band() + sides.below.top_part()),
         )
     );
@@ -7967,7 +8982,7 @@ fn widens_horizontal_bar_left_wrap_cap_when_value_axis_is_deleted() {
     shown.title = None;
     shown.legend = None;
     let mut deleted = shown.clone();
-    deleted.axis_forms.value_deleted = true;
+    deleted.axis_forms.value_labels = ValueLabels::Deleted;
 
     with_layout_on(
         |p| {
@@ -8012,8 +9027,10 @@ fn places_left_axis_title_after_non_overlay_left_legend() {
             value: Some(Box::new(AxisTitle {
                 size: 20,
                 text: TitleText {
+                    kern: 0,
                     lines: vec!["Revenue".to_owned()],
                     font: chart.font.clone(),
+                    complex: crate::chart::ComplexText::default(),
                     bold: false,
                     italic: false,
                     fill: None,
@@ -8352,6 +9369,7 @@ fn draws_3d_pie_slice_outlines_under_round_joins_and_skips_under_unknown() {
             series: 0,
             slices: vec![0, 0],
         },
+        leaders: None,
     });
     chart.series.truncate(1);
     chart.series[0].values = vec![Some(decimal("60")), Some(decimal("40"))];
@@ -8485,8 +9503,10 @@ fn draws_coexisting_primary_and_secondary_display_unit_labels() {
         Box::new(AxisTitle {
             size: 20,
             text: TitleText {
+                kern: 0,
                 lines: vec![text.to_owned()],
                 font: crate::props::FontRef::MinorLatin,
+                complex: crate::chart::ComplexText::default(),
                 bold: false,
                 italic: false,
                 fill: None,
@@ -9261,6 +10281,7 @@ fn paints_gradient_pie_slices_3d_pies_and_line_markers() {
             series: 0,
             slices: vec![0; 2],
         },
+        leaders: None,
     });
     pie2d.series = vec![black_series(&["40", "60"])];
     pie2d.categories = 2;

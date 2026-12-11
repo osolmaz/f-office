@@ -2,7 +2,7 @@
 
 use f_office_docx::testing::{self, WordParts as _};
 
-use super::{Address, Document, Options, TextBlock, TextBlockKind};
+use super::{Address, Document, Options, TextBlock, TextBlockKind, UnlaidDocument};
 use crate::test_fonts::{CARLITO_RUN, carlito};
 
 /// A paragraph of Carlito text, with the paragraph properties `ppr`.
@@ -143,4 +143,32 @@ fn gives_a_hidden_paragraph_no_page() {
     let expected = [("p1", Some((0, 0))), ("p2", None), ("p3", Some((0, 0)))]
         .map(|(address, indices)| (address.to_owned(), indices));
     assert_eq!(page_indices(&blocks), expected);
+}
+
+#[test]
+fn reads_the_same_blocks_without_the_layout_but_without_pages() {
+    let body = format!(
+        "{}{}{}",
+        paragraph(r#"<w:pStyle w:val="Title"/>"#, "first"),
+        table(&["a cell", "another cell"]),
+        paragraph("<w:pageBreakBefore/>", "second page"),
+    );
+    let docx = testing::docx(&body).plain_styles().zip().unwrap();
+    let laid = Document::open(&docx, &carlito(), &Options::base())
+        .unwrap()
+        .value;
+    let unlaid = UnlaidDocument::open(&docx, &Options::base()).unwrap().value;
+    let without_pages: Vec<TextBlock> = (laid.text_blocks().iter())
+        .map(|block| {
+            let mut block = block.clone();
+            block.page_indices = None;
+            block
+        })
+        .collect();
+    assert!(
+        laid.text_blocks()
+            .iter()
+            .all(|block| block.page_indices.is_some())
+    );
+    assert_eq!(unlaid.text_blocks(), without_pages);
 }

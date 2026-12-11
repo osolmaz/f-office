@@ -27,6 +27,45 @@ pub(super) enum OutlineEnd {
     Page(Option<Border>),
 }
 
+/// Which box of a table with cell spacing a line draws, which decides the shades of its lines
+/// of the style `inset` and `outset` ([`Layout::shaded_box`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShadedBox {
+    /// The table's own outline, which looks set in or out as its lines' style says.
+    Outline,
+    /// The own box of a cell, which looks the reverse of its lines' style.
+    Cell,
+}
+
+/// When the table's outline of a table with cell spacing paints its lines across, beside its
+/// side lines ([`Layout::outline_across`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcrossOrder {
+    /// Before the side lines, which then cover the corners; in the outline's head, before its
+    /// right line only.
+    BeforeSides,
+    /// After the side lines, so that the lines across cover the corners.
+    AfterSides,
+}
+
+/// The lines across of the table's outline beside a row of a table with cell spacing, where
+/// [`Layout::outline_across`] draws them.
+#[derive(Clone, Copy, Debug)]
+struct OutlineAcross {
+    /// The line above the row, where the outline's part draws it.
+    top: Option<Border>,
+    /// The line that closes the table or its part on the page below the row, if any.
+    closing: Option<Border>,
+    /// The left and the right end of the lines.
+    ends: (Length, Length),
+    /// The top of the line above and the top of the closing line.
+    tops: (Length, Length),
+    /// Whether the closing line, a single one, is drawn up from the nearest dot of its foot.
+    on_dots: bool,
+    /// When the lines are painted beside the side lines.
+    order: AcrossOrder,
+}
+
 /// Which of the table's own lines beside a row, or beside a row's part on a page, of a table
 /// with cell spacing [`Layout::table_outline`] draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -537,10 +576,17 @@ impl Layout<'_> {
     /// it, and the box runs from the outer edge of one line to that of the other.
     /// Where the target paints such a box in pieces with a square at each corner
     /// ([`decisions::spaced_box_corner_squares`]) and each of its lines is a single solid line,
-    /// it paints them as [`Self::box_pieces`] says.
+    /// it paints them as [`Self::box_pieces`] says. The box takes its place from the room of
+    /// the cell's lines, and draws its own lines, which can differ, where [`Self::drawn_box`]
+    /// puts them.
     fn cell_box(&mut self, slot: &Slot, gaps: Gaps, (top, bottom): (Length, Length)) {
-        let b = &slot.borders;
-        let place = self.cell_box_place(slot, gaps, (top, bottom));
+        let room = self.cell_box_place(slot, gaps, (top, bottom));
+        let place = if slot.box_lines == slot.borders {
+            room
+        } else {
+            self.drawn_box(slot, gaps, top, &room)
+        };
+        let b = &self.shaded_box(&slot.box_lines, ShadedBox::Cell);
         if decisions::spaced_box_corner_squares(&self.context.quirks)
             && let Some(lines) = self.single_solid(b)
         {
@@ -570,6 +616,90 @@ impl Layout<'_> {
                 self.border_rect(border, Point { x, y: top }, bottom - top, Direction::Down);
             }
         }
+    }
+
+    /// The place on the device's dots of the own box of the cell `slot`, in a row from `top`,
+    /// whose lines (`slot.box_lines`) differ from the lines whose room the box keeps
+    /// (`slot.borders`), at `room`. A side whose line differs has its edge toward the cell at
+    /// the inner edge of the room's line there and reaches out from it by its own drawn
+    /// thickness, or by nothing where it has no line. The inner edge of the top line is the
+    /// nearest dot of the row's top on its dot, the gap above the box and the room's top line,
+    /// but where the cell spacing is zero the inner edge of the room's line on the box's top
+    /// dot; the other sides keep the inner edges of the room's lines on the box's dots. A left
+    /// or right line reaches out no farther than the slot's edge on its side, the middle of the
+    /// table's line there, and lies inside that edge, from the edge in, where it would reach
+    /// past it.
+    fn drawn_box(&self, slot: &Slot, gaps: Gaps, top: Length, room: &BoxPlace) -> BoxPlace {
+        let device = self.device;
+        let (kept, lines) = (&slot.borders, &slot.box_lines);
+        let reach = |border: Option<Border>| {
+            border.map_or(Length::ZERO, |border| {
+                border_drawn_end(&device, border, Length::ZERO)
+            })
+        };
+        let place = room.snapped(&device);
+        let mut drawn = place;
+        if lines.top != kept.top {
+            let inner = if gaps.spacing == Length::ZERO {
+                place.top + reach(kept.top)
+            } else {
+                device.snap(device.snap(top) + gaps.top + width(kept.top))
+            };
+            drawn.top = inner - reach(lines.top);
+        }
+        if lines.left != kept.left {
+            drawn.left =
+                (place.left + reach(kept.left) - reach(lines.left)).max(device.snap(slot.left));
+        }
+        if lines.right != kept.right {
+            drawn.right = (place.right_line + reach(lines.right)).min(device.snap(slot.right));
+            drawn.right_line = drawn.right - reach(lines.right);
+        }
+        if lines.bottom != kept.bottom {
+            drawn.bottom = place.bottom_line + reach(lines.bottom);
+        }
+        drawn
+    }
+
+    /// The lines `lines` of a box of the kind `kind` in a table with cell spacing, as the target
+    /// draws them: where it shades the lines of the style `inset` and `outset`
+    /// ([`decisions::depth_shades`]), each such line in one shade of its color, the top and left
+    /// lines in the shade that the box's look gives them (`Depth::top_and_left`) and the bottom
+    /// and right lines in the other; every other line as it is.
+    fn shaded_box(&self, lines: &Sides<Option<Border>>, kind: ShadedBox) -> Sides<Option<Border>> {
+        if !self.shades(lines) {
+            return *lines;
+        }
+        let shaded = |line: Option<Border>, top_or_left: bool| {
+            line.map(|border| {
+                let Some(depth) = border.depth else {
+                    return border;
+                };
+                let near = match kind {
+                    ShadedBox::Outline => depth,
+                    ShadedBox::Cell => depth.reversed(),
+                }
+                .top_and_left();
+                border.in_shade(if top_or_left { near } else { near.other() })
+            })
+        };
+        Sides {
+            top: shaded(lines.top, true),
+            left: shaded(lines.left, true),
+            bottom: shaded(lines.bottom, false),
+            right: shaded(lines.right, false),
+        }
+    }
+
+    /// Whether the target draws some of the lines `lines` of a box in a table with cell spacing
+    /// in two shades: where it shades the lines of the style `inset` and `outset`
+    /// ([`decisions::depth_shades`]) and one of `lines` is of such a style.
+    fn shades(&self, lines: &Sides<Option<Border>>) -> bool {
+        decisions::depth_shades(&self.context.quirks)
+            && [lines.top, lines.left, lines.bottom, lines.right]
+                .iter()
+                .flatten()
+                .any(|border| border.depth.is_some())
     }
 
     /// The top, left, bottom and right line of a cell's own box `borders`, each with its
@@ -634,6 +764,21 @@ impl Layout<'_> {
         (left, right): (Option<BoxLine>, Option<BoxLine>),
     ) {
         let number = self.items.len();
+        let end = self.across_to_corner((across, number), (place, y), (left, right.is_some()));
+        self.right_corner((across, number), Point { x: end, y }, right);
+    }
+
+    /// Paints the line `across`, the line `number`, of a box at `place` from `y` down, up to the
+    /// left edge of its right line where it has one (`has_right`) and else to its right edge:
+    /// where the side line `left` is as thick as it, a square of the corner first in the side
+    /// line's color and then in its own, and the rest of the line from the square on. Gives where
+    /// it ends.
+    fn across_to_corner(
+        &mut self,
+        (across, number): (BoxLine, usize),
+        (place, y): (&BoxPlace, Length),
+        (left, has_right): (Option<BoxLine>, bool),
+    ) -> Length {
         let mut start = place.left;
         if let Some(side) = left
             && side.thick == across.thick
@@ -643,7 +788,7 @@ impl Layout<'_> {
             self.push_square(across, square, number);
             start += side.thick;
         }
-        let end = if right.is_some() {
+        let end = if has_right {
             place.right_line
         } else {
             place.right
@@ -655,8 +800,20 @@ impl Layout<'_> {
             across.thick,
         );
         self.push_line((across.border, number), middle);
+        end
+    }
+
+    /// Paints the square of the corner at `at` where the side line `right`, if any, meets the
+    /// line `across`, the line `number`: in the side line's color first where the two are as
+    /// thick, then in the color of the line across.
+    fn right_corner(
+        &mut self,
+        (across, number): (BoxLine, usize),
+        at: Point,
+        right: Option<BoxLine>,
+    ) {
         if let Some(side) = right {
-            let square = (Point { x: end, y }, side.thick, across.thick);
+            let square = (at, side.thick, across.thick);
             if side.thick == across.thick {
                 self.push_square(side, square, number);
             }
@@ -687,6 +844,10 @@ impl Layout<'_> {
     /// the left and the right line, the line `opening` above the row, and the line below it
     /// where `end` closes the table or its part on the page; of those, the ones that `part`
     /// names, each side line cut at the text top of the cell beside it ([`Self::box_text_top`]).
+    /// Each line takes its shade ([`Self::shaded_box`]), and where the outline takes two shades
+    /// its lines across come after its side lines, so that they cover the corners. Where it
+    /// takes one, the target may paint it in pieces that leave the line above's or below's color
+    /// at its corners ([`Self::outline_pieces`]).
     pub(super) fn table_outline(
         &mut self,
         shape: &Shape,
@@ -698,24 +859,43 @@ impl Layout<'_> {
         let Some(spacing) = shape.grid.spacing() else {
             return;
         };
-        let (Some(first), Some(last)) = (slots.first(), slots.last()) else {
+        let Some(frame) = self.outline_frame(
+            shape,
+            (index, slots),
+            (top, bottom),
+            (opening, end),
+            spacing,
+        ) else {
             return;
         };
-        let lines = shape.grid.outline(index);
+        match self.outline_pieces(&frame, part) {
+            Some(pieces) => self.outline_in_pieces(shape, slots, &frame, (part, &pieces)),
+            None => self.whole_outline(shape, slots, &frame, part),
+        }
+    }
+
+    /// Where the table's own lines beside row `index` of a table with cell spacing `spacing`,
+    /// whose slots on its page are `slots`, lie from `top` down to `bottom`, with the line
+    /// `opening` above the row and the line below it where `end` closes the table or its part on
+    /// the page, each line in its shade; `None` without slots.
+    fn outline_frame(
+        &self,
+        shape: &Shape,
+        (index, slots): (usize, &[Slot]),
+        (top, bottom): (Length, Length),
+        (opening, end): (Option<Border>, OutlineEnd),
+        spacing: Length,
+    ) -> Option<OutlineFrame> {
+        let (first, last) = (slots.first()?, slots.last()?);
+        let (lines, order) = self.outline_lines(shape, index, (opening, end));
         // Each side line is cut at the text top of the cell beside it, within the row.
         let device = self.device;
         let row_end = device.snap(top) + device.snap(bottom - top);
-        let cut = |slot: &Slot| {
-            let at = self
-                .box_text_top(slot, top)
-                .clamp(device.snap(top), row_end);
-            match part {
-                OutlinePart::Whole => None,
-                OutlinePart::Head => Some(SideCut::Above(at)),
-                OutlinePart::Rest => Some(SideCut::Below(at)),
-            }
+        let at = |slot: &Slot| {
+            self.box_text_top(slot, top)
+                .clamp(device.snap(top), row_end)
         };
-        let cuts = [cut(first), cut(last)];
+        let cuts = [at(first), at(last)];
         let mut x0 = first.left - width(lines.left).div_toward_zero(2);
         let mut x1 = last.right + width(lines.right).div_toward_zero(2);
         // Where the cells' boxes touch and the target places their lines by their inner edges,
@@ -724,51 +904,338 @@ impl Layout<'_> {
         // end at the outer edge of the drawn right line.
         let on_dots =
             spacing == Length::ZERO && decisions::cell_box_inner_edges(&self.context.quirks);
-        let (top, bottom) = if on_dots {
+        let top = if on_dots {
             x0 = device.snap(x0);
             if let Some(right) = lines.right.filter(|border| border.lines().len() == 1) {
                 x1 = device.snap(last.right - right.width.div_toward_zero(2))
                     + device.table_line_thickness(right.width);
             }
-            (device.snap(top), bottom)
+            device.snap(top)
         } else {
-            (top, bottom)
+            top
         };
-        let [left_cut, right_cut] = cuts;
-        if part == OutlinePart::Head {
-            // The left line's head, the line above, then the right line's head.
-            self.side_line((lines.left, first.left), (top, bottom - top), left_cut);
-            if let Some(border) = opening {
-                self.border_rect(border, Point { x: x0, y: top }, x1 - x0, Direction::Across);
-            }
-            self.side_line((lines.right, last.right), (top, bottom - top), right_cut);
-            return;
-        }
-        if part == OutlinePart::Whole
-            && let Some(border) = opening
-        {
-            self.border_rect(border, Point { x: x0, y: top }, x1 - x0, Direction::Across);
-        }
         let closing_top = match end {
             OutlineEnd::Row | OutlineEnd::Page(_) => bottom,
             OutlineEnd::Table => bottom + spacing,
         };
-        let mut end_y = match end {
-            OutlineEnd::Row => bottom,
-            OutlineEnd::Table => self.closing_line((x0, x1), closing_top, lines.bottom, on_dots),
-            OutlineEnd::Page(line) => self.closing_line((x0, x1), closing_top, line, on_dots),
+        Some(OutlineFrame {
+            lines,
+            order,
+            across: (x0, x1),
+            centers: (first.left, last.right),
+            top,
+            bottom,
+            closing_top,
+            cuts,
+            on_dots,
+            gutters: (index, spacing, opening, end),
+        })
+    }
+
+    /// The table's own lines beside row `index` of a table with cell spacing, with the line
+    /// `opening` above the row and the line below it where `end` closes the table or its part on
+    /// the page, each in its shade, and when their lines across are painted beside the side
+    /// lines.
+    fn outline_lines(
+        &self,
+        shape: &Shape,
+        index: usize,
+        (opening, end): (Option<Border>, OutlineEnd),
+    ) -> (Sides<Option<Border>>, AcrossOrder) {
+        let lines = shape.grid.outline(index);
+        let closing = match end {
+            OutlineEnd::Row => None,
+            OutlineEnd::Table => lines.bottom,
+            OutlineEnd::Page(line) => line,
         };
-        if on_dots {
-            end_y = device.snap(end_y);
+        let outline = Sides {
+            top: opening,
+            bottom: closing,
+            ..lines
+        };
+        (
+            self.shaded_box(&outline, ShadedBox::Outline),
+            self.across_order(&outline),
+        )
+    }
+
+    /// The lines of the outline of `frame` that meet at the corners that `part` paints, each
+    /// with its thickness on the device, where the target paints the outline in pieces that
+    /// leave the line above's or below's color at its corners
+    /// ([`decisions::spaced_outline_corner_squares`]): where the outline takes one shade and
+    /// each of those lines is a single solid line. `None` otherwise.
+    fn outline_pieces(
+        &self,
+        frame: &OutlineFrame,
+        part: OutlinePart,
+    ) -> Option<[Option<BoxLine>; 4]> {
+        if frame.order != AcrossOrder::BeforeSides
+            || !decisions::spaced_outline_corner_squares(&self.context.quirks)
+        {
+            return None;
         }
+        let (top, bottom) = match part {
+            OutlinePart::Head => (frame.lines.top, None),
+            OutlinePart::Whole | OutlinePart::Rest => (None, frame.lines.bottom),
+        };
+        self.single_solid(&Sides {
+            top,
+            left: frame.lines.left,
+            bottom,
+            right: frame.lines.right,
+        })
+    }
+
+    /// Draws the table's own lines of `frame` that `part` names in whole lines: in the head, the
+    /// left line's head, then the right line's, with the line above before the right line's
+    /// head or after both; else the lines across before or after the fills of the spacing
+    /// between the cells `slots` of `shape` and the side lines, as the outline's order says.
+    fn whole_outline(
+        &mut self,
+        shape: &Shape,
+        slots: &[Slot],
+        frame: &OutlineFrame,
+        part: OutlinePart,
+    ) {
+        let head = part == OutlinePart::Head;
+        let across = OutlineAcross {
+            top: frame.lines.top.filter(|_| part != OutlinePart::Rest),
+            closing: frame.lines.bottom.filter(|_| !head),
+            ends: frame.across,
+            tops: (frame.top, frame.closing_top),
+            on_dots: frame.on_dots,
+            order: frame.order,
+        };
+        if head {
+            let [left_cut, right_cut] = frame.cuts.map(|at| Some(SideCut::Above(at)));
+            let (top, bottom, (left, right)) = (frame.top, frame.bottom, frame.centers);
+            self.side_line((frame.lines.left, left), (top, bottom - top), left_cut);
+            self.outline_across(&across, AcrossOrder::BeforeSides);
+            self.side_line((frame.lines.right, right), (top, bottom - top), right_cut);
+            self.outline_across(&across, AcrossOrder::AfterSides);
+            return;
+        }
+        self.outline_across(&across, AcrossOrder::BeforeSides);
+        self.outline_gutters(shape, slots, frame);
+        self.outline_bottom_sides(frame, part);
+        self.outline_across(&across, AcrossOrder::AfterSides);
+    }
+
+    /// Draws the table's own lines of `frame` that `part` names in the pieces `pieces`: in the
+    /// head, those of [`Self::outline_head`]; else the line above whole where `part` is
+    /// [`OutlinePart::Whole`], the fills of the spacing between the cells `slots` of `shape`,
+    /// as each cell's come before the table's left line, and the pieces of
+    /// [`Self::outline_rest`].
+    fn outline_in_pieces(
+        &mut self,
+        shape: &Shape,
+        slots: &[Slot],
+        frame: &OutlineFrame,
+        (part, pieces): (OutlinePart, &[Option<BoxLine>; 4]),
+    ) {
+        if part == OutlinePart::Head {
+            let place = frame.place(&self.device, frame.bottom - frame.top, frame.bottom);
+            self.outline_head(&place, *pieces, frame.cuts);
+            return;
+        }
+        if part == OutlinePart::Whole
+            && let Some(border) = frame.lines.top
+        {
+            let (x0, x1) = frame.across;
+            let at = Point {
+                x: x0,
+                y: frame.top,
+            };
+            self.border_rect(border, at, x1 - x0, Direction::Across);
+        }
+        self.outline_gutters(shape, slots, frame);
+        let device = self.device;
+        let foot = frame.closing_top + width(frame.lines.bottom);
+        let end_y = if frame.on_dots {
+            device.snap(foot)
+        } else {
+            foot
+        };
+        let bottom_line = frame.lines.bottom.map_or(Length::ZERO, |border| {
+            device.snap(Self::closing_start(
+                &device,
+                frame.closing_top,
+                border,
+                frame.on_dots,
+            ))
+        });
+        let place = frame.place(&device, end_y - frame.top, bottom_line);
+        let from = match part {
+            OutlinePart::Rest => frame.cuts,
+            OutlinePart::Head | OutlinePart::Whole => [place.top; 2],
+        };
+        self.outline_rest(&place, *pieces, from);
+    }
+
+    /// Fills the spacing between the cells `slots` of `shape` beside the row of `frame`
+    /// ([`Self::table_gutters`]).
+    fn outline_gutters(&mut self, shape: &Shape, slots: &[Slot], frame: &OutlineFrame) {
+        let (index, spacing, opening, end) = frame.gutters;
         self.table_gutters(
             shape,
             (index, slots, spacing),
-            (top, bottom, closing_top),
-            (opening, lines.left, lines.right, end),
+            (frame.top, frame.bottom, frame.closing_top),
+            (opening, frame.lines.left, frame.lines.right, end),
         );
-        self.side_line((lines.left, first.left), (top, end_y - top), left_cut);
-        self.side_line((lines.right, last.right), (top, end_y - top), right_cut);
+    }
+
+    /// Draws the side lines of `frame` whole, below the cuts where `part` is
+    /// [`OutlinePart::Rest`], down to the foot of the line below them, or to the row's bottom
+    /// without one.
+    fn outline_bottom_sides(&mut self, frame: &OutlineFrame, part: OutlinePart) {
+        let foot = frame.closing_top + width(frame.lines.bottom);
+        let end_y = if frame.on_dots {
+            self.device.snap(foot)
+        } else {
+            foot
+        };
+        let [left_cut, right_cut] = frame.cuts.map(|at| match part {
+            OutlinePart::Rest => Some(SideCut::Below(at)),
+            OutlinePart::Head | OutlinePart::Whole => None,
+        });
+        let (top, (left, right)) = (frame.top, frame.centers);
+        self.side_line((frame.lines.left, left), (top, end_y - top), left_cut);
+        self.side_line((frame.lines.right, right), (top, end_y - top), right_cut);
+    }
+
+    /// When the table's outline of a table with cell spacing, of the lines `outline`, paints its
+    /// lines across: after its side lines where it takes two shades ([`Self::shades`]), so that
+    /// they cover the corners, else before them.
+    fn across_order(&self, outline: &Sides<Option<Border>>) -> AcrossOrder {
+        if self.shades(outline) {
+            AcrossOrder::AfterSides
+        } else {
+            AcrossOrder::BeforeSides
+        }
+    }
+
+    /// Draws the lines across of the table's outline `across`, the line above and the closing
+    /// line, where they are painted at the point `at` of the outline's order.
+    fn outline_across(&mut self, across: &OutlineAcross, at: AcrossOrder) {
+        if across.order != at {
+            return;
+        }
+        let (x0, x1) = across.ends;
+        let (top, closing_top) = across.tops;
+        if let Some(border) = across.top {
+            self.border_rect(border, Point { x: x0, y: top }, x1 - x0, Direction::Across);
+        }
+        if let Some(border) = across.closing {
+            self.closing_line((x0, x1), closing_top, border, across.on_dots);
+        }
+    }
+
+    /// Paints the table's own lines beside the top of a row of a table with cell spacing at
+    /// `place`, whose lines are `[above, left, _, right]`, in pieces that leave the line above's
+    /// color at the outline's top corners: the left line's head, the line above, the right
+    /// line's head and the square of the top right corner. Each side line's head runs down to
+    /// its cut in `cuts`, from the row's top where it is as thick as the line above and from
+    /// that line's bottom where it is not. The line above starts with a square of the top left
+    /// corner, as wide as the left line, and runs on to the left edge of the right line, where
+    /// a square of its color follows the right line's head.
+    fn outline_head(
+        &mut self,
+        place: &BoxPlace,
+        [above, left, _, right]: [Option<BoxLine>; 4],
+        [left_cut, right_cut]: [Length; 2],
+    ) {
+        let head_top = |side: BoxLine| match above {
+            Some(line) if line.thick != side.thick => place.top + line.thick,
+            _ => place.top,
+        };
+        if let Some(side) = left {
+            self.outline_side(side, place.left, (head_top(side), place.down_to(left_cut)));
+        }
+        let number = self.items.len();
+        if let Some(line) = above {
+            let mut start = place.left;
+            if let Some(side) = left {
+                let square = (
+                    Point {
+                        x: start,
+                        y: place.top,
+                    },
+                    side.thick,
+                    line.thick,
+                );
+                self.push_square(line, square, number);
+                start += side.thick;
+            }
+            let end = if right.is_some() {
+                place.right_line
+            } else {
+                place.right
+            };
+            let at = Point {
+                x: start,
+                y: place.top,
+            };
+            let rest = line_rect(line.border, at, end - start, line.thick);
+            self.push_line((line.border, number), rest);
+        }
+        if let Some(side) = right {
+            self.outline_side(
+                side,
+                place.right_line,
+                (head_top(side), place.down_to(right_cut)),
+            );
+            if let Some(line) = above {
+                let at = Point {
+                    x: place.right_line,
+                    y: place.top,
+                };
+                self.push_square(line, (at, side.thick, line.thick), number);
+            }
+        }
+    }
+
+    /// Paints the table's own lines beside the rest of a row of a table with cell spacing at
+    /// `place`, whose lines are `[_, left, below, right]`, in pieces that leave the line below's
+    /// color at the outline's bottom corners: the left line from its start in `from` down to
+    /// the top of the line below, the line below with its left corner as a cell's box paints
+    /// it, the right line in the same way, and the square of the bottom right corner
+    /// ([`Self::box_line_across`]). Without a line below, the side lines run down to the
+    /// bottom of `place`.
+    fn outline_rest(
+        &mut self,
+        place: &BoxPlace,
+        [_, left, below, right]: [Option<BoxLine>; 4],
+        [left_from, right_from]: [Length; 2],
+    ) {
+        let end = if below.is_some() {
+            place.bottom_line
+        } else {
+            place.bottom
+        };
+        if let Some(side) = left {
+            self.outline_side(side, place.left, (place.down_to(left_from), end));
+        }
+        let number = self.items.len();
+        let corner = below.map(|line| {
+            let y = place.bottom_line;
+            let x = self.across_to_corner((line, number), (place, y), (left, right.is_some()));
+            (line, Point { x, y })
+        });
+        if let Some(side) = right {
+            self.outline_side(side, place.right_line, (place.down_to(right_from), end));
+        }
+        if let Some((line, at)) = corner {
+            self.right_corner((line, number), at, right);
+        }
+    }
+
+    /// Paints a piece of the table's side line `side` at `x` from `from` down to `to`, if any.
+    fn outline_side(&mut self, side: BoxLine, x: Length, (from, to): (Length, Length)) {
+        if to > from {
+            let number = self.items.len();
+            let piece = line_rect(side.border, Point { x, y: from }, side.thick, to - from);
+            self.push_line((side.border, number), piece);
+        }
     }
 
     /// The text top on the dots of the cell `slot` of a table with cell spacing, in a row whose
@@ -939,26 +1406,28 @@ impl Layout<'_> {
         }
     }
 
-    /// Draws `line`, the table's own line that closes it or its part on the page, from `x0` to
-    /// `x1` across and down from `top`, and returns the foot of the line. Where `on_dots` holds,
-    /// a single line is drawn up from the nearest dot of its foot.
+    /// Draws `border`, the table's own line that closes it or its part on the page, from `x0` to
+    /// `x1` across and down from `top`, where [`Self::closing_start`] puts it.
     fn closing_line(
         &mut self,
         (x0, x1): (Length, Length),
         top: Length,
-        line: Option<Border>,
+        border: Border,
         on_dots: bool,
-    ) -> Length {
-        let foot = top + width(line);
-        if let Some(border) = line {
-            let at = if on_dots && border.lines().len() == 1 {
-                self.device.snap(foot) - self.device.table_line_thickness(border.width)
-            } else {
-                top
-            };
-            self.border_rect(border, Point { x: x0, y: at }, x1 - x0, Direction::Across);
+    ) {
+        let at = Self::closing_start(&self.device, top, border, on_dots);
+        self.border_rect(border, Point { x: x0, y: at }, x1 - x0, Direction::Across);
+    }
+
+    /// Where the table's own line `border` that closes it or its part on the page below `top`
+    /// starts: at `top`, or where `on_dots` holds and it is a single line, its thickness on
+    /// `device` above the nearest dot of its foot.
+    fn closing_start(device: &Device, top: Length, border: Border, on_dots: bool) -> Length {
+        if on_dots && border.lines().len() == 1 {
+            device.snap(top + border.width) - device.table_line_thickness(border.width)
+        } else {
+            top
         }
-        foot
     }
 
     /// Draws the bottom border of a cell below `y`, from the left edge of the line on the left
@@ -1978,8 +2447,59 @@ struct BoxLine {
     thick: Length,
 }
 
+/// Where the table's own lines beside a row of a table with cell spacing lie
+/// ([`Layout::outline_frame`]).
+struct OutlineFrame {
+    /// The table's own lines beside the row, the line above it and the line below it where the
+    /// outline closes there, each in its shade.
+    lines: Sides<Option<Border>>,
+    /// The left and right ends of the lines across.
+    across: (Length, Length),
+    /// The places that the left and the right line are centered on.
+    centers: (Length, Length),
+    /// The row's top, on its dot where `on_dots` holds.
+    top: Length,
+    /// The bottom of the spacing below the cells' boxes.
+    bottom: Length,
+    /// The text tops of the cells beside the left and the right line, where those are cut.
+    cuts: [Length; 2],
+    /// Whether the cells' boxes touch and their lines lie by their inner edges.
+    on_dots: bool,
+    /// When the lines across are painted beside the side lines.
+    order: AcrossOrder,
+    /// The top of the line that closes the table or its part on the page below the row.
+    closing_top: Length,
+    /// The row's index, the cell spacing, the line above the row as the table sets it and where
+    /// the outline ends, which the fills of the spacing take ([`Layout::table_gutters`]).
+    gutters: (usize, Length, Option<Border>, OutlineEnd),
+}
+
+impl OutlineFrame {
+    /// The places on the dots of `device` where the pieces of the outline lie, as its whole
+    /// lines would: the lines across from the left end, the right line's left edge, and the side
+    /// lines from the top down `length`, with the line below's top at `bottom_line`.
+    fn place(&self, device: &Device, length: Length, bottom_line: Length) -> BoxPlace {
+        let (x0, x1) = self.across;
+        let left = device.snap(x0);
+        let right = left + device.snap(x1 - x0);
+        let right_line = self.lines.right.map_or(right, |border| {
+            device.snap(self.centers.1 - border.width.div_toward_zero(2))
+        });
+        let top = device.snap(self.top);
+        BoxPlace {
+            left,
+            right,
+            top,
+            bottom: top + device.snap(length),
+            right_line,
+            bottom_line,
+        }
+    }
+}
+
 /// Where the lines of a cell's own box lie: the box's outer edges, and the left edge of its
 /// right line and the top edge of its bottom line.
+#[derive(Clone, Copy)]
 struct BoxPlace {
     left: Length,
     right: Length,
@@ -1990,6 +2510,11 @@ struct BoxPlace {
 }
 
 impl BoxPlace {
+    /// The height `at` within the box: no higher than its top and no lower than its bottom.
+    fn down_to(&self, at: Length) -> Length {
+        at.clamp(self.top, self.bottom)
+    }
+
     /// The box on the dots of `device` where its whole lines lie: its left and top edges and the
     /// edges of its right and bottom lines on their nearest dots, and its right and bottom edges
     /// its width and height, each on whole dots, from its left and top edges.

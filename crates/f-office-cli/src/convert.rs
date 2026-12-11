@@ -1,24 +1,24 @@
 //! `foffice convert`: a PDF file of every page, or a PNG image of each page, written as files,
 //! or, when the call names no output file or folder, page images that the result carries.
 
-use std::fs::File;
-use std::io::BufWriter;
+use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use f_office::Document;
+use f_office::{Document, FontDatabase, Page};
+use f_office_raster::{PixelRegion, RasterError, Rasterizer};
 use serde::Serialize;
 
 use crate::Done;
-use crate::args::{ConvertArgs, MarkupArg, OutputKind, PageRange};
+use crate::args::{ConvertArgs, MarkupArg, OutputKind, PageRange, PageRegion};
 use crate::context::Context;
 use crate::document;
 use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
-use crate::files::{Staged, png, prepare_outputs, stem, write_page_png};
+use crate::files::{commit, png, prepare_outputs, stem, write_page_png, write_region_png};
 use crate::limits::{MAX_DPI, check_dpi};
 use crate::next::Next;
 use crate::output::{Format, Notes, Out, escaped, stop_if_cancelled};
-use crate::pages::{out_of_range, page_span};
+use crate::pages::{POINTS_PER_INCH, out_of_range, page_span};
 
 /// The resolution of page images when a call names none, in pixels per inch.
 pub(crate) const DEFAULT_DPI: u32 = 96;
@@ -30,6 +30,10 @@ pub(crate) const MAX_IMAGE_PAGES: usize = 8;
 /// The highest resolution of images that a result carries, in pixels per inch: a US Letter page
 /// is then 1,700 × 2,200 pixels, and clients scale larger images down.
 pub(crate) const MAX_IMAGE_DPI: u32 = 200;
+
+/// The sides of a US Letter page at [`MAX_IMAGE_DPI`], 1,700 × 2,200 pixels, whose pixels are
+/// the most that the image of a page region has, at any resolution up to [`MAX_DPI`].
+const REGION_PIXELS_AS: (u64, u64) = (1_700, 2_200);
 
 /// What `convert` is asked for.
 #[derive(Debug)]
@@ -47,6 +51,8 @@ pub(crate) struct ConvertRequest {
     pub(crate) pages: Option<PageRange>,
     /// The resolution of the page images, in pixels per inch, when the call names one.
     pub(crate) dpi: Option<NonZeroU32>,
+    /// The part of the one page of `pages` that the image shows, or the whole page.
+    pub(crate) region: Option<PageRegion>,
     /// Markup display mode for tracked changes and comments.
     pub(crate) markup_mode: MarkupArg,
     /// Whether to write over output files that exist.
@@ -63,6 +69,7 @@ impl ConvertRequest {
             outdir: Some(args.outdir.clone()),
             pages: args.pages,
             dpi: args.dpi,
+            region: args.region,
             markup_mode: args.markup_mode,
             overwrite: args.overwrite,
         }
@@ -96,6 +103,11 @@ pub(crate) struct PageImage {
     pub(crate) width_px: u32,
     /// The height of its image, in pixels.
     pub(crate) height_px: u32,
+    /// The part of the page that the image shows, in points from the page's top left corner,
+    /// when the call names a region: the region widened to whole pixels and cut at the page's
+    /// edges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) region: Option<PageRegion>,
 }
 
 /// What `convert` gives: the reply and the next step, and the PNG file of each page image of
@@ -135,7 +147,7 @@ pub(crate) enum WrittenFile {
 /// When [`execute`] or batch conversion fails.
 pub(crate) fn run(args: &ConvertArgs, context: &Context, out: &mut Out<'_>) -> Result<(), Failure> {
     if let [single] = args.file.as_slice()
-        && !single.is_dir()
+        && !context.files().is_folder(single)
     {
         let Converted { done, .. } = execute(
             &ConvertRequest::of_single(single.clone(), args),
@@ -203,9 +215,10 @@ pub(crate) fn validate_output_options(
 ///
 /// When the request asks for pages of a PDF file or for one file of page images, the document
 /// does not open, the pages are out of range, the files cannot be made, or an output file exists
-/// without `overwrite` or cannot be written; and for page images in the result, when the request
-/// asks for a PDF file, for more than [`MAX_IMAGE_PAGES`] pages or a resolution above
-/// [`MAX_IMAGE_DPI`].
+/// without `overwrite` or cannot be written; when a region is not one box on the one page of
+/// the request's pages or has more pixels than the image of a region may have; and for page
+/// images in the result, when the request asks for a PDF file, for more than
+/// [`MAX_IMAGE_PAGES`] pages or a resolution above [`MAX_IMAGE_DPI`] for whole pages.
 pub(crate) fn execute(
     request: &ConvertRequest,
     context: &Context,
@@ -217,6 +230,7 @@ pub(crate) fn execute(
         request.dpi,
         request.out.is_some(),
     )?;
+    check_region(request)?;
     let outdir = match (&request.outdir, &request.out) {
         (Some(outdir), _) => outdir.clone(),
         (None, Some(out)) => folder_of(out),
@@ -225,14 +239,14 @@ pub(crate) fn execute(
     if let Some(dpi) = request.dpi {
         check_dpi(dpi, MAX_DPI)?;
     }
-    context.check_allowed(&request.file)?;
-    context.check_allowed(request.out.as_deref().unwrap_or(&outdir))?;
+    context.files().check_allowed(&request.file)?;
+    (context.files()).check_allowed(request.out.as_deref().unwrap_or(&outdir))?;
     let document =
         document::open_with_markup(&request.file, request.markup_mode.into(), context, notes)?;
     let stem = stem(&request.file);
     let files = match request.to {
         OutputKind::Pdf => write_pdf(&document, request, &outdir, &stem, context, notes)?,
-        OutputKind::Png => write_page_images(&document, request, &outdir, &stem, notes)?,
+        OutputKind::Png => write_page_images(&document, request, (&outdir, &stem), context, notes)?,
     };
     Ok(Converted {
         done: Done {
@@ -279,11 +293,16 @@ fn draw_into_result(
     let dpi = request
         .dpi
         .unwrap_or(NonZeroU32::new(DEFAULT_DPI).unwrap_or(NonZeroU32::MIN));
-    check_dpi(dpi, MAX_IMAGE_DPI)?;
+    let most_dpi = if request.region.is_some() {
+        MAX_DPI
+    } else {
+        MAX_IMAGE_DPI
+    };
+    check_dpi(dpi, most_dpi)?;
     if let Some(pages) = request.pages {
         check_image_pages(pages.last().get() - pages.first().get() + 1)?;
     }
-    context.check_allowed(&request.file)?;
+    context.files().check_allowed(&request.file)?;
     let document =
         document::open_with_markup(&request.file, request.markup_mode.into(), context, notes)?;
     let count = document.page_count();
@@ -295,7 +314,7 @@ fn draw_into_result(
         pages,
     });
     let fonts = document.fonts();
-    let mut rasterizer = f_office_raster::Rasterizer::new();
+    let mut rasterizer = Rasterizer::new();
     let mut pages = Vec::with_capacity(total);
     let mut images = Vec::with_capacity(total);
     for number in span {
@@ -304,28 +323,15 @@ fn draw_into_result(
             .checked_sub(1)
             .and_then(|index| document.page(index))
             .ok_or_else(|| out_of_range(number, count))?;
-        let drawn = rasterizer
-            .render_page(page, fonts, dpi.get())
-            .map_err(|error| {
-                Failure::of(
-                    ErrorKind::Render,
-                    vec![
-                        text(format!(
-                            "page {number} cannot be drawn at {dpi} pixels per inch: {error}: \
-                             choose a lower "
-                        )),
-                        Piece::Choice(Choice::Dpi),
-                        text(", or report the file to F-Office"),
-                    ],
-                )
-            })?;
-        notes.drawing_warnings(&drawn.warnings);
-        pages.push(PageImage {
-            page: number,
-            width_px: drawn.value.width(),
-            height_px: drawn.value.height(),
-        });
-        images.push(png(&drawn.value, number)?);
+        let (image, file) = draw_image(
+            &mut rasterizer,
+            (page, number),
+            fonts,
+            (dpi.get(), request.region),
+            notes,
+        )?;
+        pages.push(image);
+        images.push(file);
         notes.progress(pages.len(), total);
     }
     Ok(Converted {
@@ -340,6 +346,186 @@ fn draw_into_result(
         },
         images,
     })
+}
+
+/// Draws `page`, the page `number`, with `fonts` at `dpi`, or only its part `region`, as an image
+/// that a result carries: its size and its PNG file, with the warnings on `notes`.
+fn draw_image(
+    rasterizer: &mut Rasterizer,
+    (page, number): (&Page, usize),
+    fonts: &FontDatabase,
+    (dpi, region): (u32, Option<PageRegion>),
+    notes: &mut dyn Notes,
+) -> Result<(PageImage, Vec<u8>), Failure> {
+    let pixels = (region.map(|region| region_pixels(region, (page, number), dpi))).transpose()?;
+    let drawn = match pixels {
+        Some(pixels) => rasterizer.render_region(page, fonts, pixels, dpi),
+        None => rasterizer.render_page(page, fonts, dpi),
+    }
+    .map_err(|error| cannot_draw(number, dpi, &error))?;
+    notes.drawing_warnings(&drawn.warnings);
+    let image = PageImage {
+        page: number,
+        width_px: drawn.value.width(),
+        height_px: drawn.value.height(),
+        region: pixels.map(|pixels| shown_part(pixels, dpi)),
+    };
+    Ok((image, png(&drawn.value, number)?))
+}
+
+/// The failure of the page `number`, which cannot be drawn at `dpi` for `error`.
+fn cannot_draw(number: usize, dpi: u32, error: &RasterError) -> Failure {
+    Failure::of(
+        ErrorKind::Render,
+        vec![
+            text(format!(
+                "page {number} cannot be drawn at {dpi} pixels per inch: {error}: choose a lower "
+            )),
+            Piece::Choice(Choice::Dpi),
+            text(", or report the file to F-Office"),
+        ],
+    )
+}
+
+/// Checks that the region of `request`, when it names one, is a part of one page image.
+fn check_region(request: &ConvertRequest) -> Result<(), Failure> {
+    if request.region.is_none() {
+        return Ok(());
+    }
+    if request.to == OutputKind::Pdf {
+        return Err(Failure::of(
+            ErrorKind::Usage,
+            vec![
+                Piece::Choice(Choice::Region),
+                text(" is a part of a page image, and a PDF file holds whole pages: use "),
+                Piece::Choice(Choice::ToPng),
+                text(", or leave out "),
+                Piece::Choice(Choice::Region),
+            ],
+        ));
+    }
+    if (request.pages).is_some_and(|pages| pages.first() == pages.last()) {
+        return Ok(());
+    }
+    Err(Failure::of(
+        ErrorKind::Usage,
+        vec![
+            Piece::Choice(Choice::Region),
+            text(" is a part of one page: give "),
+            Piece::Choice(Choice::Pages),
+            text(" with one page"),
+        ],
+    ))
+}
+
+/// The pixels at `dpi` of `region` on `page`, the page `number`: each pixel that the box
+/// touches, cut at the page's edges.
+///
+/// # Errors
+///
+/// When the box is not finite or has no width or height, lies outside the page, or has more
+/// pixels than a US Letter page at [`MAX_IMAGE_DPI`].
+fn region_pixels(
+    region: PageRegion,
+    (page, number): (&Page, usize),
+    dpi: u32,
+) -> Result<PixelRegion, Failure> {
+    let PageRegion {
+        left_pt,
+        top_pt,
+        width_pt,
+        height_pt,
+    } = region;
+    let finite = [left_pt, top_pt, width_pt, height_pt]
+        .iter()
+        .all(|value| value.is_finite());
+    if !finite || width_pt <= 0.0 || height_pt <= 0.0 {
+        return Err(Failure::of(
+            ErrorKind::Usage,
+            vec![
+                Piece::Choice(Choice::Region),
+                text(format!(
+                    " of {left_pt}, {top_pt}, {width_pt} and {height_pt} points is not a box: \
+                     give finite numbers and a width and a height above 0"
+                )),
+            ],
+        ));
+    }
+    let (page_width, page_height) =
+        f_office_raster::page_size(page, dpi).map_err(|error| cannot_draw(number, dpi, &error))?;
+    // Multiplied before the division, so that a box of whole points at a whole resolution
+    // gives whole pixels without a rounding error.
+    let edge = |points: f64, round: fn(f64) -> f64, side: u32| {
+        let pixels = points * f64::from(dpi) / POINTS_PER_INCH;
+        whole_pixels(round(pixels).clamp(0.0, f64::from(side)))
+    };
+    let (left, right) = (
+        edge(left_pt, f64::floor, page_width),
+        edge(left_pt + width_pt, f64::ceil, page_width),
+    );
+    let (top, bottom) = (
+        edge(top_pt, f64::floor, page_height),
+        edge(top_pt + height_pt, f64::ceil, page_height),
+    );
+    if right <= left || bottom <= top {
+        return Err(Failure::of(
+            ErrorKind::Usage,
+            vec![
+                Piece::Choice(Choice::Region),
+                text(format!(
+                    " lies outside page {number}, which is {} × {} points: give a box on the \
+                     page, in points from its top left corner",
+                    page.width().points_f64(),
+                    page.height().points_f64()
+                )),
+            ],
+        ));
+    }
+    let (width, height) = (right - left, bottom - top);
+    let (most_width, most_height) = REGION_PIXELS_AS;
+    if u64::from(width) * u64::from(height) > most_width * most_height {
+        return Err(Failure::of(
+            ErrorKind::LimitExceeded,
+            vec![
+                text(format!(
+                    "the region is {width} × {height} pixels at {dpi} pixels per inch, more than \
+                     the pixels of a page of {most_width} × {most_height} that the image of a \
+                     region may have: give a smaller "
+                )),
+                Piece::Choice(Choice::Region),
+                text(" or a lower "),
+                Piece::Choice(Choice::Dpi),
+            ],
+        ));
+    }
+    Ok(PixelRegion {
+        x: left,
+        y: top,
+        width,
+        height,
+    })
+}
+
+/// `value`, a whole number of pixels from 0 to a side of a page, as an integer.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is a whole number from 0 to a side of a page in pixels, which is a u32"
+)]
+fn whole_pixels(value: f64) -> u32 {
+    value as u32
+}
+
+/// The part of a page that the pixels `pixels` at `dpi` show, in points from the page's top
+/// left corner.
+fn shown_part(pixels: PixelRegion, dpi: u32) -> PageRegion {
+    let points = |pixels: u32| f64::from(pixels) * POINTS_PER_INCH / f64::from(dpi);
+    PageRegion {
+        left_pt: points(pixels.x),
+        top_pt: points(pixels.y),
+        width_pt: points(pixels.width),
+        height_pt: points(pixels.height),
+    }
 }
 
 /// Checks that `total` page images fit in one result.
@@ -376,15 +562,16 @@ pub(crate) fn write_pdf(
         Some(path) => (folder_of(path), path.clone()),
         None => (outdir.to_path_buf(), outdir.join(format!("{stem}.pdf"))),
     };
-    prepare_outputs(std::slice::from_ref(&path), &dir, request.overwrite)?;
-    let mut staged = Staged::default();
-    let file = File::create(staged.stage(&path)).map_err(|error| {
+    let files = context.files();
+    prepare_outputs(files, std::slice::from_ref(&path), &dir, request.overwrite)?;
+    let unwritable = |error: std::io::Error| {
         Failure::new(
             ErrorKind::OutputUnwritable,
             format!("cannot write {}: {error}", path.display()),
         )
-    })?;
-    let mut writer = BufWriter::new(file);
+    };
+    let mut stage = files.stage();
+    let mut writer = stage.create(&path).map_err(unwritable)?;
     let pdf = match document.write_pdf_to(&mut writer) {
         Ok(pdf) => pdf,
         Err(error) => {
@@ -395,14 +582,10 @@ pub(crate) fn write_pdf(
             ));
         }
     };
-    writer.into_inner().map_err(|error| {
-        Failure::new(
-            ErrorKind::OutputUnwritable,
-            format!("cannot write {}: {}", path.display(), error.error()),
-        )
-    })?;
+    writer.flush().map_err(unwritable)?;
+    drop(writer);
     stop_if_cancelled(notes)?;
-    staged.commit()?;
+    commit(stage)?;
     notes.warnings(&pdf.warnings);
     Ok(vec![WrittenFile::Pdf {
         path,
@@ -410,14 +593,14 @@ pub(crate) fn write_pdf(
     }])
 }
 
-/// Renders and streams each requested page image directly to disk in `outdir` without buffering
-/// all PNG files in memory, checking existing files up front so `--overwrite` rules remain
-/// atomic.
+/// Renders and streams each requested page image, or the image of the request's region, directly
+/// to the file store in `outdir`, named after `stem`, without buffering all PNG files in memory,
+/// checking existing files up front so `--overwrite` rules remain atomic.
 pub(crate) fn write_page_images(
     document: &Document,
     request: &ConvertRequest,
-    outdir: &Path,
-    stem: &str,
+    (outdir, stem): (&Path, &str),
+    context: &Context,
     notes: &mut dyn Notes,
 ) -> Result<Vec<WrittenFile>, Failure> {
     let fonts = document.fonts();
@@ -428,12 +611,13 @@ pub(crate) fn write_page_images(
         .map(|number| (number, outdir.join(format!("{stem}-{number:0digits$}.png"))))
         .collect();
     let paths: Vec<PathBuf> = targets.iter().map(|(_, path)| path.clone()).collect();
-    prepare_outputs(&paths, outdir, request.overwrite)?;
+    let files = context.files();
+    prepare_outputs(files, &paths, outdir, request.overwrite)?;
 
     let dpi = request.dpi.map_or(DEFAULT_DPI, NonZeroU32::get);
-    let mut rasterizer = f_office_raster::Rasterizer::new();
+    let mut rasterizer = Rasterizer::new();
     let mut reported = Vec::with_capacity(targets.len());
-    let mut staged = Staged::default();
+    let mut stage = files.stage();
     let total = targets.len();
     for (number, path) in targets {
         stop_if_cancelled(notes)?;
@@ -441,20 +625,30 @@ pub(crate) fn write_page_images(
             .checked_sub(1)
             .and_then(|index| document.page(index))
             .ok_or_else(|| out_of_range(number, count))?;
-        let warnings = write_page_png(
-            &staged.stage(&path),
-            page,
-            fonts,
-            dpi,
-            (&request.file, number),
-            &mut rasterizer,
-        )?;
+        let warnings = match request.region {
+            Some(region) => write_region_png(
+                (&mut *stage, &path),
+                page,
+                fonts,
+                (dpi, region_pixels(region, (page, number), dpi)?),
+                (&request.file, number),
+                &mut rasterizer,
+            )?,
+            None => write_page_png(
+                (&mut *stage, &path),
+                page,
+                fonts,
+                dpi,
+                (&request.file, number),
+                &mut rasterizer,
+            )?,
+        };
         notes.drawing_warnings(&warnings);
         reported.push(WrittenFile::Page { path, page: number });
         notes.progress(reported.len(), total);
     }
     stop_if_cancelled(notes)?;
-    staged.commit()?;
+    commit(stage)?;
     Ok(reported)
 }
 

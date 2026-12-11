@@ -295,6 +295,60 @@ fn multiple_spacing_puts_the_baseline_the_rounded_descent_above_the_rounded_extr
 }
 
 #[test]
+fn a_held_box_puts_the_baseline_at_most_one_dot_below_its_ascent_part() {
+    use super::testing::{pass_with, target_at};
+    use crate::quirks::{MultipleBaseline, SpaceBeforeAscent};
+    use f_office_paint::{Page, Painted};
+    // The baseline of the glyph "X", which the line of the second paragraph holds.
+    let baseline = |variant: MultipleBaseline, before: u32| {
+        let target = target_at(600, |p| {
+            p.with_variant(variant)
+                .with_variant(SpaceBeforeAscent::RoundedApart)
+        });
+        let body = format!(
+            r#"<w:p><w:r><w:t>A</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="{before}" w:after="4" w:line="390" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="46"/></w:rPr><w:t>X</w:t></w:r></w:p>"#
+        );
+        let pass = pass_with(
+            &body,
+            ("", None),
+            None,
+            crate::numbering::Numbering::default(),
+            target,
+        );
+        pass.list
+            .pages()
+            .iter()
+            .flat_map(Page::painted)
+            .find_map(|item| {
+                let Painted::Glyphs(run) = item else {
+                    return None;
+                };
+                run.glyphs
+                    .iter()
+                    .find(|glyph| run.glyph_text(glyph).is_some_and(|text| text == "X"))
+                    .map(|glyph| glyph.y)
+            })
+            .expect("the glyph X")
+    };
+    let dot = crate::grid::Device::per_inch(600).unwrap().dots(1);
+    // The fake face at 23 pt ascends 18.4 pt and descends 4.6 pt, a third of a dot past a dot
+    // each; at 1.625 lines the 14.375 pt below the descent and the space after of 4 twips are
+    // 0.458 dot past a dot, and the space before of 13 twips 0.417 dot. The parts add up to
+    // 1.54 dots, so the box's rounded height puts the descent part two dots below the ascent
+    // part, and the limit puts the baseline one dot below it.
+    let held = baseline(MultipleBaseline::DescentAboveExtra, 13);
+    let one_dot = baseline(MultipleBaseline::DescentAboveExtraOneDot, 13);
+    assert_eq!(held - one_dot, dot);
+    // A space before of 8 twips is a third of a dot past a dot: the parts add up to less than
+    // a dot and a half, the descent part lies one dot below the ascent part, and the limit
+    // moves nothing.
+    assert_eq!(
+        baseline(MultipleBaseline::DescentAboveExtra, 8),
+        baseline(MultipleBaseline::DescentAboveExtraOneDot, 8)
+    );
+}
+
+#[test]
 fn rounds_drawn_advances_to_a_ten_thousandth_of_an_em() {
     // Arial's "H" advances 1479/2048 em, 220,117 units at 12 pt. Word's PDF draws the next
     // glyph 0.7222 em on, at 220,127 units.
@@ -443,7 +497,7 @@ fn a_first_line_s_box_holds_its_space_before() {
     assert_eq!(boxed(Length::ZERO), dots(363));
     // A line of single spacing takes the box, also in a table cell.
     let size = LineBox {
-        single: true,
+        single: Some((ascent, descent)),
         ..plain_line_box((ascent, descent), ascent + descent, dots(363) - top)
     };
     assert_eq!(
@@ -478,7 +532,7 @@ fn names_the_form_that_placed_a_baseline() {
         placed_baseline_and_form(&base_device(), (top, space), size, rounding, (0, None)).1
     };
     let single = LineBox {
-        single: true,
+        single: Some((ascent, descent)),
         ..plain_line_box((ascent, descent), ascent + descent, ascent)
     };
     // A single box of 3 pt of space before rounds up, one of 8 pt rounds down.
@@ -1411,7 +1465,7 @@ fn a_single_line_top_in_a_cell_takes_the_dot_of_its_place_and_not_of_the_twips_r
     // body's line to dot 1,033.
     let (ascent, descent) = (Length::from_units(284_561), Length::from_units(66_000));
     let size = LineBox {
-        single: true,
+        single: Some((ascent, descent)),
         ..plain_line_box((ascent, descent), ascent + descent, ascent)
     };
     let top = Length::from_units(2_478 * Length::UNITS_PER_TWIP);
@@ -1559,7 +1613,7 @@ fn a_space_before_that_a_natural_break_dropped_stays_in_the_box_above_the_page_t
     // 1,067, Word's dot.
     let (ascent, descent) = (Length::from_units(237_134), dot * 18);
     let line = LineBox {
-        single: true,
+        single: Some((ascent, descent)),
         ..plain_line_box((ascent, descent), ascent + descent, ascent)
     };
     let dropped = SpaceBefore::of(Length::from_units(50_800), Length::ZERO);
@@ -5556,5 +5610,67 @@ fn leading_whitespace_character_bordered_runs_split_at_run_boundaries() {
     ];
     for xml in &cases {
         assert_eq!(measure_run_border_step(xml), expanded);
+    }
+}
+
+/// The baselines in dots of the glyphs `x`, `y` and `z` of a header whose first paragraph
+/// holds `x`, and whose second holds `y`, a break of the kind `kind` and `z`, with the quirk
+/// `breaks`, and how many glyphs of each the first page shows.
+fn header_break_places(
+    kind: &str,
+    breaks: crate::quirks::HeaderFooterBreak,
+) -> Vec<(char, usize, Option<i64>)> {
+    use super::testing::{NORMAL, find_all, on_base_with, pass_with};
+    let header = format!(
+        r#"<w:p><w:r><w:t>x</w:t></w:r></w:p><w:p><w:r><w:t>y</w:t><w:br w:type="{kind}"/><w:t>z</w:t></w:r></w:p>"#
+    );
+    let target = on_base_with(|p| p.with_variant(breaks));
+    let numbering = crate::numbering::Numbering::default();
+    let list = pass_with("<w:p/>", (NORMAL, None), Some(&header), numbering, target).list;
+    ['x', 'y', 'z']
+        .into_iter()
+        .map(|ch| {
+            let on_first: Vec<i64> = find_all(&list, ch)
+                .into_iter()
+                .filter(|(page, _, _)| *page == 0)
+                .map(|(_, _, y)| y)
+                .collect();
+            (ch, on_first.len(), on_first.first().copied())
+        })
+        .collect()
+}
+
+#[test]
+fn a_header_break_ends_its_line_on_a_target_that_starts_no_page_at_it() {
+    use crate::quirks::HeaderFooterBreak;
+    for kind in ["page", "column"] {
+        let places = header_break_places(kind, HeaderFooterBreak::EndsLine);
+        let baselines: Vec<i64> = places.iter().filter_map(|place| place.2).collect();
+        assert!(
+            places.iter().all(|place| place.1 == 1),
+            "{kind}: {places:?}"
+        );
+        assert!(
+            baselines.is_sorted() && baselines.len() == 3,
+            "{kind}: {places:?}"
+        );
+        assert!(
+            baselines.windows(2).all(|pair| pair[0] < pair[1]),
+            "{kind}: {places:?}"
+        );
+    }
+}
+
+#[test]
+fn a_header_break_drops_the_lines_before_it_on_a_target_that_paginates_the_story() {
+    use crate::quirks::HeaderFooterBreak;
+    for kind in ["page", "column"] {
+        let places = header_break_places(kind, HeaderFooterBreak::Paginates);
+        let shown: Vec<char> = places
+            .iter()
+            .filter(|place| place.1 > 0)
+            .map(|place| place.0)
+            .collect();
+        assert_eq!(shown, ['z'], "{kind}");
     }
 }

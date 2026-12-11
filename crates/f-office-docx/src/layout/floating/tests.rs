@@ -15,12 +15,13 @@ use crate::layout::testing::{
     passes, shape_top, x_du,
 };
 use crate::layout::{Layout, SectionLayout};
+use crate::ns::{A, WP, WPS};
 use crate::numbering::Numbering;
 use crate::profile::Profile;
 use crate::props::Align;
 use crate::quirks::{
-    AreaShare, BlockedLines, BoxLastLine, BoxOutlineLeft, BoxTextTop, LineWrapBand, PolygonPlace,
-    PolygonWrap, ShareSize, StepEnd, VmlBoxOutline,
+    AlignedEffectTop, AreaShare, BlockedLines, BoxLastLine, BoxOutlineLeft, BoxTextTop,
+    LineWrapBand, PolygonPlace, PolygonWrap, ShareSize, StepEnd, VmlBoxOutline,
 };
 use crate::styles::{FontTable, Settings, Styles, Theme};
 use crate::text::{Shaper, ShaperSettings};
@@ -1293,6 +1294,24 @@ fn starts_a_text_box_text_from_its_top_rounded_to_whole_twips() {
         cut += i64::from(line(9_525, NearestTwipTop) != line(9_525, ExactTop));
     }
     assert!(cut > 0);
+}
+
+#[test]
+fn keeps_half_a_text_box_outline_above_its_text_rounded_to_the_nearest_twip() {
+    use BoxTextTop::{ExactTop, NearestTwipTop};
+    // An outline of 9.6 twips keeps the text 5 twips below the box's top, as one of 10 twips
+    // does, and some lines lie a dot lower than with the half cut to 4 twips.
+    let mut rounded_up = 0;
+    for twips in 2_000..2_024 {
+        let line = |outline, rule| box_top_and_line(("page", twips), 0, outline, rule).1;
+        assert_eq!(
+            line(6_096, NearestTwipTop),
+            line(6_350, ExactTop),
+            "{twips}"
+        );
+        rounded_up += i64::from(line(6_096, NearestTwipTop) != line(5_080, ExactTop));
+    }
+    assert!(rounded_up > 0);
 }
 
 /// The lines of the box of [`last_line`], of 12.5 pt unless one says another size.
@@ -2794,5 +2813,55 @@ fn wraps_outside_column_do_not_affect_line_stepping_side_choice_or_bands() {
             "<w:p>{line10}{c2}<w:r><w:t>A</w:t></w:r></w:p><w:p>{line10}<w:r><w:t>Z</w:t></w:r></w:p>{cols2}"
         ));
         assert_eq!(find(&res.list, 'Z').2, find(&plain.list, 'Z').2, "{wrap}");
+    }
+}
+
+/// The top of the outline of a rectangle 30 pt below its paragraph, centered across or 72 pt
+/// right of the left margin, with an effect extent of `top` EMU at its top, in compatibility
+/// mode `mode`, under `rule`.
+fn effect_shape_top(mode: u32, centered: bool, top: i64, rule: AlignedEffectTop) -> i64 {
+    let across = if centered {
+        "<wp:align>center</wp:align>".to_owned()
+    } else {
+        format!("<wp:posOffset>{}</wp:posOffset>", 72 * 12_700)
+    };
+    let drawing = format!(
+        r#"<w:drawing><wp:anchor xmlns:wp="{WP}" behindDoc="0" distL="0" distR="0" distT="0" distB="0"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin">{across}</wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>381000</wp:posOffset></wp:positionV><wp:extent cx="1828800" cy="254000"/><wp:effectExtent l="0" t="{top}" r="0" b="0"/><wp:wrapNone/><a:graphic xmlns:a="{A}"><a:graphicData><wps:wsp xmlns:wps="{WPS}"><wps:spPr><a:prstGeom prst="rect"/><a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#
+    );
+    let body = format!("<w:p><w:r>{drawing}</w:r><w:r><w:t>x</w:t></w:r></w:p>");
+    let target = on_base_with(|p| p.with_variant(rule));
+    let pass = pass_with(
+        &body,
+        (NORMAL, Some(mode)),
+        None,
+        Numbering::default(),
+        target,
+    );
+    shape_top(&pass.list)
+}
+
+#[test]
+fn lies_the_top_of_an_effect_extent_below_a_drawing_aligned_across_in_older_modes() {
+    use AlignedEffectTop::{AllDrawings, VmlShadows};
+    let top = 19_050;
+    let shift = Length::from_emus(top).unwrap().units();
+    // In modes below 15, a drawing aligned across and placed down by an offset lies the top of
+    // its effect extent lower; in mode 15, placed across by an offset or only for VML shadows,
+    // it keeps its place.
+    let cases = [
+        (14, true, AllDrawings, shift),
+        (12, true, AllDrawings, shift),
+        (15, true, AllDrawings, 0),
+        (14, false, AllDrawings, 0),
+        (14, true, VmlShadows, 0),
+    ];
+    for (mode, centered, rule, moved) in cases {
+        let with = effect_shape_top(mode, centered, top, rule);
+        let without = effect_shape_top(mode, centered, 0, rule);
+        assert_eq!(
+            with - without,
+            moved,
+            "mode {mode}, centered {centered}, {rule:?}"
+        );
     }
 }

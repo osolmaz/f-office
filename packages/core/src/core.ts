@@ -1,15 +1,21 @@
 import wasmInit, {
   applyEdits as rawApplyEdits,
+  callTool as rawCallTool,
   Document as RawDocument,
   Drawing,
   PageImage as RawPageImage,
   redline as rawRedline,
   Renderer as RawRenderer,
   Session,
+  ToolFiles as RawToolFiles,
+  toolNeeds as rawToolNeeds,
   type FontNeed as RawFontNeed,
   type OutlineEntry as RawOutlineEntry,
   type SearchMatch as RawSearchMatch,
   type TextRun as RawTextRun,
+  type ToolBlock as RawToolBlock,
+  type ToolCall as RawToolCall,
+  type ToolResult as RawToolResult,
 } from "./wasm/f_office_wasm.js";
 
 export { Drawing, Session };
@@ -39,6 +45,12 @@ import type {
   SearchRange,
   TargetId,
   TextRun,
+  ToolBlock,
+  ToolCallFiles,
+  ToolCallOptions,
+  ToolCallResult,
+  ToolFile,
+  ToolNeeds,
   TrackChangesOptions,
   WasmInitSource,
 } from "./types.js";
@@ -70,6 +82,12 @@ export type {
   SearchRange,
   TargetId,
   TextRun,
+  ToolBlock,
+  ToolCallFiles,
+  ToolCallOptions,
+  ToolCallResult,
+  ToolFile,
+  ToolNeeds,
   TrackChangesOptions,
   WasmInitSource,
 } from "./types.js";
@@ -481,6 +499,25 @@ export class Renderer implements Disposable {
     return new Document(raw);
   }
 
+  /**
+   * Runs a call of the base tool `name` of `foffice` (as `foffice-mcp.json` lists them) with
+   * `args` on `files`, laid out with the fonts and hyphenation patterns of this renderer, and
+   * sends the HTTP requests that the call needs with `options.fetch`. A call that fails gives a
+   * result whose `failed` is set; this rejects only when no tool has the name, `args` are not its
+   * arguments, or a file, a folder or a taken path has no path of the store.
+   */
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    files?: ToolCallFiles,
+    options?: ToolCallOptions,
+  ): Promise<ToolCallResult> {
+    return finishToolCall(
+      this.#raw.callTool(name, JSON.stringify(args), rawToolFiles(files)),
+      options,
+    );
+  }
+
   /** Releases WebAssembly memory held by this renderer. */
   free(): void {
     this.#raw.free();
@@ -605,6 +642,142 @@ export function redline(
       docx: raw.takeDocx(),
       warnings: raw.warnings(),
     };
+  } finally {
+    raw.free();
+  }
+}
+
+/**
+ * What a call of the base tool `name` of `foffice` with `args` needs of its host: whether it lays
+ * out pages, and so needs fonts, the files that it reads and the folders that it may write into.
+ */
+export function toolNeeds(
+  name: string,
+  args: Record<string, unknown>,
+): ToolNeeds {
+  const raw = rawToolNeeds(name, JSON.stringify(args));
+  try {
+    return {
+      layout: raw.layout,
+      reads: raw.reads,
+      folderReads: raw.folderReads,
+      folderExtensions: raw.folderExtensions,
+      folders: raw.folders,
+    };
+  } finally {
+    raw.free();
+  }
+}
+
+/**
+ * Runs a call of the base tool `name` of `foffice` with `args` on `files`, without fonts, as a
+ * server does, and sends the HTTP requests that the call needs with `options.fetch`: a call that
+ * lays out pages fails with the error kind `no-fonts`, and `Renderer.callTool()` runs it instead.
+ */
+export async function callTool(
+  name: string,
+  args: Record<string, unknown>,
+  files?: ToolCallFiles,
+  options?: ToolCallOptions,
+): Promise<ToolCallResult> {
+  return finishToolCall(
+    rawCallTool(name, JSON.stringify(args), rawToolFiles(files)),
+    options,
+  );
+}
+
+/** The WebAssembly files of a call, which the call takes over. */
+function rawToolFiles(files: ToolCallFiles | undefined): RawToolFiles {
+  const raw = new RawToolFiles();
+  for (const file of files?.files ?? []) {
+    raw.addFile(file.path, file.bytes);
+  }
+  for (const path of files?.folders ?? []) {
+    raw.addFolder(path);
+  }
+  for (const path of files?.taken ?? []) {
+    raw.addTaken(path);
+  }
+  return raw;
+}
+
+/**
+ * Runs `raw` to its result: sends each HTTP request that the call gives, after its delay, with
+ * `options.fetch`, and gives the call the response, or why none came, until the call is done.
+ * The WebAssembly memory of the call is released.
+ */
+async function finishToolCall(
+  raw: RawToolCall,
+  options: ToolCallOptions | undefined,
+): Promise<ToolCallResult> {
+  const send = options?.fetch ?? ((request: Request) => globalThis.fetch(request));
+  try {
+    for (let next = raw.request; next !== undefined; next = raw.request) {
+      let request: Request;
+      let delayMs: number;
+      try {
+        const body = next.body;
+        request = new Request(next.url, {
+          method: next.method,
+          headers: next.headers as [string, string][],
+          body: body.length > 0 ? new Uint8Array(body) : null,
+        });
+        delayMs = next.delayMs;
+      } finally {
+        next.free();
+      }
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      let status: number;
+      let body: Uint8Array;
+      try {
+        const response = await send(request);
+        status = response.status;
+        body = new Uint8Array(await response.arrayBuffer());
+      } catch (error) {
+        raw.fail(error instanceof Error ? error.message : String(error));
+        continue;
+      }
+      raw.respond(status, body);
+    }
+    return unwrapToolResult(raw.takeResult());
+  } finally {
+    raw.free();
+  }
+}
+
+/** The result of a call, with the WebAssembly memory of its result released. */
+function unwrapToolResult(raw: RawToolResult): ToolCallResult {
+  try {
+    const blocks = raw.takeBlocks().map(unwrapToolBlock);
+    const written = raw.takeWritten().map((file) => {
+      try {
+        return { path: file.path, bytes: file.bytes };
+      } finally {
+        file.free();
+      }
+    });
+    return { failed: raw.failed, text: raw.takeText(), blocks, written };
+  } finally {
+    raw.free();
+  }
+}
+
+/** A block of a result, with its WebAssembly memory released. */
+function unwrapToolBlock(raw: RawToolBlock): ToolBlock {
+  try {
+    const kind = raw.kind;
+    if (kind === "file" && raw.path !== undefined && raw.mediaType !== undefined) {
+      return { kind, path: raw.path, mediaType: raw.mediaType };
+    }
+    if (kind === "text" && raw.text !== undefined) {
+      return { kind, text: raw.text };
+    }
+    if (kind === "image" && raw.png !== undefined) {
+      return { kind, mediaType: "image/png", png: raw.png };
+    }
+    throw new Error(`a block of the kind "${kind}" that this package does not know`);
   } finally {
     raw.free();
   }

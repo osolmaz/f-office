@@ -253,7 +253,7 @@ impl Layout<'_> {
                         ),
                         glyph.side,
                         starts,
-                        glyph.written,
+                        self.shaper.drawn_id(&glyph).1,
                         self.glyph_extra(line, origin, (&glyph, index, stretch)),
                     ),
                     (index, from_right.place(index), marks.is_off_baseline(index)),
@@ -268,7 +268,7 @@ impl Layout<'_> {
             steps.glyph(&glyph, (x, at), records);
             let builder = run.get_or_insert_with(|| RunBuilder::new(glyph.face));
             edge_steps.after_written(index >= written, at);
-            let glyph_of_piece = (glyph.ch, glyph.id, Some(index));
+            let glyph_of_piece = (glyph.ch, self.shaper.drawn_id(&glyph).0, Some(index));
             builder.push(glyph_of_piece, at, placed, index >= spanned);
             builder.shift_last(self.placement(&glyph, (placed.advance, size), right_to_left));
             parts.join_to(builder);
@@ -1062,7 +1062,9 @@ impl Layout<'_> {
     }
 
     /// Draws any inline picture, inline drawing, or rule/line piece at `(x, origin)`, aligning
-    /// check boxes with `edge_steps` and recording inline-object backgrounds and underlines.
+    /// check boxes with `edge_steps` and recording inline-object backgrounds and underlines. A
+    /// line of a right-to-left paragraph draws a check box's square where the target puts it
+    /// against its room ([`decisions::right_to_left_check_box_x`]).
     fn draw_object_and_lines(
         &mut self,
         piece: Piece,
@@ -1075,7 +1077,13 @@ impl Layout<'_> {
         self.record_object_marks(piece, x, origin, marks);
         self.picture(piece, x, origin);
         self.inline_drawing(piece, x, origin);
-        self.draw_lines_of(piece, x, origin.baseline);
+        let lines_x = match piece {
+            Piece::CheckBox { width, .. } if origin.right_to_left.is_some() => {
+                decisions::right_to_left_check_box_x(&self.context.quirks, x, width)
+            }
+            _ => x,
+        };
+        self.draw_lines_of(piece, lines_x, origin.baseline);
     }
 
     /// Records a non-rule inline object's run background and underline into `marks`, or breaks
@@ -1287,9 +1295,14 @@ impl Layout<'_> {
             let align_shift = self.centered_middle.map_or(Length::ZERO, |middle| {
                 self.object_centered_shift(middle, height)
             });
+            let baseline = decisions::inline_shape_baseline(
+                &self.context.quirks,
+                origin.baseline,
+                origin.unrounded_baseline,
+            );
             (
                 exact_x + drawing.left,
-                origin.baseline + align_shift + drop - height - raised + drawing.top,
+                baseline + align_shift + drop - height - raised + drawing.top,
                 size,
             )
         };
@@ -4403,6 +4416,7 @@ mod tests {
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             fit_difference: Length::ZERO,
+            fit_face: None,
             written: None,
             part: false,
             label: false,

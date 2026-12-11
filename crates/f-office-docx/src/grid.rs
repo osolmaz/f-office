@@ -12,7 +12,7 @@
 use std::num::NonZeroU32;
 
 use f_office_paint::Orientation;
-use f_office_units::binary32::Binary32;
+use f_office_units::binary::Binary32;
 use f_office_units::scale::{PERCENT, POINTS_PER_INCH, TENTHS, THOUSANDTHS};
 use f_office_units::{
     Edges, Length, count_factor, div_round, div_round_i128, lowest_terms, saturated,

@@ -24,8 +24,8 @@ use std::sync::{Arc, OnceLock};
 use crate::font_choice::{SymbolFonts, TargetFileMetrics};
 use f_office_fonts::environment::{EnvironmentError, FontEnvironment};
 use f_office_paint::{
-    AlphaMix, JpegQuality, JpegSample, JpegShare, LinearLimit, PaletteDensity, PictureCrop,
-    PictureDensity, Writer, WriterOffset,
+    AlphaMix, ColorEffectsOrder, JpegQuality, JpegSample, JpegShare, LinearLimit, PaletteDensity,
+    PictureCrop, PictureDensity, Writer, WriterOffset,
 };
 use f_office_units::Length;
 
@@ -581,6 +581,8 @@ pub struct Profile {
     /// The time zone of the machine in minutes east of UTC (`zone_minutes`), or none when no
     /// layer gives one.
     zone_minutes: Option<i32>,
+    /// The screen of the machine (`screen`), when a quirk draws on its pixels.
+    screen: Option<crate::configuration::ScreenPixels>,
     /// Configured proofing languages for automatic hyphenation, or none to use the target
     /// profile's default language set.
     proofing_languages: Option<Vec<f_office_hyphenate::Language>>,
@@ -746,6 +748,14 @@ impl Profile {
         if zone_minutes.is_some_and(|minutes| !in_a_day(minutes)) {
             return Err(Error::Value("zone_minutes"));
         }
+        // A target that draws a WMF picture on the pixels of its screen needs the screen.
+        let screen = match quirks.wmf_form {
+            crate::quirks::WmfForm::WholeBox => None,
+            crate::quirks::WmfForm::ScreenForm => Some(
+                crate::configuration::ScreenPixels::of(own.configuration.screen)
+                    .map_err(Error::Missing)?,
+            ),
+        };
         let (proofing_languages, sea_line_break) =
             parse_proofing_languages(own.configuration.proofing_languages.as_ref())?;
         let environment_name = own
@@ -778,6 +788,7 @@ impl Profile {
             symbol_fonts,
             file_metrics,
             zone_minutes,
+            screen,
             proofing_languages,
             sea_line_break,
             target,
@@ -903,6 +914,12 @@ impl Profile {
     #[must_use]
     pub(crate) const fn reader_settings(&self) -> crate::reader::settings::ReaderSettings {
         self.reader
+    }
+
+    /// The screen of the machine, which only the layout reads: none for a target that draws
+    /// nothing on its pixels.
+    pub(crate) const fn screen(&self) -> Option<crate::configuration::ScreenPixels> {
+        self.screen
     }
 
     /// The time zone of the machine, in minutes east of UTC, which only the layout reads. A
@@ -1142,6 +1159,13 @@ const PICTURE_CROPS: [(&str, PictureCrop); 3] = [
 const ALPHA_MIXES: [(&str, AlphaMix); 2] =
     [("plain", AlphaMix::Plain), ("weighted", AlphaMix::Weighted)];
 
+/// The names of the times at which a writer applies a picture's color effects to a picture
+/// that it resamples (`writer.color_effects`, [`ColorEffectsOrder`]).
+const COLOR_EFFECTS: [(&str, ColorEffectsOrder); 2] = [
+    ("after_resampling", ColorEffectsOrder::AfterResampling),
+    ("before_resampling", ColorEffectsOrder::BeforeResampling),
+];
+
 /// A linear limit of one measure, from its count.
 type LinearLimitOf = fn(NonZeroU32) -> LinearLimit;
 
@@ -1300,6 +1324,11 @@ fn profile_writer(
     let palettes = palette_density(writer)?;
     let crop = variant(writer.picture_crop.as_ref(), "picture_crop", &PICTURE_CROPS)?;
     let alpha_mix = variant(writer.alpha_mix.as_ref(), "alpha_mix", &ALPHA_MIXES)?;
+    let color_effects = variant(
+        writer.color_effects.as_ref(),
+        "color_effects",
+        &COLOR_EFFECTS,
+    )?;
     let linear_limit = linear_limit(writer)?;
     Ok(writer_of(steps)?
         .with_vertical_stretch(stretch)
@@ -1321,6 +1350,7 @@ fn profile_writer(
         .with_palette_density(palettes)
         .with_picture_crop(crop)
         .with_alpha_mix(alpha_mix)
+        .with_color_effects(color_effects)
         .with_linear_limit(linear_limit))
 }
 

@@ -84,22 +84,173 @@ const PIXEL: Length = Length::from_units(Length::UNITS_PER_INCH / PIXELS_PER_INC
 /// The millimeters of an inch.
 const MM_PER_INCH: f64 = 25.4;
 
+/// The share of a picture's box, across and down, that the viewport of a WMF file fills until a
+/// record changes it, and where the viewport starts, as a share of the box right of and below
+/// the box's top left corner; in the map mode that the player starts with, the window fills the
+/// viewport. A share above one draws past the box's right or bottom edge, and a start below
+/// zero starts left of or above the box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowShare {
+    /// The share across, as a whole numerator and denominator in lowest terms.
+    across: (u64, u64),
+    /// The share down, as a whole numerator and denominator in lowest terms.
+    down: (u64, u64),
+    /// The start right of the box's left edge, as a signed whole numerator and a denominator in
+    /// lowest terms.
+    start_across: (i64, u64),
+    /// The start below the box's top edge, as a signed whole numerator and a denominator in
+    /// lowest terms.
+    start_down: (i64, u64),
+}
+
+impl WindowShare {
+    /// The whole box, across and down, from its top left corner.
+    pub const WHOLE: Self = Self {
+        across: (1, 1),
+        down: (1, 1),
+        start_across: (0, 1),
+        start_down: (0, 1),
+    };
+
+    /// The share `across.0 / across.1` across and `down.0 / down.1` down from the box's top left
+    /// corner, or `None` when a part of either is zero.
+    #[must_use]
+    pub fn new(across: (u64, u64), down: (u64, u64)) -> Option<Self> {
+        let lowest = |(numerator, denominator): (u64, u64)| {
+            let divisor = greatest_common_divisor(numerator, denominator);
+            (numerator > 0 && denominator > 0).then(|| (numerator / divisor, denominator / divisor))
+        };
+        Some(Self {
+            across: lowest(across)?,
+            down: lowest(down)?,
+            ..Self::WHOLE
+        })
+    }
+
+    /// The same share, started `across.0 / across.1` of the box right of its left edge and
+    /// `down.0 / down.1` of the box below its top edge, or `None` when a denominator is zero.
+    #[must_use]
+    pub fn starting_at(self, across: (i64, u64), down: (i64, u64)) -> Option<Self> {
+        let lowest = |(numerator, denominator): (i64, u64)| {
+            let divisor = greatest_common_divisor(numerator.unsigned_abs(), denominator);
+            let numerator = numerator / i64::try_from(divisor).ok()?;
+            (denominator > 0).then_some((numerator, denominator / divisor))
+        };
+        Some(Self {
+            start_across: lowest(across)?,
+            start_down: lowest(down)?,
+            ..self
+        })
+    }
+
+    /// The start across, as a share of the box.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a share's parts are far below the 2^53 that an f64 holds exactly"
+    )]
+    pub fn start_across(self) -> f64 {
+        self.start_across.0 as f64 / self.start_across.1 as f64
+    }
+
+    /// The start down, as a share of the box.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a share's parts are far below the 2^53 that an f64 holds exactly"
+    )]
+    pub fn start_down(self) -> f64 {
+        self.start_down.0 as f64 / self.start_down.1 as f64
+    }
+
+    /// The share across.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a share's parts are far below the 2^53 that an f64 holds exactly"
+    )]
+    pub fn across(self) -> f64 {
+        self.across.0 as f64 / self.across.1 as f64
+    }
+
+    /// The share down.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a share's parts are far below the 2^53 that an f64 holds exactly"
+    )]
+    pub fn down(self) -> f64 {
+        self.down.0 as f64 / self.down.1 as f64
+    }
+}
+
+/// The greatest common divisor of `first` and `second`, Euclid's.
+const fn greatest_common_divisor(mut first: u64, mut second: u64) -> u64 {
+    while second != 0 {
+        (first, second) = (second, first % second);
+    }
+    if first == 0 { 1 } else { first }
+}
+
+/// The size of a WMF file's placeable header: its bounding box in logical units, across and
+/// down, the box's left and top edges, and its logical units an inch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PlaceableSize {
+    /// The bounding box's width, in logical units.
+    pub across: u32,
+    /// The bounding box's height, in logical units.
+    pub down: u32,
+    /// The bounding box's left edge, as the header gives it, in logical units.
+    pub left: i16,
+    /// The bounding box's top edge, as the header gives it, in logical units.
+    pub top: i16,
+    /// The logical units an inch.
+    pub units_per_inch: u16,
+}
+
+/// The size of a WMF file with a placeable header. A file without a placeable header, or whose
+/// bounding box or units an inch is zero, gives `None`.
+#[must_use]
+pub fn placeable_size(file: &[u8]) -> Option<PlaceableSize> {
+    let whole = Record {
+        record_type: RecordType::Wmf(0),
+        bytes: file,
+    };
+    if whole.u32(0)? != codes::META_PLACEABLE_KEY {
+        return None;
+    }
+    let side = |from: usize, to: usize| {
+        let units = (i32::from(whole.i16(to)?) - i32::from(whole.i16(from)?)).unsigned_abs();
+        (units > 0).then_some(units)
+    };
+    let units_per_inch = whole.u16(14)?;
+    (units_per_inch > 0).then_some(PlaceableSize {
+        across: side(6, 10)?,
+        down: side(8, 12)?,
+        left: whole.i16(6)?,
+        top: whole.i16(8)?,
+        units_per_inch,
+    })
+}
+
 /// Plays a WMF file, with or without a placeable header, into `frame` and returns what it
 /// draws, in order, with the warnings of what it left out. A file without a WMF header gives
 /// `None`. Which records are left out depends on the file only, not on the frame.
 #[must_use]
 pub fn play_wmf(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
-    play_wmf_with_span(file, frame, FrameSpan::Frame)
+    play_wmf_with_span(file, frame, FrameSpan::Frame, WindowShare::WHOLE)
 }
 
 /// Plays a WMF file into `frame`, playing an embedded EMF stream carried in
 /// `META_ESCAPE_ENHANCED_METAFILE` (`WMFC`, MS-WMF 2.3.6.2) with `emf_span` when one is present,
-/// or falling back to the WMF records otherwise.
+/// or the WMF records otherwise, with the viewport over `window` of the frame.
 #[must_use]
 pub fn play_wmf_with_span(
     file: &[u8],
     frame: Frame,
     emf_span: FrameSpan,
+    window: WindowShare,
 ) -> Option<Warned<Vec<Drawing>>> {
     // The file read as one record, for the fields of its headers.
     let whole = Record {
@@ -119,15 +270,17 @@ pub fn play_wmf_with_span(
     {
         return Some(played);
     }
-    play_wmf_body(&whole, placeable, body, frame)
+    play_wmf_body(&whole, placeable, body, frame, window)
 }
 
-/// Plays the native WMF records in `body` into `frame` after `META_HEADER` validation.
+/// Plays the native WMF records in `body` into `frame` after `META_HEADER` validation, with the
+/// viewport over `window` of the frame.
 fn play_wmf_body(
     whole: &Record<'_>,
     placeable: bool,
     body: &[u8],
     frame: Frame,
+    window: WindowShare,
 ) -> Option<Warned<Vec<Drawing>>> {
     let pixel = units_f64(PIXEL);
     let (width, height) = (
@@ -136,11 +289,16 @@ fn play_wmf_body(
     );
     // The map modes of fixed sizes count in millimeters of the device.
     let per_mm = units_f64(Length::from_units(Length::UNITS_PER_INCH)) / MM_PER_INCH / pixel;
-    // With `MM_ANISOTROPIC`, the window fills the viewport, which is the picture's box.
+    // With `MM_ANISOTROPIC`, the window fills the viewport, which is the share `window` of the
+    // picture's box from the start that `window` gives.
     let picture = Size { width, height };
     let mut mapping = Mapping {
         mode: MapMode::Anisotropic,
-        viewport_extent: picture,
+        viewport_origin: Point::new(width * window.start_across(), height * window.start_down()),
+        viewport_extent: Size {
+            width: width * window.across(),
+            height: height * window.down(),
+        },
         window_extent: picture,
         ..Mapping::default()
     };
@@ -262,6 +420,19 @@ fn placeable_header(header: &Record<'_>) -> Option<PlaceableHeader> {
         extent,
         natural_size,
     })
+}
+
+/// Whether the WMF file `file`, with or without a placeable header, creates a palette
+/// (`META_CREATEPALETTE`) before its end.
+#[must_use]
+pub fn creates_palette(file: &[u8]) -> bool {
+    let start = if file.get(..4) == Some(&codes::META_PLACEABLE_KEY.to_le_bytes()[..]) {
+        22
+    } else {
+        0
+    };
+    file.get(start + 18..)
+        .is_some_and(|body| records(body).any(|record| record.kind() == codes::META_CREATEPALETTE))
 }
 
 /// The records of a WMF file after its header, up to and with `META_EOF`.

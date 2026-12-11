@@ -40,9 +40,14 @@ impl File {
 
     /// The file of `body` with the parts that `parts` adds.
     fn with(body: &str, parts: impl FnOnce(Builder) -> Builder) -> Self {
+        Self::with_types(body, CONTENT_TYPES, parts)
+    }
+
+    /// The file of `body` with the content types part `types` and the parts that `parts` adds.
+    fn with_types(body: &str, types: &str, parts: impl FnOnce(Builder) -> Builder) -> Self {
         let builder = docx(body)
             .word_part("styles", "styles", "styles.xml", "styles", STYLES)
-            .part("[Content_Types].xml", CONTENT_TYPES);
+            .part("[Content_Types].xml", types);
         let bytes = parts(builder).zip().unwrap();
         let blocks = blocks_of(&bytes);
         Self { bytes, blocks }

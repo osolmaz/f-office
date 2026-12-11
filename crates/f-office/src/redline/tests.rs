@@ -3,11 +3,11 @@
 
 use f_office_docx::package_check::{PackageCheck, Severity};
 use f_office_docx::testing::{self, WordParts as _};
-use f_office_opc::{Limits, Package};
+use f_office_opc::{Error as PackageError, Limits, Package};
 use f_office_paint::{Item, Rgb};
 
 use super::{redline, trim_common_edges};
-use crate::edit::{At, EditLimits, EditOptions, Operation, TrackChanges, Verb, apply};
+use crate::edit::{At, EditFault, EditLimits, EditOptions, Operation, TrackChanges, Verb, apply};
 use crate::test_fonts::carlito;
 use crate::{Document, MarkupMode, Options, RevisionKind, Target, TextBlockKind};
 
@@ -489,6 +489,68 @@ fn named_targets(docx: &[u8], namespace: &str, local: &str, attribute: &str) -> 
     targets
 }
 
+/// A paragraph of a picture whose relationship `rId1` names its PNG file.
+const PICTURE: &str = concat!(
+    r#"<w:p><w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+    r#"<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="Picture 1"/>"#,
+    r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>"#,
+    r#"<pic:nvPicPr><pic:cNvPr id="0" name="Picture 1"/><pic:cNvPicPr/></pic:nvPicPr>"#,
+    r#"<pic:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"#,
+    r#"<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>"#,
+    r#"</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+);
+
+/// The redline, within `limits`, of a document with one clause and of the same document with
+/// a picture after the clause, whose package has the content types `types`.
+fn redline_of_a_new_picture(
+    types: &str,
+    limits: EditLimits,
+) -> Result<Vec<u8>, crate::edit::EditError> {
+    let v1 = make_docx(&p("Clause 1."));
+    let v2 = testing::docx(&format!("{}{PICTURE}", p("Clause 1.")))
+        .relationship("word/document.xml", "rId1", "image", "media/image1.png")
+        .word_part("rId3", "styles", "styles.xml", "styles", BALLOON_STYLE)
+        .part("word/media/image1.png", crate::picture_tests::black_png())
+        .part("[Content_Types].xml", types)
+        .zip()
+        .unwrap();
+    let track = TrackChanges::new("Reviewer".to_owned());
+    redline(&v1, &v2, &track, limits).map(|edited| edited.value.docx)
+}
+
+#[test]
+fn redline_gives_a_copied_picture_the_first_of_two_types_of_its_extension() {
+    let types = content_types(true).replace(
+        r#"<Default Extension="png" ContentType="image/png"/>"#,
+        r#"<Default Extension="png" ContentType="image/png"/><Default Extension="png" ContentType="image/other"/>"#,
+    );
+    let edited = redline_of_a_new_picture(&types, EditLimits::default()).unwrap();
+    let package = Package::open(&edited, &Limits::default()).unwrap();
+    let read = package.content_types().unwrap().unwrap();
+    assert_eq!(read.of("word/media/image1.png"), Some("image/png"));
+}
+
+#[test]
+fn redline_fails_when_the_revised_content_types_break_the_xml_limits() {
+    let overrides: Vec<String> = (0..300)
+        .map(|number| format!(r#"<Override PartName="/x{number}.xml" ContentType="a/b"/>"#))
+        .collect();
+    let overrides = overrides.concat();
+    let types = content_types(true).replace("</Types>", &format!("{overrides}</Types>"));
+    let mut limits = EditLimits::default();
+    limits.package.xml.max_nodes = 200;
+    let error = redline_of_a_new_picture(&types, limits).unwrap_err();
+    assert!(
+        matches!(
+            error.fault,
+            EditFault::Package(PackageError::ContentTypes(
+                f_office_xml::Error::TooManyNodes
+            ))
+        ),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn redline_brings_the_relationships_of_inserted_content_under_ids_of_the_original() {
     let png = crate::picture_tests::black_png();
@@ -508,16 +570,7 @@ fn redline_brings_the_relationships_of_inserted_content_under_ids_of_the_origina
         r#"<w:r><w:t xml:space="preserve"> and </w:t></w:r>"#,
         r#"<w:hyperlink r:id="rId2"><w:r><w:t>new site</w:t></w:r></w:hyperlink></w:p>"#,
     );
-    let picture = concat!(
-        r#"<w:p><w:r><w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
-        r#"<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="Picture 1"/>"#,
-        r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>"#,
-        r#"<pic:nvPicPr><pic:cNvPr id="0" name="Picture 1"/><pic:cNvPicPr/></pic:nvPicPr>"#,
-        r#"<pic:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>"#,
-        r#"<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>"#,
-        r#"</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
-    );
-    let v2 = testing::docx(&format!("{}{inserted}{picture}", p("Clause 1.")))
+    let v2 = testing::docx(&format!("{}{inserted}{PICTURE}", p("Clause 1.")))
         .relationship("word/document.xml", "rId1", "image", "media/image1.png")
         .external_relationship(
             "word/document.xml",

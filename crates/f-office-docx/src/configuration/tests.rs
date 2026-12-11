@@ -1,6 +1,8 @@
 use std::num::NonZeroU32;
 
-use super::{Configuration, Fonts, KEYS, NumberSeparators, PageOffset, Printer, rank};
+use super::{
+    Configuration, Fonts, KEYS, NumberSeparators, PageOffset, Printer, Screen, ScreenPixels, rank,
+};
 use crate::Target;
 
 #[test]
@@ -18,10 +20,25 @@ fn gives_each_target_the_defaults_of_its_profile() {
 }
 
 #[test]
+fn gives_word_for_windows_the_screen_of_its_machine() {
+    let win = Configuration::of("word-win".parse().unwrap());
+    let sides = |across, down| Some([across, down].map(|side| NonZeroU32::new(side).unwrap()));
+    assert_eq!(win.screen.pixels, sides(2_560, 1_600));
+    assert_eq!(win.screen.millimeters, sides(344, 215));
+    let whole = |value| NonZeroU32::new(value).unwrap();
+    assert_eq!(
+        ScreenPixels::of(win.screen).unwrap().sides(),
+        [(whole(2_560), whole(344)), (whole(1_600), whole(215))]
+    );
+}
+
+#[test]
 fn gives_no_zone_to_a_target_whose_profile_gives_none() {
     let mac = Configuration::of(Target::base());
     assert_eq!(mac.printer.dots_per_inch, NonZeroU32::new(300));
     assert_eq!(mac.zone_minutes, None);
+    assert_eq!(mac.screen, Screen::default());
+    assert_eq!(ScreenPixels::of(mac.screen), Err("screen.pixels"));
     assert_eq!(
         Configuration::of("word-web".parse().unwrap())
             .printer
@@ -100,6 +117,10 @@ fn every_field() -> Configuration {
             dots_per_inch: NonZeroU32::new(1200),
             page_offset: Some(PageOffset::None),
         },
+        screen: Screen {
+            pixels: Some([1_920, 1_080].map(|side| NonZeroU32::new(side).unwrap())),
+            millimeters: Some([344, 194].map(|side| NonZeroU32::new(side).unwrap())),
+        },
         zone_minutes: Some(-300),
         number_separators: Some(NumberSeparators::new(',', '.').unwrap()),
         proofing_languages: Some(["de".to_owned(), "en".to_owned()].into()),
@@ -123,6 +144,8 @@ fn gives_each_field_a_path_of_its_keys_in_their_order_and_merges_each_one() {
             "target",
             "printer.dots_per_inch",
             "printer.page_offset",
+            "screen.pixels",
+            "screen.millimeters",
             "zone_minutes",
             "number_separators",
             "proofing_languages",

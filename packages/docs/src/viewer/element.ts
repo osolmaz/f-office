@@ -53,8 +53,16 @@ export type ViewerEvents = {
     zoomSteps: number[];
     headings: number;
     complete?: boolean;
+    /** Whether the document is empty: none of its pages draws anything. */
+    empty: boolean;
   };
-  pageschange: { pageCount: number; headings: number; complete: boolean };
+  pageschange: {
+    pageCount: number;
+    headings: number;
+    complete: boolean;
+    /** Whether the document is empty: none of its pages draws anything. */
+    empty: boolean;
+  };
   fidelitychange: FidelityReport | null;
   progress: OpenProgress;
   outlinechange: { open: boolean };
@@ -306,7 +314,8 @@ export class FOfficeViewer extends BaseElement {
           : bytes instanceof Uint8Array
             ? bytes.slice().buffer
             : bytes.slice(0);
-      const transfer: Transferable[] = docx instanceof ArrayBuffer ? [docx] : [];
+      const transfer: Transferable[] =
+        docx instanceof ArrayBuffer ? [docx] : [];
       const needs = await this.#channel.ask(
         "needs",
         { kind: "needs", docx, target: this.target },
@@ -562,6 +571,7 @@ export class FOfficeViewer extends BaseElement {
           message.outline,
           message.invalidatedPages,
           message.complete,
+          message.empty,
           message.fidelity ?? null,
         );
         return;
@@ -595,6 +605,7 @@ export class FOfficeViewer extends BaseElement {
       (this.constructor as typeof FOfficeViewer).clock,
     );
     this.#pages.clear(opened.pageCount);
+    this.#pages.setEmpty(opened.empty);
     this.#printCopiesStarted = false;
     if (this.getAttribute("print-copies") === "eager") {
       this.preparePrintCopies();
@@ -624,6 +635,7 @@ export class FOfficeViewer extends BaseElement {
       zoomSteps: opened.zoomSteps,
       headings: opened.outline.length,
       complete,
+      empty: opened.empty,
     });
   }
 
@@ -637,15 +649,23 @@ export class FOfficeViewer extends BaseElement {
     outline: readonly OutlineEntry[],
     invalidatedPages: readonly number[],
     complete: boolean,
+    empty: boolean,
     fidelity: FidelityReport | null,
   ): void {
     if (!this.#opened) return;
-    this.#opened = { ...this.#opened, pageCount, outline: [...outline], complete };
+    this.#opened = {
+      ...this.#opened,
+      pageCount,
+      outline: [...outline],
+      complete,
+      empty,
+    };
     this.#controls.count.textContent = complete
       ? String(pageCount)
       : `${String(pageCount)}…`;
     this.#controls.page.max = String(pageCount);
     this.#pages.sheets.resize(pageCount);
+    this.#pages.setEmpty(empty);
     if (invalidatedPages.length > 0) {
       this.#pages.invalidate(invalidatedPages);
     }
@@ -659,6 +679,7 @@ export class FOfficeViewer extends BaseElement {
       pageCount,
       headings: outline.length,
       complete,
+      empty,
     });
   }
 
@@ -766,7 +787,10 @@ const PASSIVE_MESSAGES = new Set<ToWorker["kind"]>(["scroll", "hover", "read"]);
 
 /** Defines `<f-office-viewer>` once. */
 export function defineViewer(): void {
-  if (typeof customElements !== "undefined" && !customElements.get("f-office-viewer")) {
+  if (
+    typeof customElements !== "undefined" &&
+    !customElements.get("f-office-viewer")
+  ) {
     customElements.define("f-office-viewer", FOfficeViewer);
   }
 }

@@ -27,6 +27,8 @@ export type ChromeState = {
   readonly pageCount: number;
   /** Whether full-document layout has finished (`false` while remaining pages stream). */
   readonly layoutComplete: boolean;
+  /** Whether the open document is empty: its layout is complete and no page draws anything. */
+  readonly empty: boolean;
   /** Active loading/pagination progress snapshot, or `null` when idle. */
   readonly progress: OpenProgress | null;
   /** Typed rendering fidelity report once layout completes, or `null` when unavailable. */

@@ -1029,6 +1029,26 @@ fn fix_unicode_spaces(pieces: &mut [Piece]) {
     }
 }
 
+/// Marks the glyphs of the runs of `paragraph` that are labels ([`Run::label`]) as glyphs of a
+/// label, as a list label's are, among the paragraph's `pieces`.
+fn mark_label_runs(paragraph: &Paragraph, pieces: &mut [Piece]) {
+    if !paragraph.runs.iter().any(|run| run.label) {
+        return;
+    }
+    let is_label = |run: Option<u32>| {
+        run.and_then(|run| usize::try_from(run).ok())
+            .and_then(|run| paragraph.runs.get(run))
+            .is_some_and(|run| run.label)
+    };
+    for piece in pieces {
+        if let Piece::Glyph(glyph) = piece
+            && is_label(glyph.place.run)
+        {
+            glyph.label = true;
+        }
+    }
+}
+
 /// Marks any plain space (`U+0020`) immediately followed by a combining diacritical mark
 /// ([`f_office_fonts::is_combining_mark`]) as [`SpaceKind::Fixed`]: the mark attaches to the
 /// space as a spacing cluster, so the space neither stretches nor shrinks on justified lines,
@@ -2092,6 +2112,7 @@ impl Layout<'_> {
             &mut features,
         );
         pieces.extend(measured.pieces);
+        mark_label_runs(paragraph, pieces.get_mut(offset..).unwrap_or_default());
         if word_wrap_off {
             fix_unicode_spaces(pieces.get_mut(offset..).unwrap_or_default());
         }
@@ -3754,6 +3775,18 @@ impl Layout<'_> {
         });
     }
 
+    /// The piece that a page or column break of the run `props` becomes in a header or footer
+    /// outside table cells, where the target starts no page or column at it
+    /// ([`super::decisions::header_footer_break`]); `None` elsewhere.
+    fn header_footer_break(&mut self, props: &RunProps) -> Option<Piece> {
+        if self.column.cell.is_some() || !self.is_header_or_footer_story() {
+            return None;
+        }
+        let direction = self.measured.direction;
+        let context = self.context;
+        decisions::header_footer_break(&context.quirks, || self.mark_face_of(props, direction))
+    }
+
     fn measure_content(&mut self, content: &Content, props: &RunProps, pieces: &mut Vec<Piece>) {
         match content {
             Content::Text(text) => self.measure_text(text, props, pieces),
@@ -3775,13 +3808,20 @@ impl Layout<'_> {
                 pieces.push(Piece::LineBreak(face));
                 pieces.push(Piece::Clear);
             }
-            Content::PageBreak => pieces.push(Piece::PageBreak),
-            // The run of a column break sizes the line that the break ends.
+            Content::PageBreak => {
+                let piece = self.header_footer_break(props);
+                pieces.push(piece.unwrap_or(Piece::PageBreak));
+            }
             Content::ColumnBreak => {
-                if self.settings.mode_rules.column_break_line_has_height() {
-                    pieces.extend(self.shaper.face(props, true).map(Piece::Strut));
+                if let Some(piece) = self.header_footer_break(props) {
+                    pieces.push(piece);
+                } else {
+                    // The run of a column break sizes the line that the break ends.
+                    if self.settings.mode_rules.column_break_line_has_height() {
+                        pieces.extend(self.shaper.face(props, true).map(Piece::Strut));
+                    }
+                    pieces.push(Piece::ColumnBreak);
                 }
-                pieces.push(Piece::ColumnBreak);
             }
             Content::PageNumber
             | Content::PageCount

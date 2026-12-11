@@ -548,8 +548,10 @@ impl Layout<'_> {
             paragraph,
             drawing.center_grid == crate::floating::CenterGrid::WholeTwip,
         );
+        // In compatibility modes below 15, a drawing aligned across and placed down by an offset
+        // lies the top of its effect extent below the offset's place.
         let y = if !self.uses_modern_floating_layout()
-            && drawing.vml_shadow.is_some()
+            && decisions::aligned_effect_top(quirks, drawing.vml_shadow.is_some())
             && drawing.h.align.is_some()
             && place_down.align.is_none()
         {

@@ -260,6 +260,12 @@ const PRESET: &Values<Option<[u8; 3]>> = &Values::with_others(
 pub struct SchemeColors([Option<Rgb>; 12]);
 
 impl SchemeColors {
+    /// The color scheme whose twelve slots, from `a:dk1` to `a:folHlink`, hold `colors`.
+    #[must_use]
+    pub fn new(colors: [Rgb; 12]) -> Self {
+        Self(colors.map(Some))
+    }
+
     /// Reads an `a:clrScheme`, with the warnings of its colors' values in `warnings`.
     #[must_use]
     pub fn read(doc: &Document, scheme: NodeId, warnings: &mut Warnings<Warning>) -> Self {

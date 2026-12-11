@@ -197,10 +197,11 @@ value = "TakesFaceLine"
 [quirks.OffPageObjects]
 value = "LeftOut"
 
-# The theme of Word for the web's default template has Calibri and Calibri Light: a document
-# without default run properties and without a theme part draws its text in Calibri.
-[quirks.TemplateFonts]
-value = "Calibri"
+# The theme of Word for the web's default template has Calibri and Calibri Light, the fonts of
+# the Office theme of 2013 to 2022: a document without default run properties and without a
+# theme part draws its text in Calibri.
+[quirks.TemplateTheme]
+value = "Office2013"
 
 # Word for the web keeps the styles of a document whose settings hold `w:linkStyles`.
 [quirks.LinkedStyles]

@@ -1681,6 +1681,7 @@ impl Layout<'_> {
 
     fn paragraph(&mut self, paragraph: &Paragraph, resolved: &Resolved, group: &Group) {
         self.note_format_changes(paragraph, resolved);
+        self.note_comment_ranges(paragraph);
         let mut props = ParaProps::clone(&resolved.props);
         // A lone page break that draws none of its border lines lays out as a paragraph without
         // borders, so that its shading fills its line as without them.

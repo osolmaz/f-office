@@ -33,7 +33,7 @@ pub(super) fn mirrored(text: &str, right_to_left: bool) -> std::borrow::Cow<'_, 
 }
 
 /// The mirrored form of a paired bracket in right-to-left text (Unicode `Bidi_Mirroring_Glyph`).
-pub(super) fn mirror(ch: char) -> char {
+pub(crate) fn mirror(ch: char) -> char {
     match ch {
         '(' => ')',
         ')' => '(',

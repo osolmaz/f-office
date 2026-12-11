@@ -11,27 +11,31 @@ use super::{
     AUTOMATIC_HYPHEN, Edges, HintLanguage, HintedLatin, HintedSet, LINE_END_HYPHEN,
     MISSING_COMPLEX, MISSING_COMPLEX_ARABIC_SERIF, MISSING_COMPLEX_SERIF, MISSING_SYMBOL_OTHER,
     MISSING_SYMBOL_ROMAN, MISSING_THAI_OTHER, MISSING_THAI_SERIF, MISSING_UNICODE_SYMBOL,
-    MISSING_WITH_THEME, MISSING_WITHOUT_THEME, MathRoom, NON_BREAKING_HYPHEN, OPERATOR_BREAK_SPACE,
-    RunLines, SOFT_HYPHEN, ScriptMove, ScriptScale, ShadowRoom, SymbolFont, ThemeScript,
+    MISSING_WITH_THEME, MISSING_WITHOUT_THEME, MathRoom, MissingFontSet, NON_BREAKING_HYPHEN,
+    OPERATOR_BREAK_SPACE, RunLines, SOFT_HYPHEN, ScriptMove, ScriptScale, ShadowRoom, SymbolFont,
+    ThemeScript, charset_serif,
 };
 use crate::FaceMetrics;
 use crate::font_choice::HELVETICA;
-use crate::params::{ADVANCE_PARTS_PER_POINT, OUTLINE_THEME_COLOR, SYMBOL_AREA, SYMBOL_BULLET};
+use crate::params::{
+    ADVANCE_PARTS_PER_POINT, HIGHLIGHT_COLORS, OUTLINE_THEME_COLOR, SIX_WEB_HIGHLIGHT_COLORS,
+    SYMBOL_AREA, SYMBOL_BULLET,
+};
 use crate::props::{
-    EastAsianScript, RunProps, Strike, TextGlow, TextReflection, TextShadow, ThemeBidiScript,
-    Underline,
+    EastAsianScript, HighlightColor, RunProps, Strike, TextGlow, TextReflection, TextShadow,
+    ThemeBidiScript, Underline,
 };
 use crate::quirks::{
-    ComplexItalicFace, DeviceAdvance, DisplayFractionRoom, FixedSpaceWidths, GlyphEdgeCheck,
-    GridAdvances, HelveticaLine, HintedFontSide, HintedSlot, InvisibleCharacters,
-    KernedDeviceWidths, LigatureSteps, LineHeight, MirroredBracketText, MissingComplexFont,
-    MissingComplexOthers, MissingFontFallback, NonBreakingHyphen, ScriptPlacement, ScriptRoom,
-    ScriptSize, ShapedGlyphText, SubstituteFaces, SuffixedFontNames, SymbolText,
-    SyntheticBoldWidth, TextOutlineColor, TextShadows, ThemeEastAsian, UnderlineForms,
-    WrittenWidths,
+    CharsetClassFaces, ComplexItalicFace, DeviceAdvance, DisplayFractionRoom, FixedSpaceWidths,
+    GlyphEdgeCheck, GridAdvances, HelveticaLine, HighlightColors, HintedFontSide, HintedSlot,
+    InvisibleCharacters, KernedDeviceWidths, LigatureSteps, LineHeight, MirroredBracketText,
+    MissingComplexFont, MissingComplexOthers, MissingFontFallback, MissingFontSets,
+    MissingWhiteSpaceGlyph, NonBreakingHyphen, ScriptPlacement, ScriptRoom, ScriptSize,
+    ShapedGlyphText, SubstituteFaces, SuffixedFontNames, SymbolText, SyntheticBoldWidth,
+    TextOutlineColor, TextShadows, ThemeEastAsian, UnderlineForms, WrittenWidths,
 };
 use crate::styles::{
-    FontClass, FontEntry, FullWidthSpacing, PunctuationKerning, Settings, SpaceBalance,
+    EntrySet, FontClass, FontEntry, FullWidthSpacing, PunctuationKerning, Settings, SpaceBalance,
     SuffixCharset,
 };
 
@@ -271,6 +275,26 @@ impl ShaperSettings {
                 theme.map_or(text, |[r, g, b]| f_office_paint::Rgb { r, g, b })
             }
         }
+    }
+
+    /// The color in which the target fills a run highlighted in `color`: the color of its name
+    /// in the table of ECMA-376 (`HighlightColors::Specified`), or, in a document of a
+    /// compatibility mode from `WEB_HIGHLIGHT_MODE`, in Word for Windows' table, whose 6 names
+    /// `darkBlue`, `darkCyan`, `darkGreen`, `darkRed`, `darkGray` and `lightGray` take the
+    /// web's color of the same name (`HighlightColors::SixWebColors`).
+    pub(super) fn highlight_color(self, color: HighlightColor) -> f_office_paint::Rgb {
+        let [r, g, b] = match self.quirks.highlight_colors {
+            HighlightColors::Specified => color.in_table(&HIGHLIGHT_COLORS),
+            // quirk: HighlightColors::SixWebColors (src/quirks.rs)
+            HighlightColors::SixWebColors => {
+                if self.mode_rules.takes_web_highlight_colors() {
+                    color.in_table(&SIX_WEB_HIGHLIGHT_COLORS)
+                } else {
+                    color.in_table(&HIGHLIGHT_COLORS)
+                }
+            }
+        };
+        f_office_paint::Rgb { r, g, b }
     }
 
     /// The drawn text effects of a run with `props` at drawn size `size` and line metrics
@@ -700,6 +724,44 @@ impl ShaperSettings {
         }
     }
 
+    /// The font that a missing font whose font table entry names the East Asian set `set` gives
+    /// way to: the one font of the set, `set_font`, or under `CharsetClassFaces::RomanSerif` the
+    /// set's serif font where the entry's font class, which `entry` reads, is roman and the set
+    /// has one.
+    pub(crate) fn charset_face(
+        self,
+        set_font: FamilyName,
+        set: EntrySet,
+        entry: impl FnOnce() -> FontEntry,
+    ) -> FamilyName {
+        match self.quirks.charset_class_faces {
+            CharsetClassFaces::OneFace => set_font,
+            // quirk: CharsetClassFaces::RomanSerif (src/quirks.rs)
+            CharsetClassFaces::RomanSerif => match (entry(), charset_serif(set)) {
+                (FontEntry::Class(FontClass::Roman), Some(serif)) => serif,
+                _ => set_font,
+            },
+        }
+    }
+
+    /// What a missing font's font table entry gives its text: the set that its character set
+    /// names (`charset`), or else, under `MissingFontSets::CharsetOrSignature`, the set that its
+    /// font signature names, which `signature` reads; without a set, `Microsoft YaHei` for its East
+    /// Asian text, or under `MissingFontSets::CharsetOrSignature` the fallback of a missing font.
+    pub(crate) fn missing_font_set(
+        self,
+        charset: Option<EntrySet>,
+        signature: impl FnOnce() -> Option<EntrySet>,
+    ) -> MissingFontSet {
+        match self.quirks.missing_font_sets {
+            MissingFontSets::Charset => charset.map_or(MissingFontSet::YaHei, MissingFontSet::Set),
+            // quirk: MissingFontSets::CharsetOrSignature (src/quirks.rs)
+            MissingFontSets::CharsetOrSignature => charset
+                .or_else(signature)
+                .map_or(MissingFontSet::LatinFallback, MissingFontSet::Set),
+        }
+    }
+
     /// The face of the other characters of a run's complex script text, those that are not
     /// letters of a complex script, where its complex script font is missing: the letters' face
     /// (`None`), or under `MissingComplexOthers::LatinFallback` the face that `latin` gives.
@@ -843,6 +905,18 @@ impl ShaperSettings {
                 '\u{2003}' => Some('\u{2014}'),
                 _ => None,
             },
+        }
+    }
+
+    /// The glyph that the character `ch` draws in a face that has no glyph for it: the face's
+    /// space glyph `space`, which draws no ink, for a white space character where the target
+    /// draws it so (`MissingWhiteSpaceGlyph::SpaceGlyph`) and the face has one; else the face's
+    /// missing glyph, glyph 0.
+    pub(super) fn missing_glyph(self, ch: char, space: Option<u32>) -> u32 {
+        // quirk: MissingWhiteSpaceGlyph (src/quirks.rs)
+        match self.quirks.missing_white_space_glyph {
+            MissingWhiteSpaceGlyph::SpaceGlyph if ch.is_whitespace() => space.unwrap_or(0),
+            MissingWhiteSpaceGlyph::SpaceGlyph | MissingWhiteSpaceGlyph::MissingGlyph => 0,
         }
     }
 

@@ -15,6 +15,7 @@ use f_office_units::{Edges, Length};
 use super::bars::{BarSpans, stacked_line_values};
 use super::categories;
 use super::legend::{KeyFill, filled_key_item};
+use super::order::{self, LetterScript};
 use super::wrap::{WrapOutcome, WrapRules, wrap_text};
 use super::{
     Across, BarDirection, Clusters, LabelLines, ONE, ValueAxis, category_props, chart_props,
@@ -30,7 +31,8 @@ use crate::params::{
     CHART_DATA_LABEL_GAP, CHART_LABEL_KEY_GAP, CHART_LABEL_KEY_LEAD, CHART_LEGEND_KEY,
     CHART_LINE_DATA_LABEL_MARKER_MIN,
 };
-use crate::props::RunProps;
+use crate::props::{FontRef, RunProps, ThemeBidiScript};
+use crate::styles::Theme;
 
 impl Layout<'_> {
     /// The labels of the chart's value axis unless it is deleted and of the axis across
@@ -92,7 +94,7 @@ impl Layout<'_> {
         plot: Edges<Length>,
         lines: LabelLines,
     ) -> (Vec<Item>, bool) {
-        if chart.axis_forms.value_deleted {
+        if chart.axis_forms.value_labels.absent() {
             return (Vec::new(), true);
         }
         self.value_labels(chart, axis, plot, lines)
@@ -467,6 +469,26 @@ impl Layout<'_> {
         shaped.into_items(x, baseline, color)
     }
 
+    /// [`Self::chart_label`] for an upright category label below the plot area, which stands its
+    /// own top below the top of its row: a label of Arabic or Hebrew letters, whose top comes
+    /// from the faces that draw it ([`ChartText::heights`]), stands lower than `place` gives by
+    /// the amount by which that top passes `top`, the top of the category axis' face, or higher
+    /// where it falls short.
+    pub(super) fn category_label(
+        &mut self,
+        chart: &Columns,
+        (text, top): (&str, Length),
+        color: Rgb,
+        place: impl FnOnce(Length) -> Option<(Length, Length)>,
+    ) -> Option<Vec<Item>> {
+        let shaped = self.chart_text(&category_props(chart, chart.label_size), text)?;
+        let (x, baseline) = place(shaped.width())?;
+        let lower = shaped
+            .heights
+            .map_or(Length::ZERO, |heights| heights.top - top);
+        shaped.into_items(x, baseline + lower, color)
+    }
+
     /// The label of `value` in the label format `format` in the look `props`, placed by
     /// `place` from its width and drawn in `color`, or in the color that the format's section
     /// names ([`Self::written_text`]).
@@ -515,19 +537,88 @@ impl Layout<'_> {
         Some((text, written.color))
     }
 
-    /// A chart text in the look `props`: its glyphs step by their advances in their font face at
-    /// the size in the markup, not at the drawn size, grouped into contiguous runs by `(font,
-    /// size)`. A part of a ligature draws nothing and takes no room: its character follows the
-    /// character of the glyph before it in that glyph's text. `None` when the text has no glyphs.
+    /// A chart text in the look `props`, as [`Self::measured_text`] measures it. A text that
+    /// holds an Arabic or Hebrew letter stands in the chart text order ([`order::pieces`]): each
+    /// piece is measured alone, a piece from right to left with its brackets mirrored and its
+    /// glyphs in the reverse of its text's order, and a piece of complex script text in the
+    /// complex script face of its script ([`Self::complex_props`]). `None` when the text has
+    /// no glyphs.
     pub(super) fn chart_text(&mut self, props: &RunProps, text: &str) -> Option<ChartText> {
+        if !order::holds_right_to_left(text) {
+            return self.measured_text(props, text).map(|shaped| ChartText {
+                heights: None,
+                ..shaped
+            });
+        }
+        let mut out: Option<ChartText> = None;
+        for piece in order::pieces(text, props.lang.as_deref()) {
+            let Some(part) = text.get(piece.range.clone()) else {
+                continue;
+            };
+            let part: String = if piece.reversed {
+                part.chars().map(crate::text::mirror).collect()
+            } else {
+                part.to_owned()
+            };
+            let own;
+            let piece_props = match piece.complex {
+                Some(script) => {
+                    own = self.complex_props(props, script);
+                    &own
+                }
+                None => props,
+            };
+            let Some(mut shaped) = self.measured_text(piece_props, &part) else {
+                continue;
+            };
+            if piece.reversed {
+                shaped.reverse();
+            }
+            out = Some(match out {
+                Some(before) => before.joined(shaped),
+                None => shaped,
+            });
+        }
+        out
+    }
+
+    /// The look `props` of chart text for its complex script text of `script`: every
+    /// character in the complex script face ([`complex_face`]), at the run's size, bold and
+    /// italic.
+    fn complex_props(&self, props: &RunProps, script: LetterScript) -> RunProps {
+        let face = complex_face(
+            self.shaper.theme(),
+            props.font_cs.as_deref(),
+            props.lang.as_deref(),
+            script,
+        );
+        RunProps {
+            font_cs: Some(Box::new(FontRef::Name(face))),
+            complex: Some(true),
+            size_cs: props.size,
+            bold_cs: props.bold,
+            italic_cs: props.italic,
+            ..props.clone()
+        }
+    }
+
+    /// A chart text in the look `props` in the order of `text`: its glyphs step by their
+    /// advances in their font face at the size in the markup, not at the drawn size, with the
+    /// pair kerning of a kerned run at that size, grouped into contiguous runs by
+    /// `(font, size)`. A part of a ligature draws nothing and takes no room: its character
+    /// follows the character of the glyph before it in that glyph's text. `None` when the text
+    /// has no glyphs.
+    fn measured_text(&mut self, props: &RunProps, text: &str) -> Option<ChartText> {
         let mut measured = Vec::new();
         self.shaper.measure(props, text, &mut measured);
         if measured.is_empty() {
             return None;
         }
         let mut runs: Vec<ChartTextRun> = Vec::with_capacity(1);
+        let mut heights: Option<TextHeights> = None;
         for glyph in &measured {
             let face = *self.shaper.faces().get(glyph.face)?;
+            heights = Some(TextHeights::of(&face).joined(heights));
             let size = self.device.snap(face.size);
             if glyph.part
                 && let Some(run) = runs
@@ -543,7 +634,8 @@ impl Layout<'_> {
             let advance = face
                 .size
                 .checked_mul(i64::from(units))?
-                .div_toward_zero(per_em);
+                .div_toward_zero(per_em)
+                + glyph.kerning;
             if runs
                 .last()
                 .is_none_or(|r| (r.font, r.size) != (face.font, size))
@@ -563,6 +655,7 @@ impl Layout<'_> {
             runs,
             lead: Length::ZERO,
             trail: Length::ZERO,
+            heights,
         })
     }
 }
@@ -737,6 +830,11 @@ fn expand_rich_paragraph(
 /// height without emitting glyphs), paired with its optional format-section color.
 pub(super) type LabelLine = Option<(ChartText, Option<Rgb>)>;
 
+/// Where a line of an upright data label reaches across, from the left side of the label's line:
+/// from its left side to its right side, or `None` for an empty line
+/// ([`ShapedLabel::line_spans`]).
+pub(super) type LineSpan = Option<(Length, Length)>;
+
 /// A data label's text shaped into its lines, with the lines of its face, its color, its widest
 /// line, its legend key, and its quarter-turn orientation ([`Layout::shaped_label`]).
 pub(super) struct ShapedLabel<'a> {
@@ -760,6 +858,27 @@ impl ShapedLabel<'_> {
     /// The width of the label's line: its key's and its widest line's.
     pub(super) fn width(&self) -> Length {
         self.key.width() + self.max_width
+    }
+
+    /// Where each line of the upright label reaches across, from the left side of the label's
+    /// line ([`Self::width`]): from its text's left side to its right side, as
+    /// [`Self::push`] centers it, the first line from the key's left side when the label has a
+    /// key; `None` for an empty line.
+    pub(super) fn line_spans(&self) -> Vec<LineSpan> {
+        let key = self.key.width();
+        (0..)
+            .zip(&self.shaped)
+            .map(|(idx, slot)| {
+                let (text, _) = slot.as_ref()?;
+                let left = key + (self.max_width - text.width()).div_toward_zero(2);
+                let start = if idx == 0 && key > Length::ZERO {
+                    Length::ZERO
+                } else {
+                    left
+                };
+                Some((start, left + text.width()))
+            })
+            .collect()
     }
 
     /// Appends the key and the lines of the label, painted against `theme`, placed at `place`.
@@ -1282,6 +1401,45 @@ pub(super) struct ChartTextRun {
     pub(super) advances: Vec<Length>,
 }
 
+/// The top and the descent of a line of chart text that takes them from the faces that draw
+/// its glyphs: the largest line top ([`crate::text::Face::line_top`]) and the largest win
+/// descent of those faces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TextHeights {
+    /// The part of the line above the baseline.
+    pub(super) top: Length,
+    /// The part of the line below the baseline.
+    pub(super) descent: Length,
+}
+
+impl TextHeights {
+    /// The heights of one face at its size.
+    fn of(face: &crate::text::Face) -> Self {
+        Self {
+            top: face.line_top(),
+            descent: face.win_descent(),
+        }
+    }
+
+    /// The larger top and the larger descent of these heights and `other`.
+    fn joined(self, other: Option<Self>) -> Self {
+        other.map_or(self, |other| Self {
+            top: self.top.max(other.top),
+            descent: self.descent.max(other.descent),
+        })
+    }
+
+    /// The line of these heights with the line `lines` of the run's face: the larger of the two
+    /// tops and the larger of the two descents, as a top and a line.
+    pub(super) fn with_lines(self, (top, line): (Length, Length)) -> (Length, Length) {
+        let joined = self.joined(Some(Self {
+            top,
+            descent: line - top,
+        }));
+        (joined.top, joined.top + joined.descent)
+    }
+}
+
 /// A chart text shaped in one or more font faces ([`Layout::chart_text`]).
 pub(super) struct ChartText {
     /// Contiguous face runs in visual order (one run for single-face text).
@@ -1291,6 +1449,9 @@ pub(super) struct ChartText {
     /// The blank after the last glyph: the blanks of a label format after its text, which a
     /// value label's room counts and a data label's width does not.
     pub(super) trail: Length,
+    /// The heights of a text that holds Arabic or Hebrew letters, from the faces that draw it,
+    /// or `None` for a text on the lines of its run's face.
+    pub(super) heights: Option<TextHeights>,
 }
 
 impl ChartText {
@@ -1333,6 +1494,16 @@ impl ChartText {
             .collect()
     }
 
+    /// The text with its runs, and the glyphs of each run, in the reverse order: a piece of text
+    /// from right to left, measured in the order of its text, as it is drawn.
+    fn reverse(&mut self) {
+        self.runs.reverse();
+        for run in &mut self.runs {
+            run.glyphs.reverse();
+            run.advances.reverse();
+        }
+    }
+
     /// The text with a blank `width` wide after its last glyph.
     fn with_blank_after(mut self, width: Length) -> Self {
         match self.runs.last_mut().and_then(|run| run.advances.last_mut()) {
@@ -1345,7 +1516,12 @@ impl ChartText {
     /// The text followed by `next`, with `next`'s blank before it, merging adjacent runs that
     /// share the same font and size.
     fn joined(self, next: Self) -> Self {
+        let heights = match (self.heights, next.heights) {
+            (Some(one), other) => Some(one.joined(other)),
+            (None, other) => other,
+        };
         let mut joined = self.with_blank_after(next.lead);
+        joined.heights = heights;
         for run in next.runs {
             if let Some(last) = joined
                 .runs
@@ -1407,6 +1583,45 @@ impl ChartText {
         self.push_items(x, baseline, color, &mut items)?;
         Some(items)
     }
+}
+
+/// The face that Word draws the complex script text of a chart in when no face is found for it:
+/// the face of the titles whose run names a language written from left to right.
+const CHART_MISSING_COMPLEX: &str = "Arial";
+
+/// The complex script face of a piece of chart text of `script` whose properties name `named`
+/// for complex script text (`a:cs`) and whose run names the language `lang`, if any. A named
+/// family is that family. The theme's complex script face (`+mn-cs` or `+mj-cs`), or no name,
+/// stands for the theme's face for the script of the run's language, or of the letters when
+/// the run names no language, by the theme's rules for complex script faces; a language
+/// written from left to right, or a script for which the theme has no face, gives
+/// [`CHART_MISSING_COMPLEX`].
+pub(super) fn complex_face(
+    theme: &Theme,
+    named: Option<&FontRef>,
+    lang: Option<&str>,
+    script: LetterScript,
+) -> String {
+    let slot = match named {
+        Some(FontRef::Name(name)) => return name.clone(),
+        Some(slot @ (FontRef::MinorBidi | FontRef::MajorBidi)) => slot,
+        Some(other) => {
+            return theme
+                .family(other)
+                .unwrap_or(CHART_MISSING_COMPLEX)
+                .to_owned();
+        }
+        None => &FontRef::MinorBidi,
+    };
+    let script = lang
+        .and_then(ThemeBidiScript::of)
+        .or_else(|| script.theme_script());
+    match script {
+        Some(complex @ ThemeBidiScript::Complex(..)) => theme.bidi_family(slot, Some(complex)),
+        _ => None,
+    }
+    .unwrap_or(CHART_MISSING_COMPLEX)
+    .to_owned()
 }
 
 /// The run properties of the data labels `labels`: their font at their size, bold and italic as

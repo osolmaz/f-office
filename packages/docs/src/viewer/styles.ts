@@ -226,6 +226,8 @@ nav button[aria-current="true"] {
 .reading .link:focus-visible span { outline: 2px solid var(--f-office-viewer-accent); outline-offset: 1px; }
 .marks { position: absolute; inset: 0; z-index: 1; pointer-events: none; mix-blend-mode: multiply; }
 .mark { position: absolute; }
+.empty-document { position: absolute; z-index: 1; box-sizing: border-box; padding: calc(72 * var(--f-office-pt, 1px)); pointer-events: none; color: #80868b; font: calc(11 * var(--f-office-pt, 1px)) / 1.5 system-ui, sans-serif; }
+.empty-document[hidden] { display: none; }
 .mark.selection { background: var(--f-office-viewer-selection); }
 .mark.match { background: var(--f-office-viewer-match); }
 .mark.match.current { background: var(--f-office-viewer-current-match); }

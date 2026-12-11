@@ -42,7 +42,6 @@ mod mcp;
 mod new;
 mod next;
 mod output;
-#[cfg(feature = "mcp")]
 mod pages;
 mod paths;
 mod read;
@@ -51,14 +50,22 @@ mod report;
 #[cfg(feature = "serve")]
 mod serve;
 mod skill;
+mod store;
+mod tool_host;
+mod tools;
 mod update;
 
 pub use check::FILE_HAS_ERRORS;
 pub use diff::PAGES_DIFFER;
 pub use failure::ErrorKind;
+pub use http::{HttpRequest, HttpResponse};
 #[cfg(feature = "development")]
 pub use mcp::surface as mcp_surface;
 pub use output::Format;
+pub use tool_host::{
+    ToolBlock, ToolCall, ToolCallError, ToolExchange, ToolFile, ToolFiles, ToolLayout, ToolNeeds,
+    ToolResult, call_tool, tool_needs,
+};
 
 /// What `foffice` reads of the environment of its process: whether an agent runs it, and the
 /// font folders of the system.

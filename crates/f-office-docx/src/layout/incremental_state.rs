@@ -290,6 +290,8 @@ impl<'a> Layout<'a> {
             endnote: state.endnote,
             endnote_notice: state.endnote_notice,
             last_line_text_end: state.last_line_text_end,
+            // A paragraph's first line starts its fit room again, and its last line takes it.
+            paragraph_fit_room: (0, Length::ZERO),
             comment_markup: CommentMarkup::from_state(&context.comments, state.comment_markup),
             page: state.page,
             story_notes: state.story_notes,

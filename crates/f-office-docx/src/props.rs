@@ -18,7 +18,8 @@ pub(crate) use border::{
     read_table_border,
 };
 pub(crate) use color::{
-    CellShading, parse_color, read_cell_shading, read_page_color, read_shading,
+    CellShading, Highlight, HighlightColor, parse_color, read_cell_shading, read_page_color,
+    read_shading,
 };
 pub use color::{Color, WHITE};
 pub use frame::{FrameMark, FramePr, FrameWrap};

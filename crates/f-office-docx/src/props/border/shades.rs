@@ -63,6 +63,20 @@ pub(super) fn relief_shades(color: Color) -> [Rgb; 3] {
     [rgb(at(light)), rgb(mean), rgb(at(dark))]
 }
 
+/// The red, green and blue channels of the light and the dark shade of a line of the style
+/// `inset` or `outset` in the color `color`: the color itself and the color with each channel
+/// divided by `DEPTH_DARK_PARTS`, rounded down, or for the automatic color the two grays of
+/// `DEPTH_AUTO_SHADES`.
+pub(super) fn depth_shades(color: Color) -> [[u8; 3]; 2] {
+    match color {
+        Color::Auto => params::DEPTH_AUTO_SHADES,
+        Color::Rgb(channels) => [
+            channels,
+            channels.map(|channel| channel / params::DEPTH_DARK_PARTS),
+        ],
+    }
+}
+
 /// `numerator / denominator` to the nearest whole number, a half rounded up, for a numerator of
 /// at least zero and a denominator above zero.
 fn nearest(numerator: i64, denominator: i64) -> i64 {

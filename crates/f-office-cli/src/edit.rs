@@ -12,13 +12,13 @@ use f_office::edit::{
     self, At, EditError, EditFault, ExpectedBlocks, ListContext, Operation, PatchFault,
     TrackChanges,
 };
-use f_office::{Document, TextBlock, Warned, Warning, Warnings};
+use f_office::{Document, MarkupMode, TextBlock, Warned, Warning, Warnings};
 use serde::Serialize;
 
 use crate::Done;
 use crate::args::{EditArgs, PageRange};
 use crate::context::Context;
-use crate::document;
+use crate::document::{self, Opened};
 use crate::failure::{Choice, ErrorKind, Failure};
 use crate::files::{check_new, write_new};
 use crate::next::Next;
@@ -105,6 +105,19 @@ pub(crate) struct EditReply {
     pub(crate) written: bool,
     /// The number of edits.
     pub(crate) edits: usize,
+    /// The pages before and after the edits, which only the layout gives: none when the host
+    /// has no fonts.
+    #[serde(flatten)]
+    pub(crate) pages: Option<EditPages>,
+    /// Number of cached fields (`=` formulas and `SEQ`) updated when `--refresh-fields` was set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) refreshed_fields: Option<usize>,
+}
+
+/// The pages of `edit`'s file before and after the edits.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub(crate) struct EditPages {
     /// The page count before the edits, 0 when the file before did not open.
     pub(crate) pages_before: usize,
     /// The page count after the edits.
@@ -115,9 +128,6 @@ pub(crate) struct EditReply {
     pub(crate) added: Vec<usize>,
     /// The pages, from 1, that the edits removed.
     pub(crate) removed: Vec<usize>,
-    /// Number of cached fields (`=` formulas and `SEQ`) updated when `--refresh-fields` was set.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) refreshed_fields: Option<usize>,
 }
 
 /// Runs `foffice edit`.
@@ -153,12 +163,17 @@ pub(crate) fn execute(
         request.out.as_deref()
     };
     check_paths(request, context, target)?;
-    let bytes = document::read(&request.file)?;
+    let bytes = document::read(&request.file, context)?;
     let limits = context.limits;
     let parsed = parse_list(request, context)?;
     let layered = context.layered()?;
-    let fonts = context.fonts(notes)?;
-    let before = document::lay_out(&bytes, fonts, layered);
+    let fonts = if request.refresh_fields {
+        // The fields take their values from the layout.
+        Some(context.fonts(notes)?)
+    } else {
+        context.layout_fonts(notes)?
+    };
+    let before = document::opened_bytes(&bytes, fonts, (layered, context), MarkupMode::NoMarkup);
     let blocks = blocks_before(&before, &parsed.operations)?;
     let word = layered.configuration.target.unwrap_or_default();
     let mut edit_options = edit::EditOptions::with_limits(limits);
@@ -168,7 +183,7 @@ pub(crate) fn execute(
     let mut final_docx = edited.value.docx;
     let mut expected = edited.value.expected;
     let mut edit_warnings = edited.warnings;
-    let refreshed_fields = if request.refresh_fields {
+    let refreshed_fields = if let (true, Some(fonts)) = (request.refresh_fields, fonts) {
         let mut refresh_opts = f_office::Options::default();
         refresh_opts.configuration = layered.configuration.clone();
         refresh_opts.limits = limits.package;
@@ -187,7 +202,7 @@ pub(crate) fn execute(
         None
     };
     let before = before.ok();
-    let after = document::lay_out(&final_docx, fonts, layered).map_err(|error| {
+    let after = document::opened_bytes(&final_docx, fonts, (layered, context), MarkupMode::NoMarkup).map_err(|error| {
         Failure::new(
             ErrorKind::EditNotMade,
             format!(
@@ -197,29 +212,40 @@ pub(crate) fn execute(
         )
     })?;
     check_blocks(expected.as_ref(), after.value.text_blocks())?;
-    let old_pages = before
-        .as_ref()
-        .map_or(&[][..], |opened| opened.value.pages());
-    let changes = PageChanges::between(old_pages, after.value.pages());
+    // A file before that did not open has no pages.
+    let old_pages = (before.as_ref())
+        .map_or(Some(&[][..]), |opened| opened.value.pages())
+        .unwrap_or_default();
+    let (pages, span) = match after.value.pages() {
+        Some(new_pages) => {
+            let changes = PageChanges::between(old_pages, new_pages);
+            let span = changes.span();
+            let pages = EditPages {
+                pages_before: old_pages.len(),
+                pages_after: new_pages.len(),
+                changed: changes.changed,
+                added: changes.added,
+                removed: changes.removed,
+            };
+            (Some(pages), span)
+        }
+        None => (None, None),
+    };
     let old_warnings = before.as_ref().map(|opened| &opened.warnings);
     notes.warnings(&new_warnings(&edit_warnings, &after.warnings, old_warnings));
-    let replaces_file = target.is_some_and(|path| same_file(&request.file, path));
+    let replaces_file = target.is_some_and(|path| context.files().same_file(&request.file, path));
     if let Some(path) = target {
         stop_if_cancelled(notes)?;
-        write_new(path, &final_docx, Choice::Out)?;
+        write_new(context.files(), path, &final_docx, Choice::Out)?;
     }
     let before_kept = before.is_some() && !replaces_file;
-    let next = Some(next(request, target, before_kept, &changes));
+    let next = Some(next(request, target, before_kept, span));
     Ok(Done {
         reply: EditReply {
             file: target.map(Path::to_path_buf),
             written: target.is_some(),
             edits: parsed.operations.len(),
-            pages_before: old_pages.len(),
-            pages_after: after.value.pages().len(),
-            changed: changes.changed,
-            added: changes.added,
-            removed: changes.removed,
+            pages,
             refreshed_fields,
         },
         next,
@@ -264,19 +290,10 @@ fn resolve_track_changes(
     }))
 }
 
-/// Whether the paths `file` and `out` name the same file that exists, so that writing `out`
-/// replaces `file`.
-fn same_file(file: &Path, out: &Path) -> bool {
-    match (std::fs::canonicalize(file), std::fs::canonicalize(out)) {
-        (Ok(file), Ok(out)) => file == out,
-        _ => false,
-    }
-}
-
 /// The text blocks of the file before the operations, which their addresses name: none when no
 /// operation names a block by its address and the file does not open.
 fn blocks_before<'d>(
-    before: &'d Result<Warned<Document>, f_office::Error>,
+    before: &'d Result<Warned<Opened>, f_office::Error>,
     operations: &[Operation],
 ) -> Result<&'d [TextBlock], Failure> {
     match before {
@@ -341,7 +358,7 @@ pub(crate) fn failure_of_edit(file: &Path, error: &EditError) -> Failure {
 
 /// The bytes of the edit list `path`, or of stdin for `-`: at most one byte more than `limit`,
 /// so that the list's reader refuses a larger list without reading all of it.
-fn read_list(path: &Path, limit: usize) -> Result<Vec<u8>, Failure> {
+fn read_list(path: &Path, limit: usize, context: &Context) -> Result<Vec<u8>, Failure> {
     let unreadable = |error: std::io::Error| {
         Failure::new(
             ErrorKind::InputUnreadable,
@@ -351,14 +368,13 @@ fn read_list(path: &Path, limit: usize) -> Result<Vec<u8>, Failure> {
     if path.as_os_str() == STDIN {
         read_capped(std::io::stdin().lock(), limit).map_err(unreadable)
     } else {
-        std::fs::File::open(path)
-            .and_then(|file| read_capped(file, limit))
-            .map_err(unreadable)
+        let limit_bytes = u64::try_from(limit).unwrap_or(u64::MAX);
+        (context.files().read_capped(path, limit_bytes)).map_err(unreadable)
     }
 }
 
-/// The bytes of `reader`: at most one byte more than `limit`, so that the reader of what it
-/// holds refuses a larger input without reading all of it.
+/// The bytes of `reader`, the standard input: at most one byte more than `limit`, so that the
+/// reader of what it holds refuses a larger input without reading all of it.
 fn read_capped(reader: impl std::io::Read, limit: usize) -> std::io::Result<Vec<u8>> {
     let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
@@ -390,7 +406,14 @@ fn print(reply: &EditReply, out: &mut Out<'_>) {
             .collect::<Vec<String>>()
             .join(",")
     };
-    let (before, after) = (reply.pages_before, reply.pages_after);
+    let count = |pages: Option<usize>| pages.map_or_else(String::new, |n| n.to_string());
+    let (before, after) = (
+        count(reply.pages.as_ref().map(|pages| pages.pages_before)),
+        count(reply.pages.as_ref().map(|pages| pages.pages_after)),
+    );
+    let lists =
+        |pages: &EditPages| [&pages.changed, &pages.added, &pages.removed].map(|pages| list(pages));
+    let [changed, added, removed] = reply.pages.as_ref().map_or_else(Default::default, lists);
     match out.format {
         Format::Json => out.reply(reply),
         Format::Quiet => {
@@ -405,12 +428,9 @@ fn print(reply: &EditReply, out: &mut Out<'_>) {
                 .as_deref()
                 .map_or_else(Default::default, Path::to_string_lossy);
             out.data(format_args!(
-                "{}\t{}\t{before}\t{after}\t{}\t{}\t{}",
+                "{}\t{}\t{before}\t{after}\t{changed}\t{added}\t{removed}",
                 escaped(&file),
                 reply.edits,
-                list(&reply.changed),
-                list(&reply.added),
-                list(&reply.removed)
             ));
         }
         Format::Human => {
@@ -428,14 +448,16 @@ fn print(reply: &EditReply, out: &mut Out<'_>) {
                     reply.edits
                 )),
             }
-            out.data(p.dim(format_args!("pages: {before} before, {after} after")));
-            for (pages, label) in [
-                (&reply.changed, p.warning("changed pages:")),
-                (&reply.added, p.success("added pages:")),
-                (&reply.removed, p.error("removed pages:")),
+            if reply.pages.is_some() {
+                out.data(p.dim(format_args!("pages: {before} before, {after} after")));
+            }
+            for (numbers, label) in [
+                (changed, p.warning("changed pages:")),
+                (added, p.success("added pages:")),
+                (removed, p.error("removed pages:")),
             ] {
-                if !pages.is_empty() {
-                    out.data(format_args!("{label} {}", list(pages)));
+                if !numbers.is_empty() {
+                    out.data(format_args!("{label} {numbers}"));
                 }
             }
         }
@@ -449,17 +471,17 @@ fn check_paths(
     context: &Context,
     target: Option<&Path>,
 ) -> Result<(), Failure> {
-    context.check_allowed(&request.file)?;
+    context.files().check_allowed(&request.file)?;
     if let ListInput::File(path) = &request.list
         && path.as_os_str() != STDIN
     {
-        context.check_allowed(path)?;
+        context.files().check_allowed(path)?;
     }
     if let Some(path) = target {
-        context.check_allowed(path)?;
+        context.files().check_allowed(path)?;
     }
     if let Some(path) = target {
-        check_new(path, request.overwrite, Choice::Out)?;
+        check_new(context.files(), path, request.overwrite, Choice::Out)?;
     }
     Ok(())
 }
@@ -469,18 +491,18 @@ fn check_paths(
 fn parse_list(request: &EditRequest, context: &Context) -> Result<edit::ParsedList, Failure> {
     let limits = context.limits;
     let list = match &request.list {
-        ListInput::File(path) => read_list(path, limits.max_list_bytes)?,
+        ListInput::File(path) => read_list(path, limits.max_list_bytes, context)?,
         ListInput::Json(bytes) => bytes.clone(),
     };
     let refused = RefCell::new(None);
     let read_file = |path: &str| {
-        if let Err(failure) = context.check_allowed(Path::new(path)) {
+        if let Err(failure) = context.files().check_allowed(Path::new(path)) {
             let message = failure.to_string();
             refused.replace(Some(failure));
             return Err(message);
         }
-        std::fs::File::open(path)
-            .and_then(|file| read_capped(file, limits.max_file_bytes))
+        let limit_bytes = u64::try_from(limits.max_file_bytes).unwrap_or(u64::MAX);
+        (context.files().read_capped(Path::new(path), limit_bytes))
             .map_err(|error| format!("{path} cannot be read: {error}: check the path"))
     };
     let list_context = ListContext {
@@ -501,12 +523,13 @@ fn parse_list(request: &EditRequest, context: &Context) -> Result<edit::ParsedLi
 
 /// The next step: the changed regions of the changed and added pages of the written file, or
 /// their page images when the file before did not open or the written file replaced it, or the
-/// same edit without the dry run.
+/// same edit without the dry run. `span` is the first and the last of the changed and added
+/// pages; without it, as a host without fonts gives none, the next step reads the written file.
 fn next(
     request: &EditRequest,
     written: Option<&Path>,
     before_kept: bool,
-    changes: &PageChanges,
+    span: Option<(usize, usize)>,
 ) -> Next {
     let Some(written) = written else {
         return Next::Edit {
@@ -519,10 +542,7 @@ fn next(
         };
     };
     let written = written.to_path_buf();
-    match changes
-        .span()
-        .and_then(|(first, last)| PageRange::new(first, last))
-    {
+    match span.and_then(|(first, last)| PageRange::new(first, last)) {
         Some(pages) if before_kept => Next::Diff {
             before: request.file.clone(),
             after: written,

@@ -16,30 +16,35 @@ use f_office_paint::{
     FillRule, Image, ImageColor, ImageFormat, ImageItem, InkConversion, Item, Opacity, PathCommand,
     Point, stroke,
 };
+use f_office_units::binary::Binary64;
 use f_office_units::scale::{DEGREE, DRAWING_WHOLE, FULL_TURN, PERCENT, QUARTER_TURN, THOUSANDTHS};
 use f_office_units::{Edges, Length, div_round_i128};
 
 use super::bars::{SHARE_EXPONENT, SHARE_SCALE};
+use super::best_fit::{FitText, best_fit, on_frame_pixels};
 use super::labels::{
-    LabelPoint, apply_point_layout, category_name_at, label_box_size, resolve_point_label,
-    turned_box_origin, turned_box_top_left, written_plain_text,
+    LabelPoint, LineSpan, apply_point_layout, category_name_at, label_box_size,
+    resolve_point_label, turned_box_origin, turned_box_top_left, written_plain_text,
 };
 use super::legend::KeyFill;
 use super::{
     DrawnParts, LabelLines, UnitParts, decimal_top_power, layout_edges, path, scale_decimal_to,
 };
 use crate::chart::{
-    Columns, DataLabelPosition, DataLabelTurn, Decimal, LabelFormat, LegendPlace, PercentMode,
-    PieExplosion, PieLabelPlace, PieView, PlotPlace, PointLabelLayout, Series, SeriesFill,
-    SeriesLabels, SliceFill, SliceOutline, Title,
+    Columns, DataLabelPosition, DataLabelTurn, Decimal, LabelFormat, LeaderLines, LegendPlace,
+    PercentMode, PieExplosion, PieLabelPlace, PieView, PlotPlace, PointLabelLayout, Series,
+    SeriesFill, SeriesLabels, SliceFill, SliceOutline, Title,
 };
+use crate::configuration::NumberSeparators;
 use crate::layout::Layout;
 use crate::layout::decisions::{self, SliceStroke};
 use crate::params::{
-    CHART_LINES_UNTITLED_TOP, CHART_PIE_3D_MARGIN, CHART_PIE_3D_PIXELS_PER_INCH,
-    CHART_PIE_3D_THICKNESS, CHART_PIE_INNER_END_GAP, CHART_PIE_OUTER_END_ACROSS,
-    CHART_PIE_OUTER_END_DOWN, CHART_PIE_OUTER_END_SLIDE, CHART_PIE_OUTER_END_WIDTH,
-    CHART_PIE_OUTSIDE_LABEL_SHARE, CHART_PLOT_RIGHT, CHART_TITLE_TOP,
+    CHART_LEADER_BEND, CHART_LEADER_COLOR, CHART_LEADER_LEAST_GAPS, CHART_LEADER_SIDE_GAP,
+    CHART_LEADER_WIDTH, CHART_LINES_UNTITLED_TOP, CHART_PIE_3D_MARGIN,
+    CHART_PIE_3D_PIXELS_PER_INCH, CHART_PIE_3D_THICKNESS, CHART_PIE_INNER_END_GAP,
+    CHART_PIE_OUTER_END_ACROSS, CHART_PIE_OUTER_END_DOWN, CHART_PIE_OUTER_END_SLIDE,
+    CHART_PIE_OUTER_END_WIDTH, CHART_PIE_OUTSIDE_LABEL_SHARE, CHART_PLOT_RIGHT, CHART_TITLE_TOP,
+    MAX_CHART_LINE_DASHES,
 };
 use crate::props::RunProps;
 
@@ -59,7 +64,9 @@ impl Layout<'_> {
     /// data labels at `place` and its slice pull-outs `explosion`, and the text it draws, or
     /// `None` when it has no room, an unsupported manual layout mode, or a value below 0, whose
     /// slice these rules do not place. Automatic layouts shrink the pie when `place.outside()`;
-    /// manual layouts keep the full box (`PlotPlace::Manual`) for 2-D and 3-D pies alike.
+    /// manual layouts keep the full box (`PlotPlace::Manual`) for 2-D and 3-D pies alike. A 2-D
+    /// pie joins each label that a manual layout moves to its slice with a leader line of
+    /// `leaders` where [`leader_points`] draws one.
     pub(super) fn pie(
         &mut self,
         chart: &Columns,
@@ -69,7 +76,7 @@ impl Layout<'_> {
             SliceLooks<'_>,
             PieLabelPlace,
         ),
-        explosion: &PieExplosion,
+        (explosion, leaders): (&PieExplosion, Option<&LeaderLines>),
         frame: Edges<Length>,
     ) -> Option<(Vec<Item>, DrawnParts)> {
         let (plot, legend_plot) = self.pie_plot(chart, frame)?;
@@ -98,8 +105,10 @@ impl Layout<'_> {
                     PieSlices::of(&angles, &explosion.slices, PieLabelFills::Slices(fills)),
                     frame,
                 ),
-                PieLabelPlace::BestFit,
-                |bisector, pull, size, eff| picture.label_box_center(eff, bisector, pull, size),
+                (PieLabelPlace::BestFit, None),
+                |(bisector, _), pull, room, eff| {
+                    picture.label_box_center(eff, bisector, pull, room.size)
+                },
             )
         } else {
             let (center, base_radius) = circle_of(plot, shrinks)?;
@@ -118,10 +127,20 @@ impl Layout<'_> {
                     PieSlices::of(&angles, &explosion.slices, PieLabelFills::Slices(fills)),
                     frame,
                 ),
-                PieLabelPlace::BestFit,
-                |bisector, pull, size, eff| {
+                (
+                    PieLabelPlace::BestFit,
+                    leaders.map(|lines| PieLeaders {
+                        lines,
+                        circle: (center, radius),
+                    }),
+                ),
+                |(bisector, swing), pull, room, eff| {
                     let apex = slice_center(center, radius, bisector, pull)?;
-                    box_center(eff, (apex, radius), bisector, size)
+                    if eff == PieLabelPlace::BestFit {
+                        let text = best_fit((apex, radius), (bisector, swing), &room.text)?;
+                        return room.best_fit_center(text, frame);
+                    }
+                    box_center(eff, (apex, radius), bisector, room.size)
                 },
             )
         };
@@ -192,8 +211,8 @@ impl Layout<'_> {
                     PieSlices::of(&angles, &zeros, PieLabelFills::Colors(fills)),
                     frame,
                 ),
-                PieLabelPlace::Center,
-                |bisector, _, _, _| Some(circle_arc(center, r_mid, [bisector, 0])?.0),
+                (PieLabelPlace::Center, None),
+                |(bisector, _), _, _, _| Some(circle_arc(center, r_mid, [bisector, 0])?.0),
             );
             if let Some(drawn) = drawn {
                 items.extend(drawn);
@@ -265,20 +284,24 @@ impl Layout<'_> {
     /// they are hidden; else each label's text, at the labels' size and font in a text box with
     /// their insets and the face's single line, after the legend key in its slice's fill where
     /// the label shows it ([`Layout::shaped_label`]), stands with the box's center where
-    /// `box_center` puts it for its slice's bisector, pull-out, box size, and effective radial
-    /// place, and its baseline the single line's ascent below the box's top inset. A point whose
+    /// `box_center` puts it for its slice's bisector and swing, pull-out, room ([`LabelRoom`]) and
+    /// effective radial place, and its baseline the single line's ascent below the box's top
+    /// inset. A point whose
     /// effective place is [`PieLabelPlace::BestFit`] and that carries a manual layout
     /// (`PointLabelLayout::Offset` or `PointLabelLayout::Edge`) anchors at
     /// [`PieLabelPlace::OuterEnd`] before applying the manual layout and clamping the text box
-    /// inside `frame`; an unmoved `BestFit` point returns `None`. Zero-swing slices (`0`) place
-    /// their label at `start` when shown and are skipped cleanly when deleted.
+    /// inside `frame`; an unmoved `BestFit` point stands where `box_center` puts it at the best
+    /// fit, which is `None` where its rules give no place. Zero-swing slices (`0`) place
+    /// their label at `start` when shown and are skipped cleanly when deleted. With `leaders`,
+    /// an upright label that a manual layout moves gets the leader line of [`leader_points`]
+    /// from its slice's arc, before its text.
     fn pie_labels(
         &mut self,
         chart: &Columns,
         series: &Series,
         (slices, frame): (PieSlices<'_>, Edges<Length>),
-        default_place: PieLabelPlace,
-        box_center: impl Fn(i64, u32, (Length, Length), PieLabelPlace) -> Option<Point>,
+        (default_place, leaders): (PieLabelPlace, Option<PieLeaders<'_>>),
+        box_center: impl Fn((i64, i64), u32, &LabelRoom, PieLabelPlace) -> Option<Point>,
     ) -> Option<Vec<Item>> {
         let series_labels = match &series.labels {
             SeriesLabels::Hidden => return Some(Vec::new()),
@@ -329,8 +352,9 @@ impl Layout<'_> {
                 self.shaped_label((labels, &point), (frame.right - frame.left, key_fill))?;
             let lines = label.lines;
             let width = label.width();
-            let (room, height) =
-                label_box_size((width, label.line_count), (insets, lines), labels.turn)?;
+            let spans = label.line_spans();
+            let label_room = LabelRoom::of((width, &spans), (insets, lines), labels.turn)?;
+            let (room, height) = label_room.size;
             let eff = pie_place_of(labels.position).unwrap_or(series_place);
             let moved_best_fit =
                 eff == PieLabelPlace::BestFit && layout != PointLabelLayout::Automatic;
@@ -339,7 +363,7 @@ impl Layout<'_> {
             } else {
                 eff
             };
-            let middle = box_center(start + swing / 2, pull, (room, height), anchor)?;
+            let middle = box_center((start + swing / 2, swing), pull, &label_room, anchor)?;
             let auto_place = turned_box_origin(
                 (
                     middle.x - room.div_toward_zero(2),
@@ -367,10 +391,284 @@ impl Layout<'_> {
             } else {
                 placed
             };
+            items.extend(self.label_leader(
+                leaders,
+                (&layout, labels.turn),
+                (start + swing / 2, pull),
+                (place, width),
+                (lines, &spans, insets),
+            ));
             label.push(&mut items, place, &self.shaper.theme().shapes)?;
         }
         Some(items)
     }
+
+    /// The items of the leader line of a label of a pie whose labels show `leaders`, when its
+    /// layout `layout` moves it and its text is not turned (`turn`): the line from the slice
+    /// whose bisector lies at `bisector` and that is pulled out by `pull` percent to the label's
+    /// text, whose first baseline starts at `place` and that is `width` wide, on lines of
+    /// `lines` that reach across as `spans` says, in a text box with `insets`
+    /// ([`PieLeaders::points`]); none otherwise, or when a length overflows.
+    fn label_leader(
+        &self,
+        leaders: Option<PieLeaders<'_>>,
+        (layout, turn): (&PointLabelLayout, DataLabelTurn),
+        slice: (i64, u32),
+        (place, width): ((Length, Length), Length),
+        (lines, spans, insets): (LabelLines, &[LineSpan], Edges<Length>),
+    ) -> Vec<Item> {
+        let moved = *layout != PointLabelLayout::Automatic && turn == DataLabelTurn::None;
+        let label = LeaderLabel {
+            place,
+            width,
+            lines,
+            spans,
+            insets,
+        };
+        leaders
+            .filter(|_| moved)
+            .and_then(|leaders| {
+                let points = leaders.points(slice, label)?;
+                self.leader_items(leaders.lines, &points)
+            })
+            .unwrap_or_default()
+    }
+
+    /// The items of a leader line through `points` in the look of `lines`: the line of their
+    /// properties, or [`CHART_LEADER_WIDTH`] in [`CHART_LEADER_COLOR`] when they write none,
+    /// with flat ends and round bends, in their preset dash; none for a line without a fill.
+    fn leader_items(&self, lines: &LeaderLines, points: &[Point]) -> Option<Vec<Item>> {
+        let (color, width) = match &lines.look {
+            None => (CHART_LEADER_COLOR, CHART_LEADER_WIDTH),
+            Some(look) => {
+                let Some((rgb, alpha, width)) = look.line(&self.shaper.theme().shapes) else {
+                    return Some(Vec::new());
+                };
+                (on_white(rgb, alpha), width)
+            }
+        };
+        let half = width.div_toward_zero(2);
+        let commands = match lines.dash {
+            None => stroke::flat_line(points, half),
+            Some(dash) => {
+                let pattern = dash
+                    .pattern()
+                    .iter()
+                    .map(|&widths| width.checked_mul(widths))
+                    .collect::<Option<Vec<_>>>()?;
+                stroke::dashes(
+                    points,
+                    half,
+                    &pattern,
+                    stroke::StrokeCap::Flat,
+                    MAX_CHART_LINE_DASHES,
+                )?
+            }
+        };
+        Some(vec![path(commands, color)])
+    }
+}
+
+/// The leader lines of a 2-D pie's moved data labels: their look, and the pie's circle, whose
+/// center each pulled-out slice moves along its bisector.
+#[derive(Clone, Copy)]
+struct PieLeaders<'a> {
+    lines: &'a LeaderLines,
+    circle: (Point, Length),
+}
+
+/// The text of a moved data label that a leader line joins to its slice.
+#[derive(Clone, Copy)]
+struct LeaderLabel<'a> {
+    /// Where the text's first baseline starts.
+    place: (Length, Length),
+    /// The text's width.
+    width: Length,
+    /// The lengths of the labels' lines.
+    lines: LabelLines,
+    /// Where each of the text's lines reaches across from `place`
+    /// ([`super::labels::ShapedLabel::line_spans`]).
+    spans: &'a [LineSpan],
+    /// The insets of the label's text box.
+    insets: Edges<Length>,
+}
+
+impl PieLeaders<'_> {
+    /// The points of the leader line ([`leader_points`]) from the slice whose bisector lies at
+    /// `bisector` and that is pulled out by `pull` percent to the text of `label`; `None` when
+    /// the target draws no line.
+    fn points(self, (bisector, pull): (i64, u32), label: LeaderLabel<'_>) -> Option<Vec<Point>> {
+        let LeaderLabel {
+            place,
+            width,
+            lines,
+            spans,
+            insets,
+        } = label;
+        let (center, radius) = self.circle;
+        let circle = (slice_center(center, radius, bisector, pull)?, radius);
+        let top = place.1 - lines.single_top;
+        let count = i64::try_from(spans.len()).ok()?;
+        let text = Edges {
+            left: place.0,
+            top,
+            right: place.0 + width,
+            bottom: top + lines.single_line.checked_mul(count)?,
+        };
+        let text_box = Edges {
+            left: text.left - insets.left,
+            top: text.top - insets.top,
+            right: text.right + insets.right,
+            bottom: text.bottom + insets.bottom,
+        };
+        let mut line_boxes = Vec::with_capacity(spans.len());
+        for (idx, span) in (0_i64..).zip(spans) {
+            let Some((left, right)) = *span else {
+                continue;
+            };
+            let baseline = place.1 + lines.single_line.checked_mul(idx)?;
+            let line_top = baseline - lines.single_top;
+            let line = Edges {
+                left: place.0 + left,
+                top: line_top,
+                right: place.0 + right,
+                bottom: line_top + lines.single_line,
+            };
+            line_boxes.push((line, baseline));
+        }
+        leader_points(circle, bisector, (text, text_box), &line_boxes)
+    }
+}
+
+/// The points of the leader line from the slice whose bisector lies at `bisector` (in 60,000ths
+/// of a degree clockwise from the right) in the circle `(center, radius)` to a moved data label
+/// whose text stands in `text` (from its left to its right, from its first line's top to its
+/// last line's bottom), whose text box is `text_box` and whose lines stand in `lines` (each
+/// line's box from its own left side to its right side and over its single line, with the line
+/// gap above the ascent, and its baseline); or `None` when the target draws no line.
+///
+/// The line starts where the bisector meets the circle. When the start lies left or right of
+/// the text, it ends beside one of the text's lines ([`leader_end`]), and else on the text's
+/// bottom or top straight above or below the start; a start inside the text gets no line. Its
+/// bend stands [`CHART_LEADER_BEND`] out from the end, away from the text. The line goes through
+/// the bend when the start lies farther out than the bend, and straight to the end when it does
+/// not. A label gets no line when its text box meets the disc, when the bend does not lie outward
+/// of the start (beyond the tangent of the circle there), or when the start lies less than the
+/// first of [`CHART_LEADER_LEAST_GAPS`] beside the text and less than the second above or below
+/// it.
+pub(super) fn leader_points(
+    (center, radius): (Point, Length),
+    bisector: i64,
+    (text, text_box): (Edges<Length>, Edges<Length>),
+    lines: &[(Edges<Length>, Length)],
+) -> Option<Vec<Point>> {
+    let (start, _) = circle_arc(center, radius, [bisector, 0])?;
+    if rect_meets_disc(text_box, (center, radius)) {
+        return None;
+    }
+    let (end, out) = leader_end(start, text, lines)?;
+    let bend = Point {
+        x: end.x + CHART_LEADER_BEND.checked_mul(out.0)?,
+        y: end.y + CHART_LEADER_BEND.checked_mul(out.1)?,
+    };
+    let (ahead_x, ahead_y) = (wide(bend.x - start.x), wide(bend.y - start.y));
+    let outward = ahead_x * wide(start.x - center.x) + ahead_y * wide(start.y - center.y);
+    if outward <= 0 {
+        return None;
+    }
+    let beyond = -(ahead_x * i128::from(out.0) + ahead_y * i128::from(out.1)) > 0;
+    let (least_beside, least_above) = CHART_LEADER_LEAST_GAPS;
+    let beside = std::cmp::max(text.left - start.x, start.x - text.right);
+    let above = std::cmp::max(text.top - start.y, start.y - text.bottom);
+    if beside < least_beside && above < least_above {
+        return None;
+    }
+    Some(if beyond {
+        vec![start, bend, end]
+    } else {
+        vec![start, end]
+    })
+}
+
+/// The end of the leader line that starts at `start` to a label whose text stands in `text`
+/// and whose lines stand in `lines` (each line's box and baseline), with the way out from the
+/// text there, across and down in units of one. When the start lies left or right of the text,
+/// the end lies [`CHART_LEADER_SIDE_GAP`] before the left side or after the right side of one
+/// line, on its baseline: of the line whose baseline, from its left side to its right side, lies
+/// nearest the point of the lines' boxes nearest the start (the first such line on a tie). Else
+/// it lies on the text's bottom or top straight below or above the start. `None` for a start
+/// inside the text, or beside a text without a line.
+fn leader_end(
+    start: Point,
+    text: Edges<Length>,
+    lines: &[(Edges<Length>, Length)],
+) -> Option<(Point, (i64, i64))> {
+    let way = if start.x < text.left {
+        -1
+    } else if start.x > text.right {
+        1
+    } else {
+        let below_or_above = |y: Length| Point { x: start.x, y };
+        return if start.y > text.bottom {
+            Some((below_or_above(text.bottom), (0, 1)))
+        } else if start.y < text.top {
+            Some((below_or_above(text.top), (0, -1)))
+        } else {
+            None
+        };
+    };
+    let near = lines
+        .iter()
+        .map(|&(line, _)| nearest_in(line, start))
+        .min_by_key(|&point| squared_reach(point, start))?;
+    let &(line, baseline) = lines.iter().min_by_key(|&&(line, baseline)| {
+        let on_baseline = Point {
+            x: near.x.max(line.left).min(line.right),
+            y: baseline,
+        };
+        squared_reach(near, on_baseline)
+    })?;
+    let x = if way < 0 {
+        line.left - CHART_LEADER_SIDE_GAP
+    } else {
+        line.right + CHART_LEADER_SIDE_GAP
+    };
+    Some((Point { x, y: baseline }, (way, 0)))
+}
+
+/// The point of the rectangle `rect` nearest `point`.
+fn nearest_in(rect: Edges<Length>, point: Point) -> Point {
+    Point {
+        x: point.x.max(rect.left).min(rect.right),
+        y: point.y.max(rect.top).min(rect.bottom),
+    }
+}
+
+/// The square of the distance from `from` to `to`, in squared units.
+fn squared_reach(from: Point, to: Point) -> i128 {
+    let (across, down) = (wide(to.x - from.x), wide(to.y - from.y));
+    across * across + down * down
+}
+
+/// Whether the rectangle `rect` meets the open disc of the circle `(center, radius)`: its point
+/// nearest the center lies nearer than the radius.
+fn rect_meets_disc(rect: Edges<Length>, (center, radius): (Point, Length)) -> bool {
+    let across = wide(
+        (rect.left - center.x)
+            .max(Length::ZERO)
+            .max(center.x - rect.right),
+    );
+    let down = wide(
+        (rect.top - center.y)
+            .max(Length::ZERO)
+            .max(center.y - rect.bottom),
+    );
+    across * across + down * down < wide(radius) * wide(radius)
+}
+
+/// The units of `length` as a wide integer, whose products of two lengths cannot overflow.
+fn wide(length: Length) -> i128 {
+    i128::from(length.units())
 }
 
 /// Clamps a moved pie label's text anchor so that its text box of `(room, height)` stays inside
@@ -431,6 +729,136 @@ impl<'a> PieSlices<'a> {
     }
 }
 
+/// The room of a pie's data label on the page: its text box with the insets (`size`), as a width
+/// and a height, its text alone, which the best fit places (`text`), and how far the box's center
+/// lies from the text's center (`shift`), across and down. An upright label's text is the box of
+/// each line that holds text, one win line of the face tall and a single line below the one
+/// before, from the top of the first line's win line to the bottom of the last line's; a turned
+/// label's text is one box on lines of the face's win line. A label at the best fit stands on
+/// whole pixels by the box with the insets around that text (`win_size`), from whose top left
+/// corner the drawn box stands `hang` across, so that both boxes share the side that the text
+/// hangs from.
+pub(super) struct LabelRoom {
+    size: (Length, Length),
+    text: FitText,
+    shift: (Length, Length),
+    win_size: (Length, Length),
+    hang: Length,
+}
+
+impl LabelRoom {
+    /// The room of a label of text `width` wide whose lines reach across as `spans` says
+    /// ([`super::labels::ShapedLabel::line_spans`]), on lines of `lines`, in a text box with
+    /// `insets`, upright or turned by `turn` ([`label_box_size`]).
+    fn of(
+        (width, spans): (Length, &[LineSpan]),
+        (insets, lines): (Edges<Length>, LabelLines),
+        turn: DataLabelTurn,
+    ) -> Option<Self> {
+        let line_count = i64::try_from(spans.len()).ok()?;
+        let size = label_box_size((width, line_count), (insets, lines), turn)?;
+        let win_lines = LabelLines {
+            single_line: lines.line,
+            ..lines
+        };
+        let turned_size = label_box_size((width, line_count), (insets, win_lines), turn)?;
+        let turned_height = lines.line.checked_mul(line_count)?;
+        let height = match line_count {
+            ..=0 => Length::ZERO,
+            _ => lines
+                .line
+                .checked_add(lines.taller_line.checked_mul(line_count - 1)?)?,
+        };
+        let mut line_boxes = Vec::with_capacity(spans.len());
+        for (idx, span) in (0_i64..).zip(spans) {
+            let Some((left, right)) = *span else {
+                continue;
+            };
+            let top = lines.taller_line.checked_mul(idx)?;
+            line_boxes.push(Edges {
+                left,
+                top,
+                right,
+                bottom: top.checked_add(lines.line)?,
+            });
+        }
+        let half = |low: Length, high: Length| (high - low).div_toward_zero(2);
+        let (text, win_size, shift, hang) = match turn {
+            DataLabelTurn::None => (
+                FitText {
+                    size: (width, height),
+                    lines: line_boxes,
+                },
+                (size.0, insets.top + height + insets.bottom),
+                (
+                    half(insets.left, insets.right),
+                    half(insets.top, insets.bottom),
+                ),
+                Length::ZERO,
+            ),
+            DataLabelTurn::Upward => (
+                FitText {
+                    size: (turned_height, width),
+                    lines: Vec::new(),
+                },
+                turned_size,
+                (
+                    half(insets.top, insets.bottom),
+                    half(insets.right, insets.left),
+                ),
+                Length::ZERO,
+            ),
+            DataLabelTurn::Downward => (
+                FitText {
+                    size: (turned_height, width),
+                    lines: Vec::new(),
+                },
+                turned_size,
+                (
+                    half(insets.bottom, insets.top),
+                    half(insets.left, insets.right),
+                ),
+                turned_size.0 - size.0,
+            ),
+        };
+        Some(Self {
+            size,
+            text,
+            shift,
+            win_size,
+            hang,
+        })
+    }
+
+    /// The center of the text box whose text alone is centered at `text`.
+    fn centered(&self, text: Point) -> Point {
+        Point {
+            x: text.x + self.shift.0,
+            y: text.y + self.shift.1,
+        }
+    }
+
+    /// The center of the drawn text box of a label at the best fit whose text is centered at
+    /// `text`: the box with the insets around that text has its top left corner
+    /// moved onto whole pixels of the chart's `frame` ([`on_frame_pixels`]), and the drawn box
+    /// shares the side that the text hangs from. `None` when a place leaves the range of a
+    /// length.
+    fn best_fit_center(&self, text: Point, frame: Edges<Length>) -> Option<Point> {
+        let middle = self.centered(text);
+        let corner = on_frame_pixels(
+            Point {
+                x: middle.x - self.win_size.0.div_toward_zero(2),
+                y: middle.y - self.win_size.1.div_toward_zero(2),
+            },
+            frame,
+        )?;
+        Some(Point {
+            x: corner.x + self.hang + self.size.0.div_toward_zero(2),
+            y: corner.y + self.size.1.div_toward_zero(2),
+        })
+    }
+}
+
 /// Maps a point's explicit `DataLabelPosition` onto the radial [`PieLabelPlace`].
 const fn pie_place_of(position: DataLabelPosition) -> Option<PieLabelPlace> {
     match position {
@@ -471,17 +899,19 @@ fn slice_percent_at(
 }
 
 /// Formats each pie/doughnut slice's share as a percentage string. When `percent_format` is
-/// `None` (default or `"0%"`), uses exact integer percentages with largest-remainder (Hamilton)
-/// rounding so non-blank slices sum to 100%. When `percent_format` is `Some(fmt)` (such as
-/// `"0.0%"`), formats each slice's exact share independently through `fmt`.
+/// `None` (default or `"0%"`), gives whole percents that Word moves toward a sum of 100
+/// ([`slice_whole_percents`]). When `percent_format` is `Some(fmt)` (such as `"0.0%"`), formats
+/// each slice's exact share independently through `fmt`.
 pub(super) fn slice_percents(
     values: &[Option<Decimal>],
     percent_format: Option<&LabelFormat>,
 ) -> Option<Vec<Option<String>>> {
-    let (scaled, total) = scaled_slice_totals(values)?;
     match percent_format {
-        Some(fmt) => slice_formatted_percents(&scaled, total, fmt),
-        None => slice_hamilton_percents(&scaled, total),
+        Some(fmt) => {
+            let (scaled, total) = scaled_slice_totals(values)?;
+            slice_formatted_percents(&scaled, total, fmt)
+        }
+        None => slice_whole_percents(values),
     }
 }
 
@@ -546,45 +976,111 @@ fn slice_formatted_percents(
         .collect()
 }
 
-/// Formats each non-blank slice's share as a signed integer percentage (`"{n}%"` or `"-{n}%"`)
-/// using largest-remainder (Hamilton) rounding on absolute shares so magnitudes sum to 100%.
-fn slice_hamilton_percents(scaled: &[Option<i128>], total: i128) -> Option<Vec<Option<String>>> {
-    let percent_i128 = i128::from(PERCENT);
-    let mut floors: Vec<Option<(bool, i128)>> = Vec::with_capacity(scaled.len());
-    let mut remainders: Vec<(usize, i128)> = Vec::new();
-    let mut sum_floors = 0_i128;
-    for (idx, &entry) in scaled.iter().enumerate() {
-        let Some(value) = entry else {
-            floors.push(None);
-            continue;
-        };
-        let numerator = value.checked_abs()?.checked_mul(percent_i128)?;
-        let floor = numerator / total;
-        sum_floors = sum_floors.checked_add(floor)?;
-        floors.push(Some((value < 0, floor)));
-        remainders.push((idx, numerator % total));
+/// Formats each non-blank slice's share as a whole percent, as Word computes it in double
+/// precision ([`Binary64`]). A slice's share is the magnitude of its value times 100, divided by
+/// the total of the magnitudes summed from the first slice to the last, and its whole percent
+/// is the floor of the share plus one half. When the whole percents sum to more or less than
+/// 100, the shares of as many slices as they miss by move one percent toward 100: first those
+/// that the rounding moved most the wrong way, and on equal moves the earlier slice. Each label
+/// shows its slice's share, so moved and with its value's sign, through the format `0%`, which
+/// reads the share at its 17 significant digits and then rounds it as a label's value rounds.
+/// So a share of 21.5 that the double holds as 21.499999999999996 and that the move raises to
+/// 22.499999999999996 shows `23%`, and a share of 0.5 that it lowers to -0.5 shows `-1%`.
+/// `None` when the magnitudes sum to zero or a value has no double.
+fn slice_whole_percents(values: &[Option<Decimal>]) -> Option<Vec<Option<String>>> {
+    let doubles = values
+        .iter()
+        .map(|value| match value {
+            None => Some(None),
+            Some(value) => double_of(*value).map(Some),
+        })
+        .collect::<Option<Vec<Option<Binary64>>>>()?;
+    let magnitude = |double: Binary64| {
+        if double.mantissa() < 0 {
+            double.negated()
+        } else {
+            double
+        }
+    };
+    let total = doubles
+        .iter()
+        .flatten()
+        .fold(Binary64::ZERO, |sum, &double| sum.plus(magnitude(double)));
+    if total.mantissa() == 0 {
+        return None;
     }
-    let shortfall = usize::try_from(percent_i128.checked_sub(sum_floors)?).ok()?;
-    remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    for &(idx, _) in remainders.iter().take(shortfall) {
-        if let Some((_, pct)) = floors.get_mut(idx).and_then(Option::as_mut) {
-            *pct += 1;
+    let mut shares: Vec<Option<Binary64>> = doubles
+        .iter()
+        .map(|double| double.map(|double| magnitude(double).times(PERCENT).over(total)))
+        .collect();
+    let half = Binary64::nearest(1, 2);
+    let wholes: Vec<i64> = shares
+        .iter()
+        .map(|share| share.map_or(0, |share| share.plus(half).floor()))
+        .collect();
+    // How far each share lies above its whole percent: below zero where the rounding raised it.
+    let moved: Vec<(usize, Binary64)> = shares
+        .iter()
+        .zip(&wholes)
+        .enumerate()
+        .filter_map(|(idx, (share, &whole))| {
+            share.map(|share| (idx, share.minus(Binary64::nearest(whole.into(), 1))))
+        })
+        .collect();
+    let miss = PERCENT.checked_sub(
+        wholes
+            .iter()
+            .try_fold(0_i64, |sum, &w| sum.checked_add(w))?,
+    )?;
+    let mut order = moved;
+    if miss > 0 {
+        order.sort_by(|a, b| b.1.compare(a.1).then(a.0.cmp(&b.0)));
+    } else {
+        order.sort_by(|a, b| a.1.compare(b.1).then(a.0.cmp(&b.0)));
+    }
+    let one = Binary64::nearest(1, 1);
+    let step = if miss > 0 { one } else { one.negated() };
+    for &(idx, _) in order
+        .iter()
+        .take(usize::try_from(miss.unsigned_abs()).ok()?)
+    {
+        if let Some(share) = shares.get_mut(idx).and_then(Option::as_mut) {
+            *share = share.plus(step);
         }
     }
-    Some(
-        floors
-            .into_iter()
-            .map(|slot| {
-                slot.map(|(neg, pct)| {
-                    if neg && pct > 0 {
-                        format!("-{pct}%")
-                    } else {
-                        format!("{pct}%")
-                    }
-                })
-            })
-            .collect(),
-    )
+    let format = LabelFormat::code("0%", NumberSeparators::default())?;
+    values
+        .iter()
+        .zip(&shares)
+        .map(|(value, share)| {
+            let (Some(value), Some(share)) = (value, share) else {
+                return Some(None);
+            };
+            let signed = if value.digits < 0 {
+                share.negated()
+            } else {
+                *share
+            };
+            let percent = decimal_of(signed)?;
+            let fraction = Decimal {
+                exponent: percent.exponent.checked_sub(2)?,
+                ..percent
+            };
+            Some(Some(written_plain_text(&format, fraction)?.0))
+        })
+        .collect()
+}
+
+/// The double nearest to `value`, as Word reads a cached value, or `None` beyond the doubles.
+fn double_of(value: Decimal) -> Option<Binary64> {
+    let text = format!("{}e{}", value.digits, value.exponent);
+    Binary64::from_bits(text.parse::<f64>().ok()?.to_bits())
+}
+
+/// `double` written with its 17 significant digits, the digits that always tell two doubles
+/// apart, or `None` beyond the normal doubles.
+fn decimal_of(double: Binary64) -> Option<Decimal> {
+    Decimal::parse(&format!("{:.16e}", f64::from_bits(double.to_bits()?)))
 }
 
 /// The shrunk radius of a 2-D pie whose base radius is `base` and whose series pull-out is
@@ -967,7 +1463,7 @@ impl PiePicture {
     ///   [`CHART_PIE_INNER_END_GAP`] plus half the box's reach along that ray.
     /// - `OuterEnd`: outside the slice's outer silhouette rim (bottom rim on the front half, top
     ///   rim on the back half) using the 2-D `outer_end` offsets along the projected bisector ray.
-    /// - `BestFit`: `None`, whose place these rules do not know.
+    /// - `BestFit`: `None`, whose place on a 3-D pie these rules do not know.
     pub(super) fn label_box_center(
         &self,
         place: PieLabelPlace,
@@ -1025,7 +1521,7 @@ pub(super) fn picture_plot(plot: Edges<Length>, shrinks: bool) -> Option<Edges<L
 /// `place`, on the slice whose bisector lies at `bisector` (in 60,000ths of a degree clockwise
 /// from the right) in the circle around `center` of `radius`: at the center, at half the radius
 /// on the bisector; at the inner end, [`inner_end`]; at the outer end, [`outer_end`]. `None` at
-/// the best fit, whose place these rules do not know.
+/// the best fit, which needs the slice's swing and is placed by [`best_fit`] instead.
 pub(super) fn box_center(
     place: PieLabelPlace,
     (center, radius): (Point, Length),
@@ -1292,4 +1788,63 @@ pub(super) fn slice_angles(
 fn rounded_share(part: i128, whole: i128) -> Option<i128> {
     let turns = part.checked_mul(i128::from(FULL_TURN))?.checked_mul(2)?;
     Some((turns / whole + 1) / 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use f_office_paint::Point;
+    use f_office_units::{Edges, Length};
+
+    use super::{DataLabelTurn, LabelLines, LabelRoom};
+
+    /// A length of `hundredths` of a point.
+    fn points(hundredths: i64) -> Length {
+        Length::from_units(hundredths * Length::UNITS_PER_POINT / 100)
+    }
+
+    #[test]
+    fn a_best_fit_label_stands_on_pixels_by_its_box_on_win_lines() {
+        // A face whose single line (12 pt) is taller than its win line (11 pt), a label of one
+        // line 20 pt wide in a box with insets of 3 pt across and 1.5 pt down: the drawn box is
+        // 26 by 15 pt, the box on win lines 26 by 14 pt.
+        let lines = LabelLines {
+            size: points(1_000),
+            line: points(1_100),
+            top: points(900),
+            single_top: points(1_000),
+            single_line: points(1_200),
+            taller_line: points(1_200),
+        };
+        let insets = Edges {
+            left: points(300),
+            top: points(150),
+            right: points(300),
+            bottom: points(150),
+        };
+        let frame = Edges {
+            left: Length::ZERO,
+            top: Length::ZERO,
+            right: points(43_200),
+            bottom: points(28_800),
+        };
+        let spans = [Some((Length::ZERO, points(2_000)))];
+        let room = LabelRoom::of(
+            (points(2_000), &spans),
+            (insets, lines),
+            DataLabelTurn::None,
+        );
+        let text = Point {
+            x: points(10_020),
+            y: points(5_010),
+        };
+        // The box on win lines has its corner at 87.2 and 43.1 pt, which go to the pixels at
+        // 87 and 43.5 pt; the drawn box hangs from that corner.
+        assert_eq!(
+            room.and_then(|room| room.best_fit_center(text, frame)),
+            Some(Point {
+                x: points(8_700 + 1_300),
+                y: points(4_350 + 750),
+            })
+        );
+    }
 }

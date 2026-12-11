@@ -148,6 +148,11 @@ struct Slot<'t> {
     /// The cell's own borders, from its properties, its table style's regions or the table's
     /// borders, before they meet the lines of the cells beside it and above it.
     own_borders: Sides<Option<Border>>,
+    /// The lines with which a cell of a table with cell spacing draws its own box: those of
+    /// `borders`, but where the target draws a side that the cell does not set with the table's
+    /// inside line of that side's direction, at the table's edges as well. The box keeps the room
+    /// of the lines of `borders`.
+    box_lines: Sides<Option<Border>>,
     /// The height that the cell's top border takes above its top margin: the cell's own top
     /// line, or the part of the line drawn there (`borders.top`, the wider of the cell's own
     /// line and the bottom line of the cell above) below the cell's top margin, whichever is
@@ -239,6 +244,7 @@ impl Slot<'_> {
             margins: self.margins.mirrored(),
             borders: self.borders.mirrored(),
             own_borders: self.own_borders.mirrored(),
+            box_lines: self.box_lines.mirrored(),
             top_parts: self.top_parts.into_iter().map(TopPart::mirrored).collect(),
             gaps: self.gaps.map(|gaps| Gaps {
                 left: gaps.right,

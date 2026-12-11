@@ -2,8 +2,8 @@ use super::{Block, Body, Content, Section, read_story};
 use crate::enumerations::assert_names;
 use crate::ns::{A, PIC, R, V, W, WP};
 use crate::quirks::{
-    BodyFieldResults, ContinuousSectionEnd, HeaderFieldResults, NumberForms, PageWithoutSection,
-    RepeatedNoteId, SavedDateWithoutPicture, SmallPageSides,
+    BodyFieldResults, ContinuousSectionEnd, ElementsInText, HeaderFieldResults, NumberForms,
+    PageWithoutSection, ParagraphsInText, RepeatedNoteId, SavedDateWithoutPicture, SmallPageSides,
 };
 use crate::reader::PartReader;
 use crate::warnings::ReadAs;
@@ -3297,4 +3297,196 @@ fn streamed_body_unwraps_body_level_custom_xml_identically_to_tree_reader() {
     assert_eq!(streamed_body.blocks, dom_body.blocks);
     assert_eq!(streamed_body.sections, dom_body.sections);
     assert_eq!(stream_warnings, dom_warnings);
+}
+
+/// The body `xml`, read with the reading of the elements that a text element holds of the
+/// quirks `ElementsInText` and `ParagraphsInText` as `elements` and `paragraphs`.
+fn body_with_text_children(
+    xml: &str,
+    (elements, paragraphs): (ElementsInText, ParagraphsInText),
+) -> Body {
+    let doc = Document::parse(
+        format!(r#"<w:body xmlns:w="{W}">{xml}</w:body>"#).as_bytes(),
+        &Limits::default(),
+    )
+    .unwrap();
+    Body::read(
+        &mut PartReader::new(&doc).with_text_children(crate::reader::settings::TextChildren::with(
+            elements, paragraphs,
+        )),
+        doc.root().unwrap(),
+        (
+            crate::reader::settings::ReaderSettings::base(),
+            crate::mode::ModeRules::default(),
+        ),
+    )
+}
+
+/// The runs of the one paragraph of the body that holds `xml`, read with the reading of the
+/// elements that a text element holds of the quirk `ElementsInText` as `elements`, each as its
+/// content.
+fn runs_with_text_children(xml: &str, elements: ElementsInText) -> Vec<Vec<Content>> {
+    let body = body_with_text_children(
+        &format!("<w:p>{xml}</w:p>"),
+        (elements, ParagraphsInText::InText),
+    );
+    let Block::Paragraph(paragraph) = &body.blocks[0] else {
+        panic!("expected a paragraph");
+    };
+    paragraph
+        .runs
+        .iter()
+        .map(|run| run.content.clone())
+        .collect()
+}
+
+#[test]
+fn reads_run_content_inside_a_text_element_in_its_place_where_the_target_does() {
+    let xml = concat!(
+        r#"<w:r><w:t xml:space="preserve">Alpha<w:br/>Beta<w:br w:type="page"/>Gamma"#,
+        r#"<w:cr/>Delta<w:noBreakHyphen/>end<w:tab/>tab<w:i/>after<w:t>inner</w:t></w:t></w:r>"#
+    );
+    let text = |text: &str| Content::Text(text.to_owned());
+    assert_eq!(
+        runs_with_text_children(xml, ElementsInText::RunContent),
+        [vec![
+            text("Alpha"),
+            Content::LineBreak,
+            text("Beta"),
+            Content::PageBreak,
+            text("Gamma"),
+            Content::LineBreak,
+            text(&format!(
+                "Delta{}endtabafterinner",
+                crate::text::NON_BREAKING_HYPHEN
+            )),
+        ]]
+    );
+    assert_eq!(
+        runs_with_text_children(xml, ElementsInText::Descendants),
+        [vec![text("AlphaBetaGammaDeltaendtabafterinner")]]
+    );
+}
+
+#[test]
+fn trims_only_the_ends_of_a_text_element_that_holds_run_content() {
+    let xml = "<w:r><w:t> Alpha one <w:br/>\n Beta two </w:t></w:r>";
+    let text = |text: &str| Content::Text(text.to_owned());
+    assert_eq!(
+        runs_with_text_children(xml, ElementsInText::RunContent),
+        [vec![
+            text("Alpha one "),
+            Content::LineBreak,
+            text("  Beta two")
+        ]]
+    );
+    assert_eq!(
+        runs_with_text_children(xml, ElementsInText::Descendants),
+        [vec![text("Alpha one   Beta two")]]
+    );
+}
+
+#[test]
+fn draws_a_symbol_inside_a_text_element_as_a_run_of_its_own() {
+    let xml = concat!(
+        r#"<w:r><w:t xml:space="preserve">Alpha<w:sym w:font="Symbol" w:char="F061"/>"#,
+        "beta</w:t></w:r>"
+    );
+    let text = |text: &str| Content::Text(text.to_owned());
+    assert_eq!(
+        runs_with_text_children(xml, ElementsInText::RunContent),
+        [
+            vec![text("Alpha")],
+            vec![text("\u{F061}")],
+            vec![text("beta")]
+        ]
+    );
+}
+
+/// One paragraph as the tests of paragraphs inside text elements compare it: its text, its
+/// alignment and its left indent.
+type ParagraphLook = (String, Option<crate::props::Alignment>, Option<Length>);
+
+/// The look of each paragraph of `blocks`.
+fn paragraph_looks(blocks: &[Block]) -> Vec<ParagraphLook> {
+    blocks
+        .iter()
+        .map(|block| {
+            let Block::Paragraph(paragraph) = block else {
+                panic!("expected a paragraph");
+            };
+            let text = paragraph
+                .runs
+                .iter()
+                .flat_map(|run| &run.content)
+                .filter_map(|content| match content {
+                    Content::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            (text, paragraph.props.alignment, paragraph.props.indent_left)
+        })
+        .collect()
+}
+
+#[test]
+fn ends_a_paragraph_at_a_paragraph_inside_a_text_element_where_the_target_does() {
+    let xml = concat!(
+        r#"<w:p><w:pPr><w:ind w:left="720"/></w:pPr><w:r><w:t xml:space="preserve">Before "#,
+        r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>One</w:t></w:r></w:p>"#,
+        r#"<w:p><w:pPr/><w:r><w:t>Two</w:t></w:r></w:p></w:t></w:r></w:p>"#,
+        "<w:p><w:r><w:t>Last</w:t></w:r></w:p>"
+    );
+    let looks = |paragraphs| {
+        let body = body_with_text_children(xml, (ElementsInText::RunContent, paragraphs));
+        paragraph_looks(&body.blocks)
+    };
+    let center = Some(crate::props::Alignment::Center);
+    let indent = Length::from_twips(720);
+    assert_eq!(
+        looks(ParagraphsInText::EndsParagraph),
+        [
+            ("Before One".to_owned(), center, indent),
+            ("Two".to_owned(), None, indent),
+            (String::new(), None, indent),
+            ("Last".to_owned(), None, None),
+        ]
+    );
+    assert_eq!(
+        looks(ParagraphsInText::InText),
+        [
+            ("Before OneTwo".to_owned(), None, indent),
+            ("Last".to_owned(), None, None),
+        ]
+    );
+}
+
+#[test]
+fn ends_a_paragraph_inside_a_table_cell_and_inside_a_nested_paragraph() {
+    let nested = concat!(
+        r#"<w:r><w:t><w:p><w:pPr><w:ind w:left="1440"/></w:pPr><w:r><w:t xml:space="preserve">Outer "#,
+        r#"<w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>inner</w:t></w:r></w:p>"#,
+        "</w:t></w:r></w:p></w:t></w:r>"
+    );
+    let xml = format!("<w:tbl><w:tr><w:tc><w:p>{nested}</w:p></w:tc></w:tr></w:tbl><w:p/>");
+    let body = body_with_text_children(
+        &xml,
+        (ElementsInText::RunContent, ParagraphsInText::EndsParagraph),
+    );
+    let Block::Table(table) = &body.blocks[0] else {
+        panic!("expected a table");
+    };
+    let indent = Length::from_twips(1440);
+    assert_eq!(
+        paragraph_looks(&table.rows[0].cells[0].blocks),
+        [
+            (
+                "Outer inner".to_owned(),
+                Some(crate::props::Alignment::End),
+                indent
+            ),
+            (String::new(), None, indent),
+            (String::new(), None, None),
+        ]
+    );
 }

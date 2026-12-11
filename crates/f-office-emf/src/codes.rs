@@ -188,6 +188,10 @@ pub(crate) const PS_STYLE_MASK: u32 = 0xF;
 pub(crate) const PS_ENDCAP_MASK: u32 = 0x0F00;
 pub(crate) const PS_ENDCAP_SQUARE: u32 = 0x0100;
 pub(crate) const PS_ENDCAP_FLAT: u32 = 0x0200;
+/// The bits of an extended pen style that hold its join style.
+pub(crate) const PS_JOIN_MASK: u32 = 0xF000;
+pub(crate) const PS_JOIN_BEVEL: u32 = 0x1000;
+pub(crate) const PS_JOIN_MITER: u32 = 0x2000;
 /// A pen whose width is in logical units, not one device pixel.
 pub(crate) const PS_GEOMETRIC: u32 = 0x0001_0000;
 

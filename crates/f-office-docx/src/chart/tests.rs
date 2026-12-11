@@ -721,11 +721,49 @@ fn shown(lines: &[&str], bold: bool) -> super::TitleText {
     super::TitleText {
         lines: lines.iter().map(|&line| line.to_owned()).collect(),
         font: crate::props::FontRef::MinorLatin,
+        complex: super::ComplexText::default(),
         bold,
         italic: false,
         fill: None,
+        kern: crate::params::CHART_TITLE_KERN,
         styled_lines: None,
     }
+}
+
+/// The text of a title of rich text that [`rich_title`] writes, with `lines` in the minor font,
+/// regular or `bold`, and the language of its runs.
+fn shown_rich(lines: &[&str], bold: bool) -> super::TitleText {
+    super::TitleText {
+        complex: super::ComplexText {
+            font: None,
+            lang: Some("en-US".to_owned()),
+        },
+        ..shown(lines, bold)
+    }
+}
+
+#[test]
+fn reads_the_kern_of_a_title_from_its_places() {
+    use crate::params::CHART_TITLE_KERN;
+    use crate::quirks::ChartTitleText;
+    let kern = |xml: &str| {
+        read_title(xml, ChartTitleText::Drawn)
+            .ok()
+            .flatten()
+            .and_then(|title| title.text)
+            .map(|text| text.kern)
+    };
+    // The run's `kern` comes before the paragraph's default, in whole half points rounded up.
+    let run = rich_title("", r#" kern="1200""#, r#" kern="1250""#, &["A"]);
+    assert_eq!(kern(&run), Some(25));
+    let rounded = rich_title("", r#" kern="1140""#, "", &["A"]);
+    assert_eq!(kern(&rounded), Some(23));
+    // 0 kerns no size.
+    let zero = rich_title("", r#" kern="0""#, "", &["A"]);
+    assert_eq!(kern(&zero), Some(0));
+    // A title that writes none is kerned from 12 pt.
+    let none = rich_title("", "", "", &["A"]);
+    assert_eq!(kern(&none), Some(CHART_TITLE_KERN));
 }
 
 #[test]
@@ -746,7 +784,7 @@ fn reads_the_text_of_a_title_where_the_target_draws_it() {
             size: 40,
             exact_size: None,
             font: crate::props::FontRef::MinorLatin,
-            text: Some(shown(&["A", "B c"], false)),
+            text: Some(shown_rich(&["A", "B c"], false)),
             corner: None,
             overlay: false,
         }))
@@ -759,13 +797,13 @@ fn reads_the_text_of_a_title_where_the_target_draws_it() {
     );
     assert_eq!(
         title(&run, ChartTitleText::Drawn).map(|t| t.and_then(|t| t.text)),
-        Ok(Some(shown(&["A"], true)))
+        Ok(Some(shown_rich(&["A"], true)))
     );
     // No size and no bold anywhere: bold, at the chart text's size.
     let plain = rich_title("", "", "", &["A"]);
     assert_eq!(
         title(&plain, ChartTitleText::Drawn).map(|t| t.map(|t| (t.size, t.text))),
-        Ok(Some((20, Some(shown(&["A"], true)))))
+        Ok(Some((20, Some(shown_rich(&["A"], true)))))
     );
     // The cached text of a reference, with the title's own text properties.
     let reference = r#"<c:title><c:tx><c:strRef><c:f>Sheet1!$F$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>R</c:v></c:pt></c:strCache></c:strRef></c:tx><c:txPr><a:bodyPr/><a:p><a:pPr><a:defRPr sz="1400" b="0"/></a:pPr></a:p></c:txPr></c:title>"#;
@@ -2672,7 +2710,7 @@ const SHOWN_CATEGORY_AXIS: &str = r#"<c:catAx><c:delete val="0"/>"#;
 /// The forms of the axes of a chart whose value axis is deleted.
 fn deleted_value_form() -> super::AxisForms {
     super::AxisForms {
-        value_deleted: true,
+        value_labels: super::ValueLabels::Deleted,
         ..super::AxisForms::default()
     }
 }
@@ -2791,14 +2829,37 @@ fn leaves_out_high_category_labels_and_draws_hidden_axes_under_plot_room() {
         axes_under(&no_categories, (Unknown, BelowPlot)),
         Err(ChartReason::AxisNotShown)
     );
-    // tickLblPos="none" hides labels while keeping the value axis line and tick marks.
+    // tickLblPos="none" hides labels while keeping the value axis line and tick marks, and
+    // the axis itself is not deleted.
     let val_none = bare_chart().replaced(
         SHOWN_VALUE_AXIS,
         r#"<c:valAx><c:delete val="0"/><c:tickLblPos val="none"/>"#,
     );
+    let unlabeled = super::AxisForms {
+        value_labels: super::ValueLabels::Hidden,
+        ..deleted_value_form()
+    };
     assert_eq!(
         axes_under(&val_none, DRAWN_AXES),
-        Ok((deleted_value_form(), true, true, true))
+        Ok((unlabeled, true, true, true))
+    );
+    // Labels set to none keep their own size, whose line counts the units; a deleted axis
+    // takes the category labels' size, since its text sets nothing.
+    let large_values = |xml: &str| {
+        xml.replaced(
+            &format!("{}</c:valAx>", text(900)),
+            &format!("{}</c:valAx>", text(2000)),
+        )
+    };
+    let none_large = large_values(&val_none);
+    let deleted_large = large_values(&bare_chart().replaced(SHOWN_VALUE_AXIS, DELETED_VALUE_AXIS));
+    assert_eq!(
+        columns_under(&none_large, DRAWN_AXES).map(|chart| chart.value_label_size),
+        Ok(40)
+    );
+    assert_eq!(
+        columns_under(&deleted_large, DRAWN_AXES).map(|chart| chart.value_label_size),
+        Ok(18)
     );
     let cat_none = bare_chart().replaced(
         SHOWN_CATEGORY_AXIS,
@@ -2830,6 +2891,60 @@ fn pie_3d_chart(view: &str) -> String {
         .replace("<c:plotArea>", &format!("{view}<c:plotArea>"))
         .replace("c:pieChart>", "c:pie3DChart>")
         .replace(r#"<c:firstSliceAng val="90"/>"#, "")
+}
+
+#[test]
+fn reads_the_leader_lines_that_a_pies_labels_show() {
+    use super::{LeaderLines, LineDash, MissingFlags};
+    use crate::quirks::ChartPies;
+    let labels = |inner: &str| {
+        pie_chart("").replacen(
+            "<c:val>",
+            &format!(
+                r#"<c:dLbls><c:dLblPos val="bestFit"/><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/>{inner}</c:dLbls><c:val>"#
+            ),
+            1,
+        )
+    };
+    let leaders = |xml: &str, missing: MissingFlags| {
+        let doc = parse(xml);
+        let rules = crate::reader::settings::PlotRules::with_area(ChartPlotArea::FontLines)
+            .with_pies(ChartPies::Inscribed);
+        let mut reader = PartReader::new(&doc).with_missing_chart_flags(missing);
+        let found = super::read(&mut reader, doc.root().unwrap(), rules).unwrap();
+        let ChartGroup::Pie { leaders, .. } = found.columns.group else {
+            panic!("not a pie");
+        };
+        leaders
+    };
+    let look = r#"<c:leaderLines><c:spPr><a:ln w="25400"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill><a:prstDash val="dash"/></a:ln></c:spPr></c:leaderLines>"#;
+    let written = leaders(
+        &labels(&format!(r#"<c:showLeaderLines val="1"/>{look}"#)),
+        MissingFlags::Unknown,
+    )
+    .expect("shown");
+    assert!(written.look.is_some());
+    assert_eq!(written.dash, Some(LineDash::Dash));
+    assert_eq!(
+        leaders(
+            &labels(r#"<c:showLeaderLines val="1"/>"#),
+            MissingFlags::Unknown
+        ),
+        Some(Box::new(LeaderLines {
+            look: None,
+            dash: None
+        }))
+    );
+    assert_eq!(
+        leaders(
+            &labels(&format!(r#"<c:showLeaderLines val="0"/>{look}"#)),
+            MissingFlags::On
+        ),
+        None
+    );
+    // A flag that the part does not write reads as the target reads a missing chart flag.
+    assert!(leaders(&labels(""), MissingFlags::On).is_some());
+    assert_eq!(leaders(&labels(""), MissingFlags::Off), None);
 }
 
 #[test]
@@ -3058,6 +3173,7 @@ fn reads_a_pie_with_the_fill_of_each_point() {
         outlines,
         labels,
         explosion,
+        leaders: _,
     } = &found.columns.group
     else {
         panic!("not a pie");
@@ -4277,7 +4393,7 @@ fn reads_data_label_parts_percent_cat_ser_and_separator() {
     assert_eq!(labels.parts.separator.as_deref(), Some(" - "));
     assert!(matches!(labels.parts.percent, PercentMode::Format(_)));
 
-    // Plain integer `0%` uses largest-remainder integer rounding (`PercentMode::Integer`).
+    // Plain integer `0%` gives whole percents moved toward a sum of 100 (`PercentMode::Integer`).
     let int_xml = pie_xml.replace("0.0%", "0%");
     let int_doc = parse(&int_xml);
     let int_part = super::read(

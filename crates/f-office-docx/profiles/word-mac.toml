@@ -144,6 +144,12 @@ value = "whole_file_under_clip"
 [writer.alpha_mix]
 value = "plain"
 
+# The writer applies a picture's color effects to the pixels that it resampled
+# (`after_resampling`). The other variant, `before_resampling`, applies them to the file's own
+# pixels and resamples the result.
+[writer.color_effects]
+value = "after_resampling"
+
 # The writer's filter resamples a picture of at most `linear_limit` source pixels (the measure
 # `pixels`) by the linear interpolation and a larger one by the mean of the covered area. The
 # other measure, `side`, counts the larger side of the picture's file in place of its pixels.
@@ -181,10 +187,28 @@ value = "Hidden"
 [quirks.BalloonShape]
 value = "Square"
 
+# A print with all markup fills a comment's range over the box of each of its lines.
+[quirks.CommentFill]
+value = "LineBox"
+
+# The label of a balloon is in Times New Roman Bold where the document has no "Balloon Text"
+# style, and a run of the comment's text that sizes its line as the text does.
+[quirks.CommentLabel]
+value = "TimesText"
+
+# The brackets of a comment's range are bars one dot wide over the line's box, inside the fill's
+# edges.
+[quirks.CommentBracket]
+value = "LineBoxDot"
+
 # The line along a run's glyphs whose solid fill names a color of the theme is yellow, whatever
 # the color.
 [quirks.TextOutlineColor]
 value = "Yellow"
+
+# A highlight fills its run with the color of its name in the table of ECMA-376.
+[quirks.HighlightColors]
+value = "Specified"
 
 [quirks.GridAdvances]
 value = "RoundToPdfSteps"
@@ -353,10 +377,25 @@ value = "TakesStyleSize"
 [quirks.GridSingleLine]
 value = "Middle"
 
+# A line of other than single spacing on a line grid lies in the middle of its steps, from its
+# exact ascent and descent, and the page rounds its baseline once.
+[quirks.GridMultipleLine]
+value = "Middle"
+
+# The top of a line's steps on a line grid takes the nearest dot of its exact place, a half down
+# the page where fixed-point points hold the pitch exactly, else up.
+[quirks.GridStepsTop]
+value = "PitchTies"
+
 # The part above the baseline of an object of a run that is not raised (its height, less the
 # lowering of a lowered run) counts against the single line of the line's text.
 [quirks.ObjectAscent]
 value = "SingleLine"
+
+# The baseline of a line whose tallest item is a lowered inline picture lies the picture's exact
+# height less the lowering below the line's exact top, rounded with it.
+[quirks.LoweredPictureAscent]
+value = "Exact"
 
 # An underlined object alone on its line keeps no room below the baseline for its underline.
 [quirks.UnderlinedObjectRoom]
@@ -410,6 +449,9 @@ value = "Spaced"
 
 [quirks.AreaShare]
 value = "AsWritten"
+
+[quirks.AlignedEffectTop]
+value = "VmlShadows"
 
 [quirks.ShareSize]
 value = "Exact"
@@ -666,6 +708,10 @@ value = "Arial"
 [quirks.MissingComplexOthers]
 value = "LettersFace"
 
+# A paragraph's lines take the height of the faces that draw them, and nothing more.
+[quirks.FitRoomPlace]
+value = "Ignored"
+
 # Only an East Asian character that the East Asian face lacks changes face, by the East Asian
 # list.
 [quirks.SubstituteFaces]
@@ -694,11 +740,12 @@ value = "Letter"
 [quirks.SmallPageSides]
 value = "AsWritten"
 
-# The theme of Word for Mac's default template has Aptos and Aptos Display: a document without
-# default run properties and without a theme part draws its text in Aptos. Word for Windows,
-# which inherits this value, does the same.
-[quirks.TemplateFonts]
-value = "Aptos"
+# The theme of Word for Mac's default template is the Office theme since 2023, with Aptos and
+# Aptos Display: a document without default run properties and without a theme part draws its
+# text in Aptos. Word for Windows, which inherits this value, does the same, and gives such a
+# document's theme colors the colors of that theme.
+[quirks.TemplateTheme]
+value = "Office2023"
 
 # A document whose settings hold `w:linkStyles` and name no attached template takes the
 # style Normal of Word's own template, with each of the template's defaults that differs from
@@ -719,6 +766,10 @@ value = "AsWritten"
 # An inline VML picture is drawn at its CSS size and takes that size as its room on its line.
 [quirks.VmlPictureRoom]
 value = "AsWritten"
+
+# The window of the WMF file of a picture fills the picture's box.
+[quirks.WmfForm]
+value = "WholeBox"
 
 # The preview of an embedded object is drawn at its CSS size and takes that size as its room on
 # its line.
@@ -816,6 +867,10 @@ value = "HalfEmus"
 [quirks.TwipLengthUnit]
 value = "HalfEmus"
 
+# A line grid's pitch enters down the page as any other length of whole twips.
+[quirks.GridPitchUnit]
+value = "AsTwips"
+
 # Whether the box of an exact line rounds down is decided on its exact length: a box on half a
 # dot rounds up.
 [quirks.ExactBoxLength]
@@ -888,6 +943,11 @@ value = "Margins"
 value = "AfterLeftLine"
 
 [quirks.RowBelowHeaders]
+value = "RowBefore"
+
+# The part of a split row below repeated header rows keeps the room of the line between it and
+# the row before it, as a row that moves whole there does.
+[quirks.SplitPartBelowHeaders]
 value = "RowBefore"
 
 [quirks.RowLineRoom]
@@ -984,6 +1044,19 @@ value = "AfterCells"
 # The own box of a cell in a table with cell spacing paints each of its lines whole, the top and
 # bottom lines first and the side lines over the corners.
 [quirks.SpacedBoxPieces]
+value = "WholeLines"
+
+# A table with cell spacing draws every side of an inset or outset line in the line's color.
+[quirks.DepthShades]
+value = "OneColor"
+
+# A cell of a table with cell spacing draws each side of its own box that it does not set with
+# the line whose room it keeps: at the table's edges the table's line of that side.
+[quirks.SpacedBoxSides]
+value = "TableLines"
+
+# A table with cell spacing paints each of its own lines whole.
+[quirks.SpacedOutlinePieces]
 value = "WholeLines"
 
 # A merged cell whose content is centered or at the bottom moves its content, laid out at its
@@ -1345,6 +1418,10 @@ value = "Dropped"
 [quirks.CheckBoxSide]
 value = "ThreeStrokes"
 
+# A check box's square stands in its room, in a right-to-left paragraph too.
+[quirks.RightToLeftCheckBoxPlace]
+value = "InRoom"
+
 # A paragraph's list level is its value; a negative value is missing.
 [quirks.ListLevelReading]
 value = "AsWritten"
@@ -1474,6 +1551,40 @@ value = "After"
 [quirks.CellBreak]
 value = "EndsLine"
 
+# A page or column break in a header or footer starts a new page or column of the story, and the
+# lines before it are not drawn.
+[quirks.HeaderFooterBreak]
+value = "Paginates"
+
+# An inline drawing that is not a picture stands on the baseline that the page rounds to a
+# device dot for the line's text.
+[quirks.InlineShapeBaseline]
+value = "Rounded"
+
+# The text of a line of single spacing whose height a taller inline object sets lies on the
+# line's exact baseline rounded once to a device dot.
+[quirks.TallObjectBaseline]
+value = "Rounded"
+
+# A missing font whose font table entry names an East Asian character set gives way to the one
+# font of the set for every font class.
+[quirks.CharsetClassFaces]
+value = "OneFace"
+
+# A missing font takes an East Asian set from its font table entry's character set only, and the
+# East Asian text of a missing font without one takes Microsoft YaHei.
+[quirks.MissingFontSets]
+value = "Charset"
+
+# A run's text element reads as the text of all its descendants; the elements that it holds do
+# nothing.
+[quirks.ElementsInText]
+value = "Descendants"
+
+# A paragraph inside a run's text element gives its text as part of the text element's text.
+[quirks.ParagraphsInText]
+value = "InText"
+
 # A STYLEREF field in a header or footer keeps the no-break spaces of the text that it shows.
 [quirks.StyleRefNoBreakSpace]
 value = "Kept"
@@ -1521,6 +1632,10 @@ value = "OnBreakLine"
 # An en space and an em space take the advances of their own glyphs.
 [quirks.FixedSpaceWidths]
 value = "OwnGlyphs"
+
+# A white space character that its face lacks draws the face's missing glyph.
+[quirks.MissingWhiteSpaceGlyph]
+value = "MissingGlyph"
 
 # The compatibility option `w:wpJustification` changes no line.
 [quirks.WordPerfectJustification]

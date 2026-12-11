@@ -128,6 +128,17 @@ impl<'a> Cursor<'a> {
         self.take(1)?.first().copied()
     }
 
+    /// `count` UTF-16LE code units as a string; `None` when they are not valid UTF-16.
+    pub(super) fn utf16(&mut self, count: usize) -> Option<String> {
+        let bytes = self.take(count.checked_mul(2)?)?;
+        let units = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair));
+        char::decode_utf16(units).collect::<Result<_, _>>().ok()
+    }
+
     pub(super) fn i16(&mut self) -> Option<i16> {
         Some(i16::from_le_bytes(self.take(2)?.try_into().ok()?))
     }

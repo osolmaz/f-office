@@ -382,6 +382,8 @@ keyed_table! {
         picture_crop: String,
         /// How the writer mixes the colors of a picture with an alpha.
         alpha_mix: String,
+        /// When the writer applies a picture's color effects to a picture that it resamples.
+        color_effects: String,
         /// The measure of the writer's linear limit.
         linear_limit_of: String,
         /// The pictures that the writer resamples by linear interpolation: those up to this.

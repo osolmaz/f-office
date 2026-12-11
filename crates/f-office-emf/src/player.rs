@@ -18,7 +18,9 @@ use crate::command::{
 use crate::geometry::{Part, Point, Rectangle, Size};
 use crate::map::{Affine, Header, Mapping, device_place, units, units_f64};
 use crate::stroke;
-use crate::{Drawing, FontHeight, Frame, RecordType, Text, Warned, Warning, Warnings, dib};
+use crate::{
+    Drawing, FontHeight, Frame, RecordType, Spacing, Text, Warned, Warning, Warnings, dib,
+};
 
 mod clip;
 mod gradient;
@@ -493,7 +495,8 @@ impl Player {
             if let Some(pat) = pattern.as_deref() {
                 commands.extend(stroke::dashed_line(&points, half, pat, self.dc.pen.cap)?);
             } else {
-                commands.extend(stroke::line(&points, half, self.dc.pen.cap, figure.closed)?);
+                let shape = (self.dc.pen.cap, self.dc.pen.join);
+                commands.extend(stroke::line(&points, half, shape, figure.closed)?);
             }
         }
         Some(path_item(commands, color, FillRule::NonZero))
@@ -727,13 +730,13 @@ impl Player {
         let ((em, scale), turn) = self.line_scales(baseline_direction(font.escapement), mode)?;
         let height = units(f64::from(font.height.unsigned_abs()) * em)?;
         let (x, y) = (units(x)?, units(y)?);
-        let advances = match advances {
-            Some(list) => Some(
+        let spacing = match advances {
+            Some(list) => Spacing::Given(
                 list.iter()
                     .map(|a| units(a * scale))
                     .collect::<Option<_>>()?,
             ),
-            None => None,
+            None => Spacing::Own,
         };
         let [_, m12, m21, ..] = transform.0;
         self.as_asked(
@@ -748,7 +751,7 @@ impl Player {
             } else {
                 FontHeight::Cell(height)
             },
-            logical_height: font.height.unsigned_abs(),
+            logical_height: Some(font.height.unsigned_abs()),
             weight: font.weight,
             italic: font.italic,
             underline: font.underline,
@@ -760,7 +763,7 @@ impl Player {
             x,
             y,
             align: self.dc.text_align.align,
-            advances,
+            spacing,
             turn,
         })
     }
@@ -820,7 +823,7 @@ fn baseline_direction(escapement: i32) -> (f64, f64) {
 /// turn, in millionths, that takes the level line onto the page; `None` as the turn for a level line that `place` stretches alike both ways. The
 /// scale is the stretch of the em's height across the baseline, so that the turn keeps that
 /// height, as a glyph's size is read back from a PDF.
-fn line_stretch(along: (f64, f64), place: Affine) -> Option<(f64, Option<Turn>)> {
+pub(crate) fn line_stretch(along: (f64, f64), place: Affine) -> Option<(f64, Option<Turn>)> {
     let length = place.scale_along(along);
     let scale = place.determinant().abs() / length;
     if !scale.is_normal() {
@@ -952,7 +955,7 @@ fn image_item(
 
 /// A box on the page in display list units, as the place and the size of a bitmap; `None` for a
 /// place or a size beyond the range of a length.
-fn page_box(left: f64, top: f64, width: f64, height: f64) -> Option<Clip> {
+pub(crate) fn page_box(left: f64, top: f64, width: f64, height: f64) -> Option<Clip> {
     let length = |value: f64| units(value).map(Length::from_units);
     Some(Clip {
         x: length(left)?,

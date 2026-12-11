@@ -79,6 +79,40 @@ impl Fonts for LamAlef {
 /// The family that the fake fonts make for East Asian text.
 pub(super) const EAST_ASIAN_FAKE: &str = "Fake Mincho";
 
+/// [`Fake`] fonts whose faces of the family `family` reach `ascent` units of the em's 1000 above
+/// the baseline and `descent` below it, and are fonts of their own.
+pub(super) struct Heights {
+    /// The family whose faces have these heights.
+    pub(super) family: &'static str,
+    /// Their ascent, in units of the em's 1000.
+    pub(super) ascent: u16,
+    /// Their descent, in units of the em's 1000.
+    pub(super) descent: u16,
+}
+
+impl Fonts for Heights {
+    fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<ChosenFace> {
+        let mut face = Fake.face(family, bold, italic)?;
+        if family.is(self.family) {
+            face.font = FontId::from_index(face.font.index() + 4);
+            face.metrics.hhea_ascender = i16::try_from(self.ascent).ok()?;
+            face.metrics.hhea_descender = -i16::try_from(self.descent).ok()?;
+            face.metrics.descent = self.descent;
+            face.metrics.line_top = self.ascent;
+            face.metrics.script_top = self.ascent;
+        }
+        Some(face)
+    }
+
+    fn glyph(&self, font: FontId, ch: char) -> Option<u32> {
+        Fake.glyph(font, ch)
+    }
+
+    fn advance(&self, font: FontId, glyph: u32) -> Option<u16> {
+        Fake.advance(font, glyph)
+    }
+}
+
 /// [`Fake`] fonts whose hhea line has a gap of 100 of the em's 1000 units: the hhea line with
 /// its gap is 1,100 units over a win line of 1,000, so the face's single line holds an external
 /// leading of 100 units above its win ascent.
@@ -370,6 +404,7 @@ pub(super) fn base_context<'a>(styles: &'a Styles, settings: &'a Settings) -> Co
         file_name: None,
         properties: std::sync::Arc::default(),
         zone_minutes: 0,
+        screen: None,
         earlier: EarlierPass::default(),
         balloon_label: crate::body::TEST_PARAGRAPH_IDS.next(),
         art: &NO_ART,
@@ -932,8 +967,9 @@ pub(super) fn plain_line_box(
         height,
         text_height: height,
         baseline,
+        dots_baseline: None,
         text_bottom: baseline + descent,
-        single: false,
+        single: None,
         from_bottom: FromBottom::No,
         multiple: false,
         after: Length::ZERO,
@@ -941,6 +977,7 @@ pub(super) fn plain_line_box(
         rest: 0,
         twips: None,
         centered: None,
-        grid_ties: None,
+        grid_place: None,
+        fit_room: Length::ZERO,
     }
 }

@@ -290,3 +290,83 @@ export interface EditResult {
   /** Distinct warning messages emitted while patching. */
   warnings: string[];
 }
+
+/** A file of a call of a base tool of `foffice`, by its path from the root of the host's store. */
+export interface ToolFile {
+  /** The path, such as `Reports/2026/summary.docx`. */
+  path: string;
+  /** The bytes of the file. */
+  bytes: Uint8Array;
+}
+
+/**
+ * The files that a host gives a call of a base tool: the files that it reads, and the other
+ * paths of the store in the folders that it writes into, which a call without `overwrite` refuses
+ * to write. `toolNeeds()` names both.
+ */
+export interface ToolCallFiles {
+  files?: ToolFile[];
+  /**
+   * The paths of `folderReads` of `toolNeeds()` at which the store holds a folder: the call reads
+   * each as a folder, whose files are those of `files` under it.
+   */
+  folders?: string[];
+  taken?: string[];
+}
+
+/** What a call of a base tool needs of its host. */
+export interface ToolNeeds {
+  /** Whether the call lays out pages, and so needs fonts: `Renderer.callTool()` runs it. */
+  layout: boolean;
+  /**
+   * The files that the call reads, by their paths from the root of the store; a path of
+   * `folderReads` may name a folder.
+   */
+  reads: string[];
+  /**
+   * The paths of `reads` that the call reads as a folder where the store holds a folder, such as
+   * the `file` of `convert`. The host then gives the folder in `folders` of the call's files, and
+   * in their `files` each file under it, at any depth, whose extension is one of
+   * `folderExtensions`. The call writes the files of each folder under it into the same folder
+   * under a folder of `folders`, so the host gives the taken paths at any depth under those.
+   */
+  folderReads: string[];
+  /** The extensions of the files that the call reads in a folder, such as `docx`, in any case. */
+  folderExtensions: string[];
+  /** The folders that the call may write files into; the root is the empty path. */
+  folders: string[];
+}
+
+/**
+ * How a call of a base tool sends the HTTP requests that it needs, such as the upload of `report`
+ * to Fidelity Check. The call keeps every rule of the exchange; the host only moves the bytes.
+ */
+export interface ToolCallOptions {
+  /**
+   * Sends a request and gives its response; the global `fetch` when not given. A host refuses a
+   * request, such as one to an origin that it does not serve, by throwing: the call then fails
+   * with the error kind `network`.
+   */
+  fetch?: (request: Request) => Promise<Response>;
+}
+
+/** A block of the result of a call of a base tool after its JSON. */
+export type ToolBlock =
+  | { kind: "file"; path: string; mediaType: string }
+  | { kind: "text"; text: string }
+  | { kind: "image"; mediaType: "image/png"; png: Uint8Array };
+
+/** The result of a call of a base tool. */
+export interface ToolCallResult {
+  /** Whether the call failed. */
+  failed: boolean;
+  /**
+   * The JSON of the result's structured content (the reply, the warnings, the next step and what
+   * each image shows), or the error of a call that failed, as `error[KIND]: MESSAGE`.
+   */
+  text: string;
+  /** The blocks after the JSON, in order: none when the call failed. */
+  blocks: ToolBlock[];
+  /** The files that the call wrote, in order, which the host keeps in its store. */
+  written: ToolFile[];
+}

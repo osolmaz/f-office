@@ -1,5 +1,6 @@
-//! The configuration: the setup of Word's machine that changes its pages (its printer, its time
-//! zone, the separators of its numbers and its fonts) and the user's choice of the family that
+//! The configuration: the setup of Word's machine that changes its pages (its printer, its
+//! screen, its time zone, the separators of its numbers and its fonts) and the user's choice of
+//! the family that
 //! draws a family on this computer, and nothing else. Word's behaviors and numbers are the
 //! target's profile, which no configuration sets.
 //!
@@ -34,6 +35,9 @@ pub struct Configuration {
     /// The printer that Word lays out for.
     #[serde(default, skip_serializing_if = "is_default")]
     pub printer: Printer,
+    /// The screen of Word's machine.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub screen: Screen,
     /// The time zone of Word's machine, in minutes east of UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone_minutes: Option<i32>,
@@ -75,6 +79,46 @@ pub struct Printer {
     /// a printer of another resolution has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_offset: Option<PageOffset>,
+}
+
+/// The screen of Word's machine: Word draws the WMF picture of an inline VML picture on its
+/// pixels, each the screen's size in millimeters over its size in pixels long.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "development", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Screen {
+    /// The screen's size in pixels, across and down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixels: Option<[NonZeroU32; 2]>,
+    /// The screen's size in millimeters, across and down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub millimeters: Option<[NonZeroU32; 2]>,
+}
+
+/// A screen whose size in pixels and in millimeters are both known: the length of its pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenPixels {
+    pixels: [NonZeroU32; 2],
+    millimeters: [NonZeroU32; 2],
+}
+
+impl ScreenPixels {
+    /// The screen of `screen`, or the key that it lacks.
+    pub(crate) fn of(screen: Screen) -> Result<Self, &'static str> {
+        Ok(Self {
+            pixels: screen.pixels.ok_or("screen.pixels")?,
+            millimeters: screen.millimeters.ok_or("screen.millimeters")?,
+        })
+    }
+
+    /// The screen's pixels and millimeters across, then down.
+    pub(crate) const fn sides(self) -> [(NonZeroU32, NonZeroU32); 2] {
+        [
+            (self.pixels[0], self.millimeters[0]),
+            (self.pixels[1], self.millimeters[1]),
+        ]
+    }
 }
 
 /// A printer's page offset.
@@ -277,10 +321,12 @@ type Keys = Vec<String>;
 
 /// The keys of the configuration in the order of its fields: each the path of a value, or of a
 /// table of values by family name, such as `fonts.installed`.
-const KEYS: [&str; 8] = [
+const KEYS: [&str; 10] = [
     "target",
     "printer.dots_per_inch",
     "printer.page_offset",
+    "screen.pixels",
+    "screen.millimeters",
     "zone_minutes",
     "number_separators",
     "proofing_languages",

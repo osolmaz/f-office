@@ -54,6 +54,10 @@ pub(super) enum HeaderRoom {
     /// The room of the line between it and the row before it in the table, which stands at
     /// the foot of the page before.
     RowBefore,
+    /// The room of the line that a row that starts a page takes: the top line that its cells
+    /// set, else the table's top line. The part of a split row on a later page takes it where
+    /// the row would take [`HeaderRoom::RowBefore`] and the target says so.
+    PageTop,
 }
 
 /// A table after the cascade, with the x of its grid lines: the cells of each row with their
@@ -910,6 +914,7 @@ impl<'t> TableGrid<'t> {
             Above::Headers(HeaderRoom::RowBefore) => {
                 heavier(own, self.bottom_above(row, span.first, Above::Row))
             }
+            Above::Headers(HeaderRoom::PageTop) => own,
             Above::Row => self
                 .table_rules
                 .cells_above(|| heavier(own, self.widest_bottom_above(row, span)))
@@ -964,7 +969,13 @@ impl<'t> TableGrid<'t> {
                 // of the last of them.
                 let above = self.bottom_above(row, span.first, edges.above);
                 let top = heavier(mine.top, above);
-                let room_line = self.room_line(row, *span, edges.above, (mine.top, top));
+                // The part of a split row that takes the room of a row that starts a page keeps
+                // the room of that row's top line, under the line drawn above it.
+                let room_top = match edges.above {
+                    Above::Headers(HeaderRoom::PageTop) => self.page_top_line(row, *span),
+                    _ => mine.top,
+                };
+                let room_line = self.room_line(row, *span, edges.above, (room_top, top));
                 // A cell that goes on with a merge below the cell above it has no top line, but
                 // at the top of a page, or below the header rows that repeat there, it starts
                 // the region's part there and takes its own top line, as every cell of a row
@@ -972,10 +983,12 @@ impl<'t> TableGrid<'t> {
                 let joined_above = merged_above && edges.above == Above::Row;
                 let margins = self.margins(row, *span, largest);
                 let (own_room, edge_room) =
-                    self.top_rooms(row, *span, edges, (mine.top, room_line));
+                    self.top_rooms(row, *span, edges, (room_top, room_line));
                 let style = self.region_style(row, *span);
                 let shading = self.fill_shading(row, *span, &style, merged_above);
                 let left_margin_set = self.left_margin_set(row, span.cell, &style);
+                let (borders, box_lines) =
+                    self.slot_lines((row, i, *span), &own, above, joined_above);
                 Slot {
                     cell: span.cell,
                     prev_cell: i.checked_sub(1).and_then(|j| spans.get(j)).map(|s| s.cell),
@@ -1021,19 +1034,9 @@ impl<'t> TableGrid<'t> {
                         }
                     },
                     bottom_room: self.bottom_room(row, *span, mine.bottom),
-                    borders: if spacing.is_some() {
-                        Sides {
-                            top: mine.top.filter(|_| !joined_above),
-                            ..mine
-                        }
-                    } else {
-                        let drawn = self.drawn_borders(&own, i, above);
-                        Sides {
-                            top: drawn.top.filter(|_| !joined_above),
-                            ..drawn
-                        }
-                    },
+                    borders,
                     own_borders: mine,
+                    box_lines,
                     top_parts: self.slot_top_parts(row, *span, mine.top, (joined_above, edges)),
                     gaps: spacing.map(|s| Gaps {
                         left: if i == 0 { s * 2 } else { s },
@@ -1310,6 +1313,36 @@ impl<'t> TableGrid<'t> {
             .fold(None, heavier)
     }
 
+    /// The lines whose room the cell `i` of `row`, at `span`, keeps and the lines of its own box,
+    /// without a top line where it goes on with a merge below the cell above it
+    /// (`joined_above`), of the cells' own lines `own` and the bottom line `above` of the cell
+    /// above it. With cell spacing, the room is that of its own lines and its box draws the
+    /// lines that the target gives a box ([`TableRules::inside_box_sides`]), else its own;
+    /// without, the room is that of the lines that the table draws ([`Self::drawn_borders`]).
+    fn slot_lines(
+        &self,
+        (row, i, span): (usize, usize, Span),
+        own: &[Sides<Option<Border>>],
+        above: Option<Border>,
+        joined_above: bool,
+    ) -> (Sides<Option<Border>>, Sides<Option<Border>>) {
+        let mine = own.get(i).copied().unwrap_or_default();
+        let (kept, lines) = if self.spacing().is_some() {
+            let lines = self
+                .table_rules
+                .inside_box_sides(|| self.inside_box_sides(row, span))
+                .unwrap_or(mine);
+            (mine, lines)
+        } else {
+            (self.drawn_borders(own, i, above), mine)
+        };
+        let cut = |sides: Sides<Option<Border>>| Sides {
+            top: sides.top.filter(|_| !joined_above),
+            ..sides
+        };
+        (cut(kept), cut(lines))
+    }
+
     /// The lines that the cell `i` of a row draws without cell spacing, of the cells' own lines
     /// `own`: its top line against the bottom line `above` of the cell above it, its left and
     /// right lines against the right line of the cell before it and the left line of the cell
@@ -1535,12 +1568,8 @@ impl<'t> TableGrid<'t> {
         let own = self.own_sides(row, span);
         let (first_cell, last_cell) = self.row_end_sides(row, span);
         let last_row = row + 1 >= self.table.rows.len() || edges.foot;
-        // A side of the empty `none` gives way to the table's line, over the line of a region.
         let pick = |own: Option<Side>, outer: bool, edge: Option<Side>, inside: Option<Side>| {
-            own.filter(|side| *side != Side::None)
-                .or(if outer { edge } else { inside })
-                .and_then(Side::line)
-                .map(|border| self.table_rules.table_border(border))
+            self.side_or_table(own, if outer { edge } else { inside })
         };
         Sides {
             top: pick(
@@ -1552,6 +1581,41 @@ impl<'t> TableGrid<'t> {
             left: pick(own.left, first_cell, table.left, table.inside_v),
             bottom: pick(own.bottom, last_row, table.bottom, table.inside_h),
             right: pick(own.right, last_cell, table.right, table.inside_v),
+        }
+    }
+
+    /// The top line that the cell of `span` in row `row` takes where the row starts a page: the
+    /// top line that the cell sets, else the table's top line.
+    fn page_top_line(&self, row: usize, span: Span) -> Option<Border> {
+        let edges = PageEdges {
+            above: Above::Nothing,
+            foot: false,
+        };
+        self.own_borders(row, span, edges).top
+    }
+
+    /// The line of a cell's side whose own side is `own`, else the table's line `table` there.
+    /// A side of the empty `none` gives way to the table's line, over the line of a region.
+    fn side_or_table(&self, own: Option<Side>, table: Option<Side>) -> Option<Border> {
+        own.filter(|side| *side != Side::None)
+            .or(table)
+            .and_then(Side::line)
+            .map(|border| self.table_rules.table_border(border))
+    }
+
+    /// The lines of the own box of the cell of `span` in row `row` of a table with cell
+    /// spacing, where each side that the cell does not set takes the table's inside line of its
+    /// direction, the inside horizontal line on top and at the bottom and the inside vertical
+    /// line on the left and right, at the table's edges as well; none where the table has no
+    /// such line.
+    fn inside_box_sides(&self, row: usize, span: Span) -> Sides<Option<Border>> {
+        let table = &self.row_borders(row);
+        let own = self.own_sides(row, span);
+        Sides {
+            top: self.side_or_table(own.top, table.inside_h),
+            left: self.side_or_table(own.left, table.inside_v),
+            bottom: self.side_or_table(own.bottom, table.inside_h),
+            right: self.side_or_table(own.right, table.inside_v),
         }
     }
 

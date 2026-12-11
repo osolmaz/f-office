@@ -14,9 +14,9 @@ use f_office_xml::NodeId;
 use super::{
     AxisTitles, BarPointFill, ChartGroup, ChartModel, ChartReason, ChartSeries, Columns,
     DataLabelPosition, DrawingMlWarning, DrawnLines, ElementLook, FILLS, Flag, Group, LabelMarkup,
-    LineJoin, Look, Part, PatternFill, PieLabelPlace, PlotRules, Series, SeriesFill, SetScale,
-    SliceFill, SliceOutline, StyleLineMode, StylePalette, categories_of, category_names,
-    drawn_legend, drawn_title, plot_place, read_value, style_color_for,
+    LeaderLines, LineJoin, Look, Part, PatternFill, PieLabelPlace, PlotRules, Series, SeriesDash,
+    SeriesFill, SetScale, SliceFill, SliceOutline, StyleLineMode, StylePalette, categories_of,
+    category_names, drawn_legend, drawn_title, plot_place, read_value, style_color_for,
 };
 use crate::ns::{A, C};
 use crate::params::{
@@ -48,6 +48,9 @@ pub(super) struct PieGroup {
     outlines: WrittenOutlines,
     /// Where the first series' data labels stand.
     label_position: DataLabelPosition,
+    /// The leader lines that the first series' data labels show, with the warnings of reading
+    /// their look, or `None` when they show none.
+    leader_lines: Option<Look<LeaderLines>>,
 }
 
 /// The outlines that a series of a pie and its points write in their shape properties
@@ -208,12 +211,13 @@ impl PieGroup {
             .map_or_else(PiePoints::default, |&ser| points_of(reader, ser));
         let doc = reader.doc;
         let uniform_colors = Flag::of(doc, node, "varyColors") == Flag::Off;
-        let label_position = series
+        let first_labels = series
             .first()
-            .and_then(|&ser| doc.child(ser, C, "dLbls").or(group_labels))
-            .map_or(DataLabelPosition::Default, |labels| {
-                DataLabelPosition::for_pie(doc, labels)
-            });
+            .and_then(|&ser| doc.child(ser, C, "dLbls").or(group_labels));
+        let label_position = first_labels.map_or(DataLabelPosition::Default, |labels| {
+            DataLabelPosition::for_pie(doc, labels)
+        });
+        let leader_lines = first_labels.and_then(|labels| leader_lines_of(reader, labels));
         let series = series
             .into_iter()
             .map(|ser| {
@@ -230,8 +234,38 @@ impl PieGroup {
             point_explosions: points.point_explosions,
             outlines: points.outlines,
             label_position,
+            leader_lines,
         }
     }
+}
+
+/// The leader lines that the data labels `labels` (`c:dLbls`) show: `None` when their flag
+/// (`c:showLeaderLines`) is off, or missing and read as off as the target reads a chart flag that
+/// the part does not write; else the line of their shape properties (`c:leaderLines/c:spPr/a:ln`)
+/// with its preset dash, or none when the part writes no line, with the warnings of reading it.
+fn leader_lines_of(reader: &PartReader, labels: NodeId) -> Option<Look<LeaderLines>> {
+    let doc = reader.doc;
+    if !Flag::of(doc, labels, "showLeaderLines").reads_on(reader.missing_chart_flags(), false) {
+        return None;
+    }
+    let props = doc
+        .child(labels, C, "leaderLines")
+        .and_then(|lines| doc.child(lines, C, "spPr"));
+    let mut warnings = Warnings::new();
+    let lines = match props.and_then(|props| Some((props, doc.child(props, A, "ln")?))) {
+        Some((props, ln)) => LeaderLines {
+            look: Some(ShapeLook::read_line(doc, Some(props), &mut warnings)),
+            dash: match SeriesDash::read(doc, ln) {
+                SeriesDash::Preset(dash) => Some(dash),
+                SeriesDash::Solid | SeriesDash::Other => None,
+            },
+        },
+        None => LeaderLines {
+            look: None,
+            dash: None,
+        },
+    };
+    Some(Warned::new(lines, warnings))
 }
 
 impl PieGroup {
@@ -335,7 +369,8 @@ impl DoughnutGroup {
 }
 
 /// The positions at which a pie accepts data labels into layout (`Default` and `BestFit` are
-/// placed when moved by a per-point manual layout; unmoved `BestFit` labels fail closed in layout).
+/// placed at the best fit on a flat pie, and when moved by a per-point manual layout on a 3-D pie;
+/// unmoved `BestFit` labels of a 3-D pie fail closed in layout).
 const PIE_LABEL_POSITIONS: [DataLabelPosition; 5] = [
     DataLabelPosition::Default,
     DataLabelPosition::BestFit,
@@ -530,6 +565,10 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
         name: first.name,
         labels,
     }];
+    let leaders = pie.leader_lines.map(|lines| {
+        warnings.extend(lines.warnings, std::convert::identity);
+        Box::new(lines.value)
+    });
     let group = ChartGroup::Pie {
         first_angle: pie.first_angle,
         view: pie.view,
@@ -537,6 +576,7 @@ pub(super) fn part(chart: ChartModel, rules: PlotRules) -> Result<Look<Part>, Ch
         outlines,
         labels: label_place,
         explosion,
+        leaders,
     };
     radial_part(
         RadialFrame {
@@ -726,8 +766,11 @@ fn radial_part(
             label_size,
             legend_size: label_size,
             value_label_size: label_size,
+            text_size: frame.text.size(None),
+            text_font: frame.text.font(None),
             font: legend.font.clone(),
             category_font: None,
+            category_complex_font: None,
             axis_styles: super::AxisStyles::default(),
             gridlines: None,
             minor_gridlines: None,
@@ -746,6 +789,7 @@ fn radial_part(
             value_label_fill: None,
             category_label_fill: None,
             legend_font: legend.font,
+            legend_complex_font: legend.complex_font,
             legend_fill: legend.fill.value,
             legend_text: legend.text,
             other_labels: false,

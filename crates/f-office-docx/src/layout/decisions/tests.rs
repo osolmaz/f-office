@@ -1,8 +1,9 @@
 //! The layout's target decisions on the variants of their quirks.
 
 use super::{
-    ChartUnits, SliceStroke, TableRules, area_share, chart_unit_label, chart_units, end_space_fit,
-    inline_picture_cut, kept_end_spaces, play_emf, property_date, share_size,
+    ChartUnits, GridTies, SliceStroke, TableRules, area_share, chart_unit_label, chart_units,
+    end_space_fit, grid_single_parts, inline_picture_cut, kept_end_spaces, lowered_picture_ascent,
+    own_size_share, play_emf, play_wmf, property_date, screen_form_share, share_size,
     shrinks_marks_of_every_line, single_underline, slice_stroke, top_band_rows, vml_metafile_shift,
 };
 use crate::chart::{
@@ -16,8 +17,9 @@ use crate::mode::{CompatibilityMode, ModeRules};
 use crate::profile::Profile;
 use crate::quirks::{
     AreaShare, CellTopBand, ChartDisplayUnits, ChartSliceOutline, ChartUnitLabel,
-    EastAsianUnderline, EmfFrameSpan, InlinePictureClip, MarkShrinkBefore15, PercentCellRounding,
-    PropertyDateZone, RightToLeftEndSpace, ShareSize, VmlPictureRoom,
+    EastAsianUnderline, EmfFrameSpan, GridSingleLine, GridStepsTop, InlinePictureClip,
+    LoweredPictureAscent, MarkShrinkBefore15, PercentCellRounding, PropertyDateZone,
+    RightToLeftEndSpace, ShareSize, VmlPictureRoom, WmfForm,
 };
 use f_office_drawingml::shape::{CompoundLine, Geometry, ShapeLook};
 use f_office_drawingml::theme::ShapeTheme;
@@ -296,8 +298,10 @@ fn unit_label() -> Box<crate::chart::AxisTitle> {
     Box::new(crate::chart::AxisTitle {
         size: 20,
         text: crate::chart::TitleText {
+            kern: 0,
             lines: vec!["Millions".to_owned()],
             font: crate::props::FontRef::MinorLatin,
+            complex: crate::chart::ComplexText::default(),
             bold: true,
             italic: false,
             fill: None,
@@ -474,4 +478,275 @@ fn spreads_the_rounding_residual_of_percent_cells_from_the_first_column_where_th
     );
     assert_eq!(spread.percent_twips(9004, &quarters, 5000), [2251; 4]);
     assert_eq!(spread.percent_twips(9004, &[], 5000), Vec::<i64>::new());
+}
+
+#[test]
+fn takes_the_top_of_a_grid_line_from_the_sum_where_the_target_says_so() {
+    // On a pitch of 360 twips, which binary fixed-point points hold exactly, a half goes down
+    // the page by the pitch; with `FixedPointSum` the sum decides the top.
+    let twips = |value| Length::from_twips(value).unwrap();
+    let parts = (twips(240), twips(60));
+    let ties = |variant| {
+        let profile = Profile::base()
+            .with_variant(GridSingleLine::PartsRounded)
+            .with_variant(variant);
+        let device = profile.device();
+        grid_single_parts(&profile.quirks(), &device, parts, twips(360)).map(|(_, ties)| ties)
+    };
+    let down = crate::grid::Rounding::HalfUp;
+    assert_eq!(ties(GridStepsTop::PitchTies), Some(GridTies::Pitch(down)));
+    assert_eq!(
+        ties(GridStepsTop::FixedPointSum),
+        Some(GridTies::FixedPointSum(down))
+    );
+}
+
+/// A WMF file with a placeable header of `size` logical units at `inch` units an inch, holding
+/// `records`, each its function and its 16-bit words.
+fn placeable_wmf(size: (i16, i16), inch: u16, records: &[(u16, Vec<i16>)]) -> Vec<u8> {
+    placeable_wmf_at((0, 0), size, inch, records)
+}
+
+/// A WMF file whose placeable header's bounding box starts at `origin` and is `size` logical
+/// units at `inch` units an inch, holding `records`, each its function and its 16-bit words.
+fn placeable_wmf_at(
+    origin: (i16, i16),
+    size: (i16, i16),
+    inch: u16,
+    records: &[(u16, Vec<i16>)],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (function, words) in records {
+        body.extend_from_slice(&u32::try_from(3 + words.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(&function.to_le_bytes());
+        for word in words {
+            body.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    // META_EOF.
+    body.extend_from_slice(&3_u32.to_le_bytes());
+    body.extend_from_slice(&0_u16.to_le_bytes());
+    let mut file = Vec::new();
+    file.extend_from_slice(&0x9AC6_CDD7_u32.to_le_bytes());
+    file.extend_from_slice(&0_u16.to_le_bytes());
+    for side in [origin.0, origin.1, origin.0 + size.0, origin.1 + size.1] {
+        file.extend_from_slice(&side.to_le_bytes());
+    }
+    file.extend_from_slice(&inch.to_le_bytes());
+    file.extend_from_slice(&[0; 6]);
+    // META_HEADER: a file in memory, 9 words of header, version 0x0300, then its size in words,
+    // no objects, no largest record and no parameters.
+    for word in [1_u16, 9, 0x0300] {
+        file.extend_from_slice(&word.to_le_bytes());
+    }
+    file.extend_from_slice(&u32::try_from(9 + body.len() / 2).unwrap().to_le_bytes());
+    file.extend_from_slice(&[0; 8]);
+    file.extend(body);
+    file
+}
+
+/// `META_STRETCHDIB` of a bitmap of one blue pixel over `left`, `top`, `width` and `height`.
+fn stretch_dib(left: i16, top: i16, width: i16, height: i16) -> (u16, Vec<i16>) {
+    let mut dib = Vec::new();
+    for value in [40_i32, 1, 1] {
+        dib.extend_from_slice(&value.to_le_bytes());
+    }
+    dib.extend_from_slice(&1_u16.to_le_bytes());
+    dib.extend_from_slice(&24_u16.to_le_bytes());
+    dib.extend_from_slice(&[0; 24]);
+    dib.extend_from_slice(&[200, 90, 30, 0]);
+    let mut words = vec![0x0020, 0x00CC, 0, 1, 1, 0, 0, height, width, top, left];
+    words.extend(
+        dib.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair)),
+    );
+    (0x0F43, words)
+}
+
+#[test]
+fn fills_the_window_over_the_held_size_in_whole_pixels() {
+    // A screen of 2,560 by 1,600 pixels over 344 by 215 mm, whose pixel is 0.380906 pt.
+    let whole = |values: [u32; 2]| values.map(|value| std::num::NonZeroU32::new(value).unwrap());
+    let screen = crate::configuration::ScreenPixels::of(crate::configuration::Screen {
+        pixels: Some(whole([2_560, 1_600])),
+        millimeters: Some(whole([344, 215])),
+    })
+    .unwrap();
+    // 1,000 by 800 units at 1,440 an inch: 1,763 by 1,411 hundredths of a millimeter, rounded
+    // down, which are 131.200 by 105.004 pixels of 0.134375 mm; the window fills 131 by 105 of
+    // them, which are 131.80 by 106.00 of the form's 132 by 106 whole pixels.
+    let file = placeable_wmf((1_000, 800), 1_440, &[rectangle_of_window()]);
+    // The share is 131 over 131.200 (1,763 * 2,560 / 34,400) across and 105 over 105.004
+    // (1,411 * 1,600 / 21,500) down.
+    assert_eq!(
+        screen_form_share(screen, &file),
+        f_office_emf::WindowShare::new(
+            (131 * 34_400, 1_763 * 2_560),
+            (105 * 21_500, 1_411 * 1_600)
+        )
+    );
+    // 100 by 80 units at 96 an inch: 2,645 by 2,116 hundredths of a millimeter, rounded down,
+    // which are 196.837 by 157.470 pixels; the window fills the nearest whole pixels, 197 across,
+    // rounded up, by 157 down, rounded down.
+    let bitmap = placeable_wmf((100, 80), 96, &[stretch_dib(0, 0, 100, 80)]);
+    assert_eq!(
+        screen_form_share(screen, &bitmap),
+        f_office_emf::WindowShare::new(
+            (197 * 34_400, 2_645 * 2_560),
+            (157 * 21_500, 2_116 * 1_600)
+        )
+    );
+    assert_eq!(screen_form_share(screen, &file[22..]), None);
+}
+
+#[test]
+fn starts_a_drawingml_picture_window_at_its_origin_on_whole_pixels() {
+    // A screen of 2,560 by 1,600 pixels over 344 by 215 mm, whose pixel is 0.380906 pt.
+    let whole = |values: [u32; 2]| values.map(|value| std::num::NonZeroU32::new(value).unwrap());
+    let screen = crate::configuration::ScreenPixels::of(crate::configuration::Screen {
+        pixels: Some(whole([2_560, 1_600])),
+        millimeters: Some(whole([344, 215])),
+    })
+    .unwrap();
+    // A bounding box of 47 by 65 units at 72 an inch from 238 and 539: its own size is 123.390
+    // (30,561,280 over 247,680) by 170.646 (26,416,000 over 154,800) pixels, whose window fills
+    // 123 by 171. Its origin is 624.827 and 1,415.049 pixels, 625 and 1,415 whole, and 8,396
+    // and 19,015 hundredths of a millimeter held, 624.819 and 1,415.070 pixels: the window
+    // starts 6,240 over 34,400 pixels right of the box's corner and 1,500 over 21,500 above it.
+    let file = placeable_wmf_at((238, 539), (47, 65), 72, &[]);
+    assert_eq!(
+        own_size_share(screen, &file),
+        f_office_emf::WindowShare::new((123 * 247_680, 30_561_280), (171 * 154_800, 26_416_000))
+            .and_then(|share| share.starting_at(
+                (6_240 * 247_680, 34_400 * 30_561_280),
+                (-1_500 * 154_800, 21_500 * 26_416_000)
+            ))
+    );
+    // 333 units at 72 an inch are 11,747.5 hundredths of a millimeter, held as 11,747, a half
+    // down: 874.195 pixels, from the whole 874 of the exact 874.233. -250 units are -8,819
+    // hundredths, -656.298 pixels, from the whole -656 of the exact -656.331.
+    let tie = placeable_wmf_at((333, -250), (144, 72), 72, &[]);
+    assert_eq!(
+        own_size_share(screen, &tie),
+        f_office_emf::WindowShare::new((378 * 247_680, 93_634_560), (189 * 154_800, 29_260_800))
+            .and_then(|share| share.starting_at(
+                (-6_720 * 247_680, 34_400 * 93_634_560),
+                (6_400 * 154_800, 21_500 * 29_260_800)
+            ))
+    );
+}
+
+#[test]
+fn starts_the_window_of_a_file_with_a_palette_at_the_box_corner() {
+    let whole = |values: [u32; 2]| values.map(|value| std::num::NonZeroU32::new(value).unwrap());
+    let screen = crate::configuration::ScreenPixels::of(crate::configuration::Screen {
+        pixels: Some(whole([2_560, 1_600])),
+        millimeters: Some(whole([344, 215])),
+    })
+    .unwrap();
+    // The file of the test above, with a palette of one color (`META_CREATEPALETTE`: version
+    // 0x0300, one entry) before its end: the window keeps its span and starts at the corner.
+    let palette = (0x00F7, vec![0x0300, 1, 0, 0]);
+    let file = placeable_wmf_at((238, 539), (47, 65), 72, &[palette]);
+    assert!(f_office_emf::creates_palette(&file));
+    assert_eq!(
+        own_size_share(screen, &file),
+        f_office_emf::WindowShare::new((123 * 247_680, 30_561_280), (171 * 154_800, 26_416_000))
+    );
+}
+
+/// `META_RECTANGLE` over the window of 1,000 by 800 units.
+fn rectangle_of_window() -> (u16, Vec<i16>) {
+    (0x041B, vec![800, 1_000, 0, 0])
+}
+
+/// For each target whose profile has a screen, what `play_wmf` draws of `file` in a frame of 50
+/// by 40 pt under `WmfForm::ScreenForm` and under `WmfForm::WholeBox`, for a VML picture when
+/// `from_vml` is set and for a DrawingML picture otherwise.
+fn drawn_on_screens(
+    from_vml: bool,
+    file: &[u8],
+) -> Vec<(Vec<f_office_emf::Drawing>, Vec<f_office_emf::Drawing>)> {
+    let frame = f_office_emf::Frame {
+        x: Length::ZERO,
+        y: Length::ZERO,
+        width: Length::from_points(50).unwrap(),
+        height: Length::from_points(40).unwrap(),
+    };
+    crate::Target::all()
+        .filter_map(|target| {
+            let profile = Profile::of(target).unwrap();
+            let own = profile.screen()?;
+            let drawn = |quirks| {
+                play_wmf(&quirks, Some(own), from_vml, file, frame)
+                    .unwrap()
+                    .value
+            };
+            Some((
+                drawn(profile.with_variant(WmfForm::ScreenForm).quirks()),
+                drawn(profile.with_variant(WmfForm::WholeBox).quirks()),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn plays_a_vml_picture_window_over_its_share_only_where_the_target_draws_on_a_screen() {
+    let file = placeable_wmf((1_000, 800), 1_440, &[rectangle_of_window()]);
+    let drawn = drawn_on_screens(true, &file);
+    // A target that draws on the screen needs one: each target whose profile has one.
+    assert!(!drawn.is_empty(), "no target draws on a screen");
+    for (form, whole) in drawn {
+        assert_ne!(form, whole);
+    }
+    // One bitmap over the whole window fills the frame; one that reaches past it does not, nor
+    // one after a fill.
+    let over = placeable_wmf((1_000, 800), 1_440, &[stretch_dib(0, 0, 1_000, 800)]);
+    for (form, whole) in drawn_on_screens(true, &over) {
+        assert_eq!(form, whole);
+    }
+    let past = placeable_wmf((1_000, 800), 1_440, &[stretch_dib(0, 0, 1_013, 800)]);
+    let filled = placeable_wmf(
+        (1_000, 800),
+        1_440,
+        &[rectangle_of_window(), stretch_dib(0, 0, 1_000, 800)],
+    );
+    for (form, whole) in drawn_on_screens(true, &past)
+        .into_iter()
+        .chain(drawn_on_screens(true, &filled))
+    {
+        assert_ne!(form, whole);
+    }
+}
+
+#[test]
+fn plays_a_drawingml_picture_window_over_its_own_share_where_the_target_draws_on_a_screen() {
+    let file = placeable_wmf((1_000, 800), 1_440, &[rectangle_of_window()]);
+    let drawingml = drawn_on_screens(false, &file);
+    assert!(!drawingml.is_empty(), "no target draws on a screen");
+    // A DrawingML picture's file fills its own share, not the share of a VML picture.
+    for ((form, whole), (vml_form, _)) in drawingml.iter().zip(drawn_on_screens(true, &file)) {
+        assert_ne!(form, whole);
+        assert_ne!(*form, vml_form);
+    }
+    // One bitmap over the whole window of a DrawingML picture keeps its share.
+    let over = placeable_wmf((1_000, 800), 1_440, &[stretch_dib(0, 0, 1_000, 800)]);
+    for (form, whole) in drawn_on_screens(false, &over) {
+        assert_ne!(form, whole);
+    }
+}
+
+#[test]
+fn lowered_picture_ascent_follows_its_variant() {
+    for target in crate::Target::all() {
+        let profile = Profile::of(target).unwrap();
+        let whole = profile
+            .with_variant(LoweredPictureAscent::WholeDots)
+            .quirks();
+        let exact = profile.with_variant(LoweredPictureAscent::Exact).quirks();
+        assert_eq!(lowered_picture_ascent(&whole, || 161), Some(161));
+        assert_eq!(lowered_picture_ascent(&exact, || 161), None);
+    }
 }

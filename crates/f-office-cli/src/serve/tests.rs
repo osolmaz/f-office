@@ -734,9 +734,9 @@ async fn mcp_rejects_browser_cookie_and_lists_tools_and_resources() {
     );
     assert_eq!(code, 200);
     let tools_json = msgs[0]["result"]["tools"].to_string();
-    assert!(tools_json.contains("workspace_state"));
-    assert!(tools_json.contains("open_document"));
-    assert!(tools_json.contains("focus_document"));
+    assert!(tools_json.contains("\"status\""));
+    assert!(tools_json.contains("\"open\""));
+    assert!(tools_json.contains("\"focus\""));
     assert!(tools_json.contains("\"edit\""));
 
     let (code, _, res_msgs) = mcp_http_call(
@@ -772,7 +772,7 @@ async fn streamable_http_mcp_coediting_open_select_edit_and_undo() {
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
-            "params": { "name": "open_document", "arguments": { "file": doc_path } }
+            "params": { "name": "open", "arguments": { "file": doc_path } }
         }),
     );
     assert_eq!(code, 200);
@@ -799,7 +799,7 @@ async fn streamable_http_mcp_coediting_open_select_edit_and_undo() {
             "jsonrpc": "2.0",
             "id": 5,
             "method": "tools/call",
-            "params": { "name": "workspace_state", "arguments": {} }
+            "params": { "name": "status", "arguments": {} }
         }),
     );
     assert_eq!(code, 200);
@@ -860,7 +860,7 @@ async fn stdio_proxy_forwards_json_rpc_to_live_server() {
     let input = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"stdio-test\",\"version\":\"1.0\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_state\",\"arguments\":{}}}\n"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":{}}}\n"
     );
     let mut reader = std::io::Cursor::new(input.as_bytes());
     let mut out = Vec::new();
@@ -872,7 +872,7 @@ async fn stdio_proxy_forwards_json_rpc_to_live_server() {
     );
     assert!(
         text.contains("\"workspace\""),
-        "missing workspace_state reply: {text}"
+        "missing status reply: {text}"
     );
     srv.stop().await;
 }
@@ -1091,7 +1091,7 @@ async fn stdio_proxy_reinitializes_transparently_after_404_session_loss() {
     let input = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"reconnect-test\",\"version\":\"1.0\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"workspace_state\",\"arguments\":{}}}\n"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"status\",\"arguments\":{}}}\n"
     );
     let mut reader = std::io::Cursor::new(input.as_bytes());
     let mut out = Vec::new();

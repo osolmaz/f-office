@@ -3,11 +3,11 @@
 //! makes them for its one call at the step where that command needs them, and the MCP server
 //! makes them at its start for all its calls.
 
-use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use f_office::edit::EditLimits;
-use f_office::{FontDatabase, Target};
+use f_office::{FontDatabase, HyphenationPatterns, Target};
 
 use crate::Environment;
 use crate::configuration::{self, Layered};
@@ -15,6 +15,7 @@ use crate::failure::{ErrorKind, Failure};
 use crate::fonts;
 use crate::http;
 use crate::output::Notes;
+use crate::store::{FileStore, LocalFiles};
 
 /// The global options of `foffice`: the target, the layers of the configuration and the font
 /// folders.
@@ -35,8 +36,10 @@ pub(crate) struct GlobalOptions {
     pub(crate) allow: Vec<PathBuf>,
 }
 
-/// What every call of one process shares: the options, the configuration, the fonts and the
-/// limits of edit lists.
+/// What every call of one process shares: the options, the configuration, the fonts, the limits
+/// of edit lists and the file store. A host without fonts runs only the calls that need no
+/// layout, and its replies leave out what only the layout gives. A host without a file system
+/// (**Tool host**) gives its file store, its fonts and its hyphenation patterns.
 #[derive(Debug)]
 pub(crate) struct Context {
     /// The global options.
@@ -47,10 +50,15 @@ pub(crate) struct Context {
     layered: OnceLock<Layered>,
     /// The fonts, once loaded.
     fonts: OnceLock<FontDatabase>,
+    /// Whether the host has fonts, and so lays out every call that opens a file.
+    lays_out: bool,
+    /// The hyphenation patterns of a host that loads them itself, in place of those that the
+    /// engine compiles in.
+    hyphenation_patterns: Option<HyphenationPatterns>,
     /// The limits of edit lists.
     pub(crate) limits: EditLimits,
-    /// The `--allow` folders, each resolved through its links.
-    allowed: Vec<PathBuf>,
+    /// Where the calls read and write files.
+    files: Arc<dyn FileStore>,
     /// The HTTP `User-Agent` value identifying `foffice` and any detected agent harness.
     user_agent: String,
 }
@@ -69,31 +77,54 @@ impl Context {
     ///
     /// A usage failure when an `--allow` folder does not exist or is not a folder.
     pub(crate) fn new(options: GlobalOptions, environment: &Environment) -> Result<Self, Failure> {
-        let allowed = (options.allow.iter())
-            .map(|folder| {
-                std::fs::canonicalize(folder)
-                    .ok()
-                    .filter(|resolved| resolved.is_dir())
-                    .ok_or_else(|| {
-                        Failure::new(
-                            ErrorKind::Usage,
-                            format!(
-                                "--allow {}: not a folder that exists: name a folder that the \
-                                 calls may read and write in",
-                                folder.display()
-                            ),
-                        )
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let files = Arc::new(LocalFiles::new(&options.allow)?);
         Ok(Self {
             options,
             system_fonts: environment.system_fonts.clone(),
             layered: OnceLock::new(),
             fonts: OnceLock::new(),
+            lays_out: true,
+            hyphenation_patterns: None,
             limits: EditLimits::default(),
-            allowed,
+            files,
             user_agent: http::user_agent(environment.agent_name.as_deref()),
+        })
+    }
+
+    /// The context of a host without a file system: its calls read and write the files of
+    /// `files`, lay out with `layout`, its fonts and its hyphenation patterns, when it has them,
+    /// and else run only the calls that need no layout. The host reads no configuration file
+    /// and no font folder, so the target is the default one.
+    pub(crate) fn for_host(
+        files: Arc<dyn FileStore>,
+        layout: Option<(FontDatabase, HyphenationPatterns)>,
+    ) -> Self {
+        let (fonts, hyphenation_patterns) = match layout {
+            Some((fonts, patterns)) => (OnceLock::from(fonts), Some(patterns)),
+            None => (OnceLock::new(), None),
+        };
+        Self {
+            options: GlobalOptions::default(),
+            system_fonts: Vec::new(),
+            layered: OnceLock::new(),
+            lays_out: fonts.get().is_some(),
+            fonts,
+            hyphenation_patterns,
+            limits: EditLimits::default(),
+            files,
+            user_agent: http::user_agent(None),
+        }
+    }
+
+    /// The context of a host without fonts, which runs only the calls that need no layout.
+    #[cfg(test)]
+    pub(crate) fn without_fonts(
+        options: GlobalOptions,
+        environment: &Environment,
+    ) -> Result<Self, Failure> {
+        Ok(Self {
+            lays_out: false,
+            ..Self::new(options, environment)?
         })
     }
 
@@ -103,35 +134,15 @@ impl Context {
         &self.user_agent
     }
 
-    /// Checks that the call may read or write `path`: that it lies in an `--allow` folder, when
-    /// there is one. A path that exists counts where its links lead; a path that does not exist
-    /// yet counts through its nearest folder that exists, and the rest of it may hold no `..`.
-    ///
-    /// # Errors
-    ///
-    /// A failure of [`ErrorKind::PathNotAllowed`] when the path lies outside every `--allow`
-    /// folder.
-    pub(crate) fn check_allowed(&self, path: &Path) -> Result<(), Failure> {
-        if self.allowed.is_empty() {
-            return Ok(());
-        }
-        let inside = resolved(path)
-            .is_some_and(|path| self.allowed.iter().any(|folder| path.starts_with(folder)));
-        if inside {
-            return Ok(());
-        }
-        let folders: Vec<String> = (self.allowed.iter())
-            .map(|folder| folder.display().to_string())
-            .collect();
-        Err(Failure::new(
-            ErrorKind::PathNotAllowed,
-            format!(
-                "{} lies outside the folders that the calls may use: {}: name a path in one of \
-                 them",
-                path.display(),
-                folders.join(", ")
-            ),
-        ))
+    /// Where the calls read and write files.
+    pub(crate) fn files(&self) -> &dyn FileStore {
+        self.files.as_ref()
+    }
+
+    /// The hyphenation patterns of a host that loads them itself, or none when the layout takes
+    /// those that the engine compiles in.
+    pub(crate) fn hyphenation_patterns(&self) -> Option<&HyphenationPatterns> {
+        self.hyphenation_patterns.as_ref()
     }
 
     /// The configuration, read on the first call.
@@ -147,13 +158,21 @@ impl Context {
         Ok(self.layered.get_or_init(|| layered))
     }
 
-    /// The fonts: those of `--fonts`, then those of the system unless `--no-system-fonts`,
-    /// loaded on the first call with the warnings of the font files on `notes`.
+    /// The fonts of a call that needs the layout: those of `--fonts`, then those of the system
+    /// unless `--no-system-fonts`, loaded on the first call with the warnings of the font files
+    /// on `notes`.
     ///
     /// # Errors
     ///
-    /// When a font folder cannot be read or no font file is found.
+    /// When the host has no fonts, a font folder cannot be read or no font file is found.
     pub(crate) fn fonts(&self, notes: &mut dyn Notes) -> Result<&FontDatabase, Failure> {
+        if !self.lays_out {
+            return Err(Failure::new(
+                ErrorKind::NoFonts,
+                "this call needs the layout of the pages, and this host has no fonts: run it \
+                 where F-Office has fonts",
+            ));
+        }
         if let Some(fonts) = self.fonts.get() {
             return Ok(fonts);
         }
@@ -165,23 +184,21 @@ impl Context {
         let fonts = fonts::load(&self.options.fonts, system, notes)?;
         Ok(self.fonts.get_or_init(|| fonts))
     }
-}
 
-/// `path` made absolute against the working folder and resolved through its links: its longest
-/// start that exists, resolved, with the rest of the path, whose parts must all be names (no `..`
-/// and no `.`); none when no start of it exists or the rest holds another part.
-fn resolved(path: &Path) -> Option<PathBuf> {
-    let absolute = std::path::absolute(path).ok()?;
-    let parts: Vec<Component<'_>> = absolute.components().collect();
-    for split in (0..=parts.len()).rev() {
-        let (start, rest) = (parts.get(..split)?, parts.get(split..)?);
-        let Ok(resolved) = std::fs::canonicalize(start.iter().collect::<PathBuf>()) else {
-            continue;
-        };
-        if !rest.iter().all(|part| matches!(part, Component::Normal(_))) {
-            return None;
+    /// The fonts of a call that needs no layout: none when the host has no fonts, so that the
+    /// call reads its file without the layout.
+    ///
+    /// # Errors
+    ///
+    /// When a font folder cannot be read or no font file is found.
+    pub(crate) fn layout_fonts(
+        &self,
+        notes: &mut dyn Notes,
+    ) -> Result<Option<&FontDatabase>, Failure> {
+        if self.lays_out {
+            self.fonts(notes).map(Some)
+        } else {
+            Ok(None)
         }
-        return Some(rest.iter().fold(resolved, |path, part| path.join(part)));
     }
-    None
 }

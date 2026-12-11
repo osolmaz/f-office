@@ -957,6 +957,18 @@ pub struct Run {
     /// The tracked change of the run's properties (`w:rPrChange`), but for a run of removed
     /// text, whose change no balloon shows.
     pub(crate) format_change: Option<Box<RunChange>>,
+    /// The IDs of the comments whose range (from `w:commentRangeStart` to
+    /// `w:commentRangeEnd`, also across paragraphs) holds the run, in the order in which the
+    /// ranges start. Only the print with markup reads them, for the comments' fills.
+    pub(crate) comments: Vec<String>,
+    /// Whether the run is the label at the start of a comment's balloon on a target that lays
+    /// it out as a label of the paragraph, as a list label is: its glyphs size the line's
+    /// ascent but not its descent. No markup sets it; the balloons of a print with markup do.
+    pub(crate) label: bool,
+    /// A paragraph (`w:p`) inside a text element of the run, which ends a paragraph at the place
+    /// of this run, as the target reads it ([`crate::reader::settings::TextChild::Paragraph`]).
+    /// Such a run holds nothing else, and the paragraph's reader takes it out.
+    pub(crate) nested_paragraph: Option<NodeId>,
 }
 
 impl Run {
@@ -1126,8 +1138,9 @@ impl Run {
         }
     }
 
-    /// A run of `content` with the direct properties `props` and the character style and the
-    /// revision IDs of this run, such as a run that a part of this run's content starts.
+    /// A run of `content` with the direct properties `props` and the character style, the
+    /// revision IDs and the comments' ranges of this run, such as a run that a part of this
+    /// run's content starts.
     #[must_use]
     pub(crate) fn part(&self, props: RunProps, content: Vec<Content>) -> Self {
         Self {
@@ -1142,6 +1155,9 @@ impl Run {
             links: Vec::new(),
             display_align: self.display_align,
             format_change: self.format_change.clone(),
+            comments: self.comments.clone(),
+            label: self.label,
+            nested_paragraph: None,
         }
     }
 }
@@ -1296,15 +1312,17 @@ impl Body {
                 // The shapes of a child that gives no block are not drawn, so they never go with the
                 // next block.
                 let shapes = reader.take_text_columns().into_iter();
-                if let Some(mut block) = block {
-                    give_bookmarks(&mut bookmarks, &mut block);
-                    give_marks(&mut marks, &mut block);
+                if let Some(mut read) = block {
+                    read.give_pending(&mut bookmarks, &mut marks);
+                    out.blocks.append(&mut read.before);
                     text_columns.extend(shapes.map(|shape| (out.blocks.len(), child, shape)));
-                    out.push_block(reader, child, block, &mut parts);
+                    out.push_block(reader, child, read.own, &mut parts);
                 } else if doc.is(child, W, "sectPr") {
                     parts.push(MetSection::Body(child));
                 } else if doc.is(child, W, "bookmarkStart") {
                     bookmarks.extend(bookmark_run(doc, child));
+                } else if is_comment_range_mark(doc, child) {
+                    reader.comment_range_mark(child);
                 } else {
                     marks.record_sdt(reader, child);
                 }
@@ -1450,9 +1468,9 @@ impl Body {
         let doc = part_reader.doc;
         let block = read_block(part_reader, node);
         let shapes = part_reader.take_text_columns();
-        if let Some(mut block) = block {
-            give_bookmarks(bookmarks, &mut block);
-            give_marks(marks, &mut block);
+        if let Some(mut read) = block {
+            read.give_pending(bookmarks, marks);
+            self.blocks.append(&mut read.before);
             if !shapes.is_empty() && doc.is(node, W, "p") {
                 let outside = outside_text_boxes(doc, node);
                 let block_idx = self.blocks.len();
@@ -1465,7 +1483,7 @@ impl Body {
                     }
                 }
             }
-            self.push_streamed_block(part_reader, node, block, parts);
+            self.push_streamed_block(part_reader, node, read.own, parts);
         } else if doc.is(node, W, "sectPr") {
             let sect = read_section_part(part_reader, node, 0);
             parts.push(StreamedSection::Body(Box::new(sect)));
@@ -1833,13 +1851,45 @@ pub(crate) fn holds_nothing(paragraph: &Paragraph) -> bool {
         .all(|c| matches!(c, Content::Text(text) if text.is_empty()))
 }
 
+/// Whether `node` starts or ends the range of a comment (`w:commentRangeStart`,
+/// `w:commentRangeEnd`), which stands between blocks too.
+fn is_comment_range_mark(doc: &Document, node: NodeId) -> bool {
+    doc.is(node, W, "commentRangeStart") || doc.is(node, W, "commentRangeEnd")
+}
+
+/// The blocks that a `w:p` or `w:tbl` element gives, in order.
+pub(crate) struct ElementBlocks {
+    /// The paragraphs that paragraphs inside the element's text elements end before its own
+    /// block, as the target reads them ([`crate::reader::settings::TextChild::Paragraph`]).
+    pub(crate) before: Vec<Block>,
+    /// The element's own block: the paragraph with the content after the last such paragraph,
+    /// and the paragraph's own mark and section end, or the table.
+    pub(crate) own: Block,
+}
+
+impl ElementBlocks {
+    /// Gives the bookmarks `bookmarks` and the content control marks `marks` that stand before
+    /// the element to its first block.
+    fn give_pending(&mut self, bookmarks: &mut Vec<Run>, marks: &mut BlockMarks) {
+        let first = match self.before.first_mut() {
+            Some(first) => first,
+            None => &mut self.own,
+        };
+        give_bookmarks(bookmarks, first);
+        give_marks(marks, first);
+    }
+}
+
 /// Reads a `w:p` or `w:tbl` element. Other elements are not blocks.
-pub(crate) fn read_block(reader: &mut PartReader, node: NodeId) -> Option<Block> {
+pub(crate) fn read_block(reader: &mut PartReader, node: NodeId) -> Option<ElementBlocks> {
     let doc = reader.doc;
     if doc.is(node, W, "p") {
-        Some(Block::Paragraph(read_paragraph(reader, node)))
+        Some(read_paragraph(reader, node))
     } else if doc.is(node, W, "tbl") {
-        Some(Block::Table(Box::new(Table::read(reader, node))))
+        Some(ElementBlocks {
+            before: Vec::new(),
+            own: Block::Table(Box::new(Table::read(reader, node))),
+        })
     } else {
         None
     }
@@ -1872,12 +1922,14 @@ pub(crate) fn read_blocks(reader: &mut PartReader, node: NodeId) -> Vec<Block> {
         let mut blocks = Vec::new();
         let mut marks = BlockMarks::default();
         for child in block_children(reader, node) {
-            if let Some(mut block) = read_block(reader, child) {
-                give_bookmarks(&mut bookmarks, &mut block);
-                give_marks(&mut marks, &mut block);
-                blocks.push(block);
+            if let Some(mut read) = read_block(reader, child) {
+                read.give_pending(&mut bookmarks, &mut marks);
+                blocks.append(&mut read.before);
+                blocks.push(read.own);
             } else if doc.is(child, W, "bookmarkStart") {
                 bookmarks.extend(bookmark_run(doc, child));
+            } else if is_comment_range_mark(doc, child) {
+                reader.comment_range_mark(child);
             } else {
                 marks.record_sdt(reader, child);
             }

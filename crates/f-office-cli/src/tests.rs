@@ -17,9 +17,12 @@ mod isomorphism;
 mod mcp;
 mod new;
 mod redlining;
+mod region;
 mod report;
 mod skill;
 mod snapshots;
+mod tool_host;
+mod without_fonts;
 
 /// The folder of the test fonts, which holds Carlito: the build's `F_OFFICE_UNIT_TEST_FONTS`.
 const TEST_FONTS: &str = env!(

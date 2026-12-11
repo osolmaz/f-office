@@ -7,7 +7,9 @@ use crate::layout::testing::{
     on_base_with, p, pass_with, rects, table,
 };
 use crate::numbering::Numbering;
-use crate::quirks::{CompoundTableLines, PagePartJunctions, RowBelowHeaders, TableLines};
+use crate::quirks::{
+    CompoundTableLines, PagePartJunctions, RowBelowHeaders, SplitPartBelowHeaders, TableLines,
+};
 
 #[test]
 fn moves_a_row_that_does_not_fit_with_its_bottom_border() {
@@ -516,6 +518,64 @@ fn meets_the_bottom_line_of_the_repeated_header_with_the_part_of_a_split_row() {
             (page, y),
             (1, base(1440 + 200 + room + 7 * 200)),
             "{below:?} {mode:?}"
+        );
+    }
+}
+
+/// Lays out a body in the compatibility mode `mode` on the base target, where the row below
+/// repeated header rows meets the last of them and the part of a split row there keeps the
+/// room of the variant `part`.
+fn lay_out_split_part(body: &str, mode: Option<u32>, part: SplitPartBelowHeaders) -> DisplayList {
+    let target = on_base_with(|p| {
+        p.with_variant(RowBelowHeaders::LastHeader)
+            .with_variant(part)
+    });
+    pass_with(body, (NORMAL, mode), None, Numbering::default(), target).list
+}
+
+#[test]
+fn keeps_the_room_of_a_page_top_line_in_the_part_of_a_split_row_below_the_repeated_header() {
+    // From mode 15, where the target says so, the part of the split row on the next page keeps
+    // the room of the line that a row that starts a page takes: the table's 1 pt top line (20
+    // twips), and no room without it, not that of the 0.5 pt line between rows (10 twips). The
+    // other variant keeps that line's room, and below mode 15 the part keeps the room of the
+    // header's 3 pt line (60 twips) in both.
+    let header = wide_header_cell("h");
+    let lines = filler(69) + &p("z");
+    let rows: &[(&str, &[&str])] = &[
+        ("<w:tblHeader/>", &[&header, &header]),
+        ("", &[&p("b"), &p("b")]),
+        ("", &[&lines, &p("y")]),
+    ];
+    let table_top = r#"<w:top w:val="single" w:sz="8"/>"#;
+    let cases = [
+        ("", Some(15), SplitPartBelowHeaders::PageTop, 0),
+        (table_top, Some(15), SplitPartBelowHeaders::PageTop, 20),
+        ("", Some(15), SplitPartBelowHeaders::RowBefore, 10),
+        (table_top, Some(15), SplitPartBelowHeaders::RowBefore, 10),
+        ("", Some(14), SplitPartBelowHeaders::PageTop, 60),
+    ];
+    for (top, mode, part, room) in cases {
+        let border =
+            format!("<w:tblBorders>{top}<w:insideH {SINGLE}/><w:bottom {SINGLE}/></w:tblBorders>");
+        let body = table(&border, &[2000, 2000], rows) + &p("e");
+        let list = lay_out_split_part(&body, mode, part);
+        // On the next page the header row takes 200 twips below the table's top line; the
+        // table's place across the page depends on the mode, by other rules.
+        let top_line = if top.is_empty() { 0 } else { 20 };
+        let header_top = 1440 + top_line;
+        let header = find_all(&list, 'h')[2];
+        assert_eq!((header.0, header.2), (1, base(header_top)));
+        let next: Vec<_> = find_all(&list, 'q')
+            .into_iter()
+            .filter(|g| g.0 == 1)
+            .collect();
+        let lines_before = i64::try_from(next.len()).unwrap();
+        let (page, _, y) = find(&list, 'z');
+        assert_eq!(
+            (page, y),
+            (1, base(header_top + 200 + room + lines_before * 200)),
+            "{top:?} {mode:?} {part:?}"
         );
     }
 }

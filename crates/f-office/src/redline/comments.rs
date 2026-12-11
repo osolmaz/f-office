@@ -182,7 +182,7 @@ fn commented(
     let Some(written) = anchors::written(&doc, xml, &placed.anchors) else {
         return Ok(None);
     };
-    let mut import = Import::new(packages);
+    let mut import = Import::new(packages)?;
     let comments = merge.changes(packages, &mut import, &placed.references, limits)?;
     let changes = import.changes()?;
     let mut parts: Vec<PartChange<'_>> = (changes.iter().chain(&comments))

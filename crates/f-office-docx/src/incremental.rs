@@ -525,6 +525,7 @@ impl IncrementalLayout {
             file_name: parsed.file_name.as_deref(),
             properties: std::sync::Arc::clone(&parsed.properties),
             zone_minutes: parsed.zone_minutes,
+            screen: parsed.screen,
             earlier: std::mem::take(&mut self.earlier),
             balloon_label: parsed.balloon_label,
             art,
@@ -722,7 +723,7 @@ impl IncrementalLayout {
                 taken,
                 (&parsed.body, &parsed.styles, paragraphs),
                 (html_divs, &font_choice, self.prepared.profile.writer()),
-                (raw_revisions, raw_comments, markup_mode, &parsed.authors),
+                (raw_revisions, raw_comments, markup_mode),
                 warnings,
             )?;
             laid_out.map(|lo| LaidOut {

@@ -320,7 +320,7 @@ fn gives_two_sizes_near_a4_the_entries_that_word_s_lines_fit() {
             i128::from(parts),
             i128::from(dots),
         );
-        f_office_units::binary32::Binary32::nearest(parts * (5 * dots * per + count), dots * per)
+        f_office_units::binary::Binary32::nearest(parts * (5 * dots * per + count), dots * per)
     };
     let fit = |count| ((count, 100_000), 16);
     for ((width, height), (across, down)) in [

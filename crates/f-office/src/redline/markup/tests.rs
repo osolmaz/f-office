@@ -66,16 +66,24 @@ fn replaces_the_values_of_a_fragment_by_their_places_in_it() {
         ("r".to_owned(), R.to_owned()),
     ];
     let fragment = r#"<w:r><w:pict r:id="rId4"/></w:r><w:r r:id='rId4'/>"#;
-    let values: Vec<_> = (fragment_attributes(fragment, &namespaces).into_iter())
-        .filter(|attribute| attribute.namespace.as_deref() == Some(R))
-        .map(|attribute| (attribute.place, format!("{}0", attribute.value)))
-        .collect();
+    let values: Vec<_> =
+        (fragment_attributes(fragment, &namespaces, &f_office_xml::Limits::default()).into_iter())
+            .filter(|attribute| attribute.namespace.as_deref() == Some(R))
+            .map(|attribute| (attribute.place, format!("{}0", attribute.value)))
+            .collect();
     assert_eq!(
         with_values(fragment, &values).as_deref(),
         Some(r#"<w:r><w:pict r:id="rId40"/></w:r><w:r r:id='rId40'/>"#)
     );
     // A fragment that does not read has no attributes.
-    assert!(fragment_attributes(r#"<x:r x:id="1"/>"#, &namespaces).is_empty());
+    assert!(
+        fragment_attributes(
+            r#"<x:r x:id="1"/>"#,
+            &namespaces,
+            &f_office_xml::Limits::default()
+        )
+        .is_empty()
+    );
 }
 
 #[test]

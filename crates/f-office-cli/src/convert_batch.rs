@@ -18,9 +18,10 @@ use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
 use crate::files::{prepare_outputs, stem};
 use crate::limits::{MAX_DPI, check_dpi};
 use crate::output::{Notes, Out};
+use crate::store::FileStore;
 
-/// Supported Word extensions discovered when walking input directories.
-const WORD_EXTENSIONS: &[&str] = &["docx", "dotx", "docm"];
+/// The extensions of the Word files that a walk of an input folder takes, compared without case.
+pub(crate) const WORD_EXTENSIONS: [&str; 3] = ["docx", "dotx", "docm"];
 
 /// Options shared by CLI and MCP batch conversions.
 pub(crate) struct BatchOptions<'a> {
@@ -28,6 +29,8 @@ pub(crate) struct BatchOptions<'a> {
     pub(crate) to: OutputKind,
     pub(crate) outdir: &'a Path,
     pub(crate) has_out: bool,
+    /// Whether the call names a region, which is a part of one page of one file.
+    pub(crate) has_region: bool,
     pub(crate) jobs: Option<NonZeroUsize>,
     pub(crate) pages: Option<PageRange>,
     pub(crate) dpi: Option<NonZeroU32>,
@@ -80,6 +83,7 @@ pub(crate) fn run_batch(
         to: args.to,
         outdir: &args.outdir,
         has_out: args.out.is_some(),
+        has_region: args.region.is_some(),
         jobs: args.jobs,
         pages: args.pages,
         dpi: args.dpi,
@@ -105,7 +109,6 @@ pub(crate) fn run_batch(
 /// # Errors
 ///
 /// When validation, discovery, output checks, or any file conversion fails.
-#[cfg(feature = "mcp")]
 pub(crate) fn execute_batch(
     options: &BatchOptions<'_>,
     context: &Context,
@@ -124,11 +127,11 @@ fn execute_batch_outcomes(
     notes: &mut dyn Notes,
 ) -> Result<(ConvertReply, Vec<Failure>), Failure> {
     validate_batch_options(options)?;
-    context.check_allowed(options.outdir)?;
+    context.files().check_allowed(options.outdir)?;
 
     let discovered = discover_inputs(options.inputs, context)?;
     let jobs = plan_jobs(&discovered, options.outdir, options.to);
-    prepare_batch_outputs(&jobs, options.outdir, options.overwrite)?;
+    prepare_batch_outputs(context.files(), &jobs, options.outdir, options.overwrite)?;
 
     // Warm configuration and FontDatabase once on the main thread before fanning out.
     let _ = context.layered()?;
@@ -153,6 +156,18 @@ fn validate_batch_options(options: &BatchOptions<'_>) -> Result<(), Failure> {
             ],
         ));
     }
+    if options.has_region {
+        return Err(Failure::of(
+            ErrorKind::Usage,
+            vec![
+                Piece::Choice(Choice::Region),
+                text(
+                    " is a part of one page of one file, and cannot be used with multiple inputs \
+                     or a folder: give one file",
+                ),
+            ],
+        ));
+    }
     validate_output_options(options.to, options.pages, options.dpi, options.has_out)?;
     if let Some(dpi) = options.dpi {
         check_dpi(dpi, MAX_DPI)?;
@@ -168,8 +183,8 @@ fn discover_inputs(
     let multi_root = inputs.len() > 1;
     let mut found = Vec::new();
     for input in inputs {
-        context.check_allowed(input)?;
-        if input.is_dir() {
+        context.files().check_allowed(input)?;
+        if context.files().is_folder(input) {
             let root_prefix = if multi_root {
                 input.file_name().map_or_default(PathBuf::from)
             } else {
@@ -189,46 +204,30 @@ fn discover_inputs(
     Ok(found)
 }
 
+/// Adds the Word files under the folder `dir` of the file store, at any depth, to `out`, each
+/// with its folder under the input folder, `rel_dir` for the files in `dir`: the entries of a
+/// folder in the order of their names, and the files under a folder in it at its place.
 fn walk_word_dir(
     dir: &Path,
     rel_dir: &Path,
     context: &Context,
     out: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), Failure> {
-    let read_dir = std::fs::read_dir(dir).map_err(|error| {
+    let mut entries = context.files().list(dir).map_err(|error| {
         Failure::new(
             ErrorKind::InputUnreadable,
             format!("cannot read {}: {error}", dir.display()),
         )
     })?;
-    let mut entries = Vec::new();
-    for entry in read_dir {
-        let entry = entry.map_err(|error| {
-            Failure::new(
-                ErrorKind::InputUnreadable,
-                format!("cannot read {}: {error}", dir.display()),
-            )
-        })?;
-        entries.push(entry);
-    }
-    entries.sort_by_key(std::fs::DirEntry::file_name);
+    entries.sort_by(|first, second| first.name.cmp(&second.name));
 
     for entry in entries {
-        let path = entry.path();
-        let file_type = entry.file_type().map_err(|error| {
-            Failure::new(
-                ErrorKind::InputUnreadable,
-                format!("cannot inspect {}: {error}", path.display()),
-            )
-        })?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            let child_rel = rel_dir.join(entry.file_name());
+        let path = dir.join(&entry.name);
+        if entry.folder {
+            let child_rel = rel_dir.join(&entry.name);
             walk_word_dir(&path, &child_rel, context, out)?;
-        } else if file_type.is_file() && is_word_file(&path) {
-            context.check_allowed(&path)?;
+        } else if is_word_file(&path) {
+            context.files().check_allowed(&path)?;
             out.push((path, rel_dir.to_path_buf()));
         }
     }
@@ -294,15 +293,20 @@ fn allocate_unique_stem(
     base_stem.to_owned()
 }
 
-fn prepare_batch_outputs(jobs: &[BatchJob], outdir: &Path, overwrite: bool) -> Result<(), Failure> {
+fn prepare_batch_outputs(
+    files: &dyn FileStore,
+    jobs: &[BatchJob],
+    outdir: &Path,
+    overwrite: bool,
+) -> Result<(), Failure> {
     let pdf_paths: Vec<PathBuf> = jobs.iter().filter_map(|job| job.pdf_path.clone()).collect();
     if !pdf_paths.is_empty() {
-        prepare_outputs(&pdf_paths, outdir, overwrite)?;
+        prepare_outputs(files, &pdf_paths, outdir, overwrite)?;
     }
     let mut created_dirs: HashSet<&Path> = HashSet::new();
     for job in jobs {
         if created_dirs.insert(job.out_dir.as_path()) {
-            std::fs::create_dir_all(&job.out_dir).map_err(|error| {
+            files.create_folder(&job.out_dir).map_err(|error| {
                 Failure::new(
                     ErrorKind::OutputUnwritable,
                     format!("cannot create {}: {error}", job.out_dir.display()),
@@ -330,22 +334,35 @@ fn execute_jobs_parallel(
     let next_index = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<JobOutcome>>> = Mutex::new((0..jobs.len()).map(|_| None).collect());
 
+    let work = || {
+        loop {
+            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+            let Some(job) = jobs.get(idx) else {
+                break;
+            };
+            let outcome = run_one_job(job, options, context);
+            if let Ok(mut guard) = slots.lock()
+                && let Some(slot) = guard.get_mut(idx)
+            {
+                *slot = Some(outcome);
+            }
+        }
+    };
     std::thread::scope(|scope| {
+        let mut spawned = 0_usize;
         for _ in 0..worker_count {
-            scope.spawn(|| {
-                loop {
-                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs.get(idx) else {
-                        break;
-                    };
-                    let outcome = run_one_job(job, options, context);
-                    if let Ok(mut guard) = slots.lock()
-                        && let Some(slot) = guard.get_mut(idx)
-                    {
-                        *slot = Some(outcome);
-                    }
-                }
-            });
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
+            }
+            spawned += 1;
+        }
+        // Where no thread can start, such as in WebAssembly in a page, this thread does every
+        // job.
+        if spawned == 0 {
+            work();
         }
     });
 
@@ -376,6 +393,7 @@ fn convert_one_job(
         outdir: Some(job.out_dir.clone()),
         pages: options.pages,
         dpi: options.dpi,
+        region: None,
         markup_mode: options.markup_mode,
         overwrite: options.overwrite,
     };
@@ -388,9 +406,13 @@ fn convert_one_job(
             context,
             notes,
         )?,
-        OutputKind::Png => {
-            write_page_images(&document, &request, &job.out_dir, &job.unique_stem, notes)?
-        }
+        OutputKind::Png => write_page_images(
+            &document,
+            &request,
+            (&job.out_dir, &job.unique_stem),
+            context,
+            notes,
+        )?,
     };
     Ok((document.page_count(), files))
 }

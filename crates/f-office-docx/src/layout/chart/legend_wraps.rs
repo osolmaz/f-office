@@ -402,6 +402,7 @@ mod tests {
             top: pt(8),
             single_top: pt(8),
             single_line: pt(single),
+            taller_line: pt(single),
         }
     }
 

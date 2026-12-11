@@ -281,6 +281,10 @@ fn set_executable_mode(path: &Path) -> Result<(), Failure> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the version of Unix, which can fail"
+)]
 fn set_executable_mode(_path: &Path) -> Result<(), Failure> {
     Ok(())
 }

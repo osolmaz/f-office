@@ -12,7 +12,7 @@ use clap::{Arg, ArgAction, CommandFactory as _};
 use rmcp::model::Tool;
 use serde_json::{Map, Value};
 
-use crate::args::{Cli, PageRange};
+use crate::args::{Cli, PageRange, PageRegion};
 use crate::mcp;
 
 /// The commands without a tool, each with why.
@@ -100,6 +100,9 @@ enum Kind {
     Text,
     /// A page or a range of pages: `3` or `2-4`, or `{"first": 2, "last": 4}`.
     Pages,
+    /// A box in points on one page: `72,90,300,120`, or
+    /// `{"left_pt": 72, "top_pt": 90, "width_pt": 300, "height_pt": 120}`.
+    Region,
     /// A JSON list.
     List,
     /// One of the names.
@@ -135,6 +138,8 @@ fn option_kind(arg: &Arg) -> Kind {
         Kind::Integer
     } else if is(&[TypeId::of::<PageRange>()]) {
         Kind::Pages
+    } else if is(&[TypeId::of::<PageRegion>()]) {
+        Kind::Region
     } else {
         panic!(
             "{}: this test does not know its kind of value: add it",
@@ -175,6 +180,14 @@ fn parameter_kind(root: &Value, value: &Value) -> Kind {
         names.sort();
         return Kind::Choice(names);
     }
+    typed_kind(value)
+}
+
+/// The fields of a page region in JSON.
+const REGION_FIELDS: [&str; 4] = ["left_pt", "top_pt", "width_pt", "height_pt"];
+
+/// The kind of the JSON Schema `value` by its type, other than null, and its fields.
+fn typed_kind(value: &Value) -> Kind {
     let types: Vec<&str> = match value.get("type") {
         Some(Value::String(kind)) => vec![kind.as_str()],
         Some(Value::Array(kinds)) => (kinds.iter())
@@ -190,6 +203,7 @@ fn parameter_kind(root: &Value, value: &Value) -> Kind {
         ["string"] => Kind::Text,
         ["array"] => Kind::List,
         ["object"] if has("first") && has("last") => Kind::Pages,
+        ["object"] if REGION_FIELDS.iter().all(|field| has(field)) => Kind::Region,
         _ => panic!("{value}: this test does not know its kind of value: add it"),
     }
 }

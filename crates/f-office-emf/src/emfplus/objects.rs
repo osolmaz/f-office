@@ -1,10 +1,13 @@
-//! Parsers for MS-EMFPLUS vector graphics objects (`EmfPlusObject`, record `0x4008`):
-//! `Brush`, `Pen`, `Path`, and `Region`.
+//! Parsers for MS-EMFPLUS graphics objects (`EmfPlusObject`, record `0x4008`): `Brush`, `Pen`,
+//! `Path`, `Region`, `Image`, `Font`, `StringFormat` and `ImageAttributes`.
 
 use f_office_paint::stroke::StrokeCap;
 
+use crate::stroke::Join;
+
 use crate::geometry::Point;
 
+use super::image::{EpBitmap, EpMetafile, parse_image, parse_metafile};
 use super::read::{Argb, Cursor, EpRect};
 
 /// Maximum number of points in a single `EmfPlusPath`.
@@ -18,6 +21,29 @@ pub(super) const OBJ_BRUSH: u8 = 1;
 pub(super) const OBJ_PEN: u8 = 2;
 pub(super) const OBJ_PATH: u8 = 3;
 pub(super) const OBJ_REGION: u8 = 4;
+pub(super) const OBJ_IMAGE: u8 = 5;
+pub(super) const OBJ_FONT: u8 = 6;
+pub(super) const OBJ_STRING_FORMAT: u8 = 7;
+pub(super) const OBJ_IMAGE_ATTRIBUTES: u8 = 8;
+
+/// The longest family name of an `EmfPlusFont` that the player reads, in UTF-16 code units.
+const MAX_FAMILY_UNITS: usize = 256;
+
+/// EMF+ font styles (MS-EMFPLUS 2.1.2.6 `FontStyle`).
+const STYLE_BOLD: u32 = 0x1;
+const STYLE_ITALIC: u32 = 0x2;
+const STYLE_UNDERLINE: u32 = 0x4;
+const STYLE_STRIKEOUT: u32 = 0x8;
+
+/// The string format flags (MS-EMFPLUS 2.1.2.8 `StringFormatFlags`) that change nothing on a
+/// line laid out at a point from its start: no fit to the black box, the trailing spaces
+/// measured, no wrap, the line limit and no clip.
+const PLAIN_FORMAT_FLAGS: u32 = 0x0004 | 0x0800 | 0x1000 | 0x2000 | 0x4000;
+
+/// The digit substitutions (MS-EMFPLUS 2.1.1.32 `StringDigitSubstitution`) that keep the
+/// digits of the string: the user's (`0`), which the language of a plain format leaves as
+/// they are, and none (`1`).
+const PLAIN_DIGITS: [u32; 2] = [0, 1];
 
 /// EMF+ brush types (MS-EMFPLUS 2.1.1.3 `BrushType`).
 const BRUSH_SOLID: u32 = 0;
@@ -45,6 +71,12 @@ const PEN_COMPOUND_LINE: u32 = 0x0400;
 const PEN_CUSTOM_START_CAP: u32 = 0x0800;
 const PEN_CUSTOM_END_CAP: u32 = 0x1000;
 
+// `LineJoinType` (MS-EMFPLUS 2.1.1.19).
+const LINE_JOIN_MITER: u32 = 0;
+const LINE_JOIN_BEVEL: u32 = 1;
+const LINE_JOIN_ROUND: u32 = 2;
+const LINE_JOIN_MITER_CLIPPED: u32 = 3;
+
 /// EMF+ region node types (MS-EMFPLUS 2.1.1.27 `RegionNodeDataType`).
 const REGION_RECT: u32 = 0x1000_0000;
 const REGION_PATH: u32 = 0x1000_0001;
@@ -58,6 +90,38 @@ pub(super) enum EpObject {
     Pen(EpPen),
     Path(EpPath),
     Region(EpRegion),
+    Image(EpBitmap),
+    /// An image that holds an EMF file.
+    Metafile(EpMetafile),
+    Font(EpFont),
+    StringFormat(EpStringFormat),
+    /// Image attributes, which change nothing that the player draws.
+    ImageAttributes,
+}
+
+/// A parsed EMF+ font (`EmfPlusFont`, MS-EMFPLUS 2.2.1.3).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct EpFont {
+    /// The height of the font's em, in `unit`.
+    pub(super) em: f64,
+    /// The unit of the em (MS-EMFPLUS 2.1.1.33 `UnitType`).
+    pub(super) unit: u32,
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+    /// Whether the font underlines or strikes through its text.
+    pub(super) lined: bool,
+    /// The font's family name.
+    pub(super) family: String,
+}
+
+/// How an EMF+ string format (`EmfPlusStringFormat`, MS-EMFPLUS 2.2.1.9) lays out a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EpStringFormat {
+    /// From the line's start, left to right and level, at the near side both ways, with no
+    /// margins, no extra tracking, no tab stops, no hotkey prefix and the string's own digits.
+    Plain,
+    /// Any other layout, which the player does not lay out.
+    Other,
 }
 
 /// An EMF+ brush (solid color; non-solid brushes fail closed).
@@ -84,6 +148,7 @@ pub(super) struct EpPen {
     pub(super) width: f64,
     pub(super) unit: u32,
     pub(super) cap: StrokeCap,
+    pub(super) join: Join,
     pub(super) dash: EpDashStyle,
 }
 
@@ -113,8 +178,104 @@ pub(super) fn parse_object(object_type: u8, data: &[u8]) -> Option<EpObject> {
         OBJ_PEN => parse_pen(&mut cursor).map(EpObject::Pen),
         OBJ_PATH => parse_path(&mut cursor).map(EpObject::Path),
         OBJ_REGION => parse_region(&mut cursor).map(EpObject::Region),
+        OBJ_IMAGE => parse_image(&mut cursor)
+            .map(EpObject::Image)
+            .or_else(|| parse_metafile(&mut Cursor::new(data)).map(EpObject::Metafile)),
+        OBJ_FONT => parse_font(&mut cursor).map(EpObject::Font),
+        OBJ_STRING_FORMAT => parse_string_format(&mut cursor).map(EpObject::StringFormat),
+        OBJ_IMAGE_ATTRIBUTES => Some(EpObject::ImageAttributes),
         _ => None,
     }
+}
+
+/// Parses an `EmfPlusFont` (MS-EMFPLUS 2.2.1.3); `None` for an em that is not a positive
+/// size.
+fn parse_font(cursor: &mut Cursor<'_>) -> Option<EpFont> {
+    let _version = cursor.u32()?;
+    let em = cursor.f32()?;
+    let unit = cursor.u32()?;
+    let style = cursor.u32()?;
+    let _reserved = cursor.u32()?;
+    let length = usize::try_from(cursor.u32()?).ok()?;
+    if !(em.is_finite() && em > 0.0) || length > MAX_FAMILY_UNITS {
+        return None;
+    }
+    Some(EpFont {
+        em,
+        unit,
+        bold: style & STYLE_BOLD != 0,
+        italic: style & STYLE_ITALIC != 0,
+        lined: style & (STYLE_UNDERLINE | STYLE_STRIKEOUT) != 0,
+        family: cursor.utf16(length)?,
+    })
+}
+
+/// The fields of an `EmfPlusStringFormat` (MS-EMFPLUS 2.2.1.9) that decide its layout.
+struct FormatFields {
+    flags: u32,
+    alignment: u32,
+    line_alignment: u32,
+    digits: u32,
+    hotkey: u32,
+    leading: f64,
+    trailing: f64,
+    tracking: f64,
+    tab_stops: u32,
+}
+
+impl FormatFields {
+    fn read(cursor: &mut Cursor<'_>) -> Option<Self> {
+        let _version = cursor.u32()?;
+        let flags = cursor.u32()?;
+        let _language = cursor.u32()?;
+        let alignment = cursor.u32()?;
+        let line_alignment = cursor.u32()?;
+        let digits = cursor.u32()?;
+        let _digit_language = cursor.u32()?;
+        let _first_tab = cursor.f32()?;
+        let hotkey = cursor.u32()?;
+        let leading = cursor.f32()?;
+        let trailing = cursor.f32()?;
+        let tracking = cursor.f32()?;
+        let _trimming = cursor.u32()?;
+        let tab_stops = cursor.u32()?;
+        Some(Self {
+            flags,
+            alignment,
+            line_alignment,
+            digits,
+            hotkey,
+            leading,
+            trailing,
+            tracking,
+            tab_stops,
+        })
+    }
+
+    /// Whether the format lays a line out as [`EpStringFormat::Plain`] says. The tracking comes
+    /// from an `f32`, so a difference from 1 below `f64::EPSILON` means that it is exactly 1.
+    fn is_plain(&self) -> bool {
+        self.flags & !PLAIN_FORMAT_FLAGS == 0
+            && (
+                self.alignment,
+                self.line_alignment,
+                self.hotkey,
+                self.tab_stops,
+            ) == (0, 0, 0, 0)
+            && PLAIN_DIGITS.contains(&self.digits)
+            && self.leading == 0.0
+            && self.trailing == 0.0
+            && (self.tracking - 1.0).abs() < f64::EPSILON
+    }
+}
+
+/// Parses an `EmfPlusStringFormat` (MS-EMFPLUS 2.2.1.9) into the layout that it asks for.
+fn parse_string_format(cursor: &mut Cursor<'_>) -> Option<EpStringFormat> {
+    Some(if FormatFields::read(cursor)?.is_plain() {
+        EpStringFormat::Plain
+    } else {
+        EpStringFormat::Other
+    })
 }
 
 /// Parses an `EmfPlusBrush` (MS-EMFPLUS 2.2.1.1). Only `BrushTypeSolidColor (0)` is accepted.
@@ -140,35 +301,46 @@ fn parse_pen(cursor: &mut Cursor<'_>) -> Option<EpPen> {
     if width < 0.0 {
         return None;
     }
-    let (cap, dash) = parse_pen_optional(cursor, flags)?;
+    let ((cap, join), dash) = parse_pen_optional(cursor, flags)?;
     let EpBrush::Solid(color) = parse_brush(cursor)?;
     Some(EpPen {
         color,
         width,
         unit,
         cap,
+        join,
         dash,
     })
 }
 
 /// Reads optional `EmfPlusPenData` fields in MS-EMFPLUS 2.2.1.7 bit order (`0x0001..=0x1000`).
 /// Fails closed on pen transforms, compound lines, and custom start/end caps.
-fn parse_pen_optional(cursor: &mut Cursor<'_>, flags: u32) -> Option<(StrokeCap, EpDashStyle)> {
+fn parse_pen_optional(
+    cursor: &mut Cursor<'_>,
+    flags: u32,
+) -> Option<((StrokeCap, Join), EpDashStyle)> {
     const UNSUPPORTED_PEN_FLAGS: u32 =
         PEN_TRANSFORM | PEN_COMPOUND_LINE | PEN_CUSTOM_START_CAP | PEN_CUSTOM_END_CAP;
     if flags & UNSUPPORTED_PEN_FLAGS != 0 {
         return None;
     }
-    let cap = parse_pen_caps_and_join(cursor, flags)?;
+    let shape = parse_pen_caps_and_join(cursor, flags)?;
     let dash = parse_pen_dash(cursor, flags)?;
     let _alignment = read_flag_u32(cursor, flags, PEN_ALIGNMENT)?;
-    Some((cap, dash))
+    Some((shape, dash))
 }
 
-fn parse_pen_caps_and_join(cursor: &mut Cursor<'_>, flags: u32) -> Option<StrokeCap> {
+/// The cap and the join of a pen (`LineCapType` and `LineJoinType`, MS-EMFPLUS 2.1.1.18 and
+/// 2.1.1.19); `None` for a join of no known type. A pen that states no join draws miter joins.
+fn parse_pen_caps_and_join(cursor: &mut Cursor<'_>, flags: u32) -> Option<(StrokeCap, Join)> {
     let start_cap = read_flag_u32(cursor, flags, PEN_START_CAP)?;
     let end_cap = read_flag_u32(cursor, flags, PEN_END_CAP)?;
-    let _join = read_flag_u32(cursor, flags, PEN_JOIN)?;
+    let join = match read_flag_u32(cursor, flags, PEN_JOIN)? {
+        LINE_JOIN_MITER | LINE_JOIN_MITER_CLIPPED => Join::Miter,
+        LINE_JOIN_BEVEL => Join::Bevel,
+        LINE_JOIN_ROUND => Join::Round,
+        _ => return None,
+    };
     if flags & PEN_MITER_LIMIT != 0 {
         let _miter = cursor.f32()?;
     }
@@ -179,7 +351,7 @@ fn parse_pen_caps_and_join(cursor: &mut Cursor<'_>, flags: u32) -> Option<Stroke
     } else {
         0
     };
-    Some(line_cap(cap))
+    Some((line_cap(cap), join))
 }
 
 fn parse_pen_dash(cursor: &mut Cursor<'_>, flags: u32) -> Option<EpDashStyle> {

@@ -15,8 +15,8 @@ use crate::command::{
     ArcDirection, ArcKind, BoxFill, ClipChange, Combine, Command, Decoded, Draw, Font,
     GradientMesh, GradientVertex, GraphicsMode, Object, ObjectChange, Pen, Raster, Restore, Scale,
     Shape, TextClip, TextLine, TextUnits, WorldChange, bk_mode, brush, fill_mode, honour, kept,
-    map_mode, mix_mode, pen, pen_cap, pen_style, plain_brush, sourceless, supported_pen_style,
-    text_align, text_background, window_extent,
+    map_mode, mix_mode, pen, pen_cap, pen_join, pen_style, plain_brush, sourceless,
+    supported_pen_style, text_align, text_background, window_extent,
 };
 use crate::geometry::{Part, Point, Rectangle, Size};
 use crate::map::{Affine, Header, Mapping};
@@ -526,6 +526,7 @@ fn create_ext_pen(record: &Record<'_>, warnings: &mut Warnings) -> Option<Comman
         width: (geometric && width > 0).then(|| f64::from(width)),
         style: pen_style(style, user_entries),
         cap: pen_cap(style),
+        join: pen_join(style),
     };
     honour(
         warnings,

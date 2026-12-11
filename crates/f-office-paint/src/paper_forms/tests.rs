@@ -1,4 +1,4 @@
-use f_office_units::binary32::Binary32;
+use f_office_units::binary::Binary32;
 
 use super::{
     ClassRule, DocumentedSide, FormSide, PaperForm, SizedRule, entry_steps, frame_side, page_entry,

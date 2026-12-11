@@ -13,8 +13,8 @@ use f_office_units::scale::{LINE, PERCENT, TENTHS_OF_MM_PER_INCH};
 
 use crate::numbering::{Format, LabelAlign, Level};
 use crate::props::{
-    Alignment, Color, LineSpacing, ParaProps, RunProps, Strike, TabKind, TabStop, Underline,
-    VerticalAlign,
+    Alignment, Color, Highlight, LineSpacing, ParaProps, RunProps, Strike, TabKind, TabStop,
+    Underline, VerticalAlign,
 };
 
 /// The family that Word takes for text whose font no property names.
@@ -297,8 +297,8 @@ fn fill_and_language_words(
     sides: (Side<'_, RunProps>, Side<'_, RunProps>),
     description: &mut Description,
 ) {
-    if let Some(after) = changed(sides, |p| p.highlight, &Color::Auto) {
-        description.note((after != Color::Auto).then(|| "Highlight".to_owned()));
+    if let Some(after) = changed(sides, |p| p.highlight, &Highlight::None) {
+        description.note((after != Highlight::None).then(|| "Highlight".to_owned()));
     }
     if let Some(after) = changed(sides, |p| p.shading, &Color::Auto) {
         description.note(named_color(after).map(|name| format!("Pattern: Clear ({name})")));

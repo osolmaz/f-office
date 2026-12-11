@@ -3,9 +3,12 @@
 //! fonts of the families that they lack, in a build that carries them.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use f_office::FontDatabase;
+#[cfg(not(target_arch = "wasm32"))]
 use f_office_fonts::is_font_file;
 
 use crate::failure::{ErrorKind, Failure};
@@ -49,6 +52,23 @@ pub(crate) fn system_folders(var: &dyn Fn(&str) -> Option<OsString>) -> Vec<Path
     folders
 }
 
+/// A WebAssembly build reads no font folder: its host gives the fonts of the layout.
+///
+/// # Errors
+///
+/// Always: a failure of [`ErrorKind::FontFolder`].
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn load(
+    _given: &[PathBuf],
+    _system: &[PathBuf],
+    _out: &mut dyn Notes,
+) -> Result<FontDatabase, Failure> {
+    Err(Failure::new(
+        ErrorKind::FontFolder,
+        "a WebAssembly build reads no font folder: its host gives the fonts of the layout",
+    ))
+}
+
 /// The fonts of the `given` folders, then of the `system` folders, then the open fonts of the
 /// families that they lack, with a warning on `out` for each file that does not load and for
 /// each limit that a walk reached.
@@ -56,6 +76,7 @@ pub(crate) fn system_folders(var: &dyn Fn(&str) -> Option<OsString>) -> Vec<Path
 /// # Errors
 ///
 /// When a given folder cannot be read, and when no font loads at all.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn load(
     given: &[PathBuf],
     system: &[PathBuf],
@@ -100,6 +121,7 @@ pub(crate) fn load(
 
 /// The font files that the walks of the folders found, in the order of their folders and, in
 /// each folder, of their names.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct Walk {
     files: Vec<PathBuf>,
@@ -107,6 +129,7 @@ struct Walk {
     full: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Walk {
     /// Adds the font files of `root` and its subfolders, depth first in the order of the names.
     fn folder(&mut self, root: &Path, out: &mut dyn Notes) {

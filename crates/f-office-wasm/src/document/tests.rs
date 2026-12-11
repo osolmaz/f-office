@@ -360,3 +360,43 @@ fn preserves_final_pass_warnings_and_block_units_after_incremental_open() {
     );
     assert_eq!(inc_doc.warnings(), sync_doc.warnings());
 }
+
+#[test]
+fn gives_a_call_of_a_base_tool_the_fonts_of_the_renderer() {
+    let renderer = with_carlito();
+    let mut files = f_office_cli::ToolFiles::new();
+    files.files.push(f_office_cli::ToolFile::new(
+        "Pages/two.docx",
+        docx(TWO_PAGES),
+    ));
+    let arguments =
+        r#"{"file": "Pages/two.docx", "to": "png", "pages": {"first": 2, "last": 2}, "dpi": 72}"#;
+    let done = |call| match call {
+        f_office_cli::ToolCall::Done(result) => result,
+        other => panic!("a call that is done: {other:?}"),
+    };
+    let result = done(
+        f_office_cli::call_tool(
+            "convert",
+            arguments,
+            files.clone(),
+            Some(renderer.tool_layout().unwrap()),
+        )
+        .unwrap(),
+    );
+    assert!(!result.failed, "{}", result.text);
+    let [f_office_cli::ToolBlock::Png(png)] = result.blocks.as_slice() else {
+        panic!("one image: {} blocks", result.blocks.len());
+    };
+    // The width and the height of the image: a page of 200 by 300 points at 72 pixels per inch.
+    let size = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    assert_eq!((size(16), size(20)), (200, 300));
+
+    let without = done(f_office_cli::call_tool("convert", arguments, files, None).unwrap());
+    assert!(without.failed);
+    assert!(
+        without.text.starts_with("error[no-fonts]: "),
+        "{}",
+        without.text
+    );
+}

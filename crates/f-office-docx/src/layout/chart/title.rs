@@ -57,19 +57,20 @@ impl Layout<'_> {
             ),
             Some(corner) => corner_place(frame, corner, &lines)?,
         };
-        let mut baseline = top + line - descent;
+        let mut box_top = top;
         let mut items = Vec::with_capacity(lines.len());
         for shaped in lines {
+            let (line_top, height) = title_line(shaped.iter(), (line - descent, line));
             if let Some(shaped) = shaped {
                 let width = shaped.width();
                 shaped.push_items(
                     middle - width.div_toward_zero(2),
-                    baseline,
+                    box_top + line_top,
                     color,
                     &mut items,
                 )?;
             }
-            baseline += line;
+            box_top += height;
         }
         Some(items)
     }
@@ -93,7 +94,11 @@ impl Layout<'_> {
         let mut box_top = top;
         let mut items = Vec::with_capacity(lines.len());
         for line in lines {
-            let baseline = box_top + line.height - line.descent;
+            let (line_top, height) = title_line(
+                line.runs.iter().map(|run| &run.text),
+                (line.height - line.descent, line.height),
+            );
+            let baseline = box_top + line_top;
             let mut cursor = middle - line.width.div_toward_zero(2);
             for run in line.runs {
                 let width = run.text.width();
@@ -101,7 +106,7 @@ impl Layout<'_> {
                     .push_items(cursor, baseline, run.color, &mut items)?;
                 cursor += width;
             }
-            box_top += line.height;
+            box_top += height;
         }
         Some(items)
     }
@@ -606,10 +611,37 @@ impl Layout<'_> {
             && let Some(lines) = self.styled_title_lines(title, styled, frame)
         {
             return lines.iter().try_fold(Length::ZERO, |acc, line| {
-                acc.checked_add(line_for_size(self, line.max_size)?)
+                let (_, height) = title_line(
+                    line.runs.iter().map(|run| &run.text),
+                    (line.height - line.descent, line.height),
+                );
+                acc.checked_add(line_for_size(self, line.max_size)? + height - line.height)
             });
         }
-        line_for_size(self, title.size_length())?.checked_mul(self.title_line_count(title, frame)?)
+        let growth = self.title_growth(title, frame).unwrap_or(Length::ZERO);
+        Some(
+            line_for_size(self, title.size_length())?
+                .checked_mul(self.title_line_count(title, frame)?)?
+                + growth,
+        )
+    }
+
+    /// How much taller the lines of the title's text are than lines of its face: for each line
+    /// of Arabic or Hebrew letters, the growth of its line by the faces that draw it
+    /// ([`title_line`]).
+    fn title_growth(&mut self, title: &Title, frame: Edges<Length>) -> Option<Length> {
+        let text = title.text.as_ref()?;
+        let props = title_props(title.size, title.exact_size, text);
+        let face = self.shaper.face(&props, true)?;
+        let face = self.shaper.faces().get(face)?;
+        let (line, descent) = (face.line_height(), face.win_line() - face.win_top());
+        let lines = self.title_lines(title, frame)?;
+        Some(
+            lines
+                .iter()
+                .map(|shaped| title_line(shaped.iter(), (line - descent, line)).1 - line)
+                .sum(),
+        )
     }
 
     /// The number of lines of the title `title` in the frame `frame`: the lines of its text as
@@ -914,6 +946,21 @@ impl Layout<'_> {
     }
 }
 
+/// The top and the height of a line of a chart's title from the top and the height of the
+/// title's face (`face`): a line that holds Arabic or Hebrew letters takes the larger top and
+/// the larger descent of the face and of the faces that draw its texts
+/// ([`TextHeights::with_lines`](super::labels::TextHeights::with_lines)), and another line
+/// those of the face.
+fn title_line<'a>(
+    texts: impl IntoIterator<Item = &'a ChartText>,
+    face: (Length, Length),
+) -> (Length, Length) {
+    texts
+        .into_iter()
+        .filter_map(|text| text.heights)
+        .fold(face, |line, heights| heights.with_lines(line))
+}
+
 /// The middle of a title's widest line and the top of its first line, for a title of the
 /// shaped lines `lines` at the corner `corner` of its manual layout in the frame `frame`. The
 /// title's box starts at the corner, or further left when its widest line, with
@@ -1079,10 +1126,13 @@ fn styled_run_props(run: &TitleRun) -> RunProps {
     RunProps {
         font_ascii: Some(run.font.clone()),
         font_hansi: Some(run.font.clone()),
+        font_cs: run.complex.font.clone().map(Box::new),
+        lang: run.complex.lang.as_deref().map(Box::from),
         size: Some(run.size),
         exact_size: run.exact_size,
         bold: run.bold.then_some(true),
         italic: run.italic.then_some(true),
+        kern: Some(run.kern),
         ..RunProps::default()
     }
 }
@@ -1131,10 +1181,13 @@ fn title_props(size: i64, exact_size: Option<Length>, text: &TitleText) -> RunPr
     RunProps {
         font_ascii: Some(text.font.clone()),
         font_hansi: Some(text.font.clone()),
+        font_cs: text.complex.font.clone().map(Box::new),
+        lang: text.complex.lang.as_deref().map(Box::from),
         size: Some(size),
         exact_size,
         bold: text.bold.then_some(true),
         italic: text.italic.then_some(true),
+        kern: Some(text.kern),
         ..RunProps::default()
     }
 }

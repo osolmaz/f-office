@@ -769,12 +769,13 @@ impl Layout<'_> {
     }
 
     /// What lies above the parts of row `index` on later pages. They meet the last of the
-    /// header rows that repeat there where the target's row meets it, and else take the row's
-    /// top border again. Without header rows above them, they take the lines of a row that
-    /// starts a page, and their content the room of its top line.
+    /// header rows that repeat there where the target's row meets it, with the room that the
+    /// target gives a part there, and else take the row's top border again. Without header rows
+    /// above them, they take the lines of a row that starts a page, and their content the room
+    /// of its top line.
     fn later_above(&self, shape: &Shape, index: usize) -> Option<Above> {
         if shape.grid.has_headers_above(index) {
-            self.below_headers(shape, index)
+            self.part_below_headers(shape, index)
         } else {
             Some(Above::Nothing)
         }

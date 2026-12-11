@@ -12,7 +12,7 @@ use super::{Shape, Sides, Slot, align, exact_row_margin, least_row_height, row_h
 use crate::body::Block;
 use crate::layout::decisions;
 use crate::layout::floating::Square;
-use crate::layout::line::height::{REST_PARTS, twips_rest};
+use crate::layout::line::height::{REST_PARTS, REST_PER_PART, twips_rest};
 use crate::layout::page_items::FillsEntry;
 use crate::layout::{CellRests, FirstItem, Layout, MovedTop, PlacedLine, RowRests, TwipsRest};
 use crate::quirks::Quirks;
@@ -279,16 +279,17 @@ impl Layout<'_> {
     /// `border`, its parts entered one by one: an exact height adds the height and the largest
     /// margin that it leaves out to the twips rest, and keeps the top's height rest; a minimum
     /// that sets the height adds the border, the minimum and the largest pair of top and bottom
-    /// margins; any other row takes the rests at the bottom of a cell that ends there
-    /// (`cell_ends`, laid out as `laid`), also where its top has no rest and its cells started
-    /// theirs anew: the twips rest of one, and the largest height rest of those whose content
-    /// ends there. `None` where a part is not whole twips, an exact or set height has no rest
-    /// at its top, or no such cell's twips rest is known.
+    /// margins; any other row takes the rests at the bottom of a cell's content, or of the
+    /// content of a merged region that ends in the row, that ends there (`ends`, each with its
+    /// bottom), also where its top has no rest and its cells started theirs anew: the twips rest
+    /// of one, and the largest height rest of those whose content ends there. `None` where a
+    /// part is not whole twips, an exact or set height has no rest at its top, or no such
+    /// cell's twips rest is known.
     fn row_end_rest(
         &self,
         (top, border): (Option<RowRests>, Length),
         cells: &[(Length, Sides<Length>)],
-        (laid, cell_ends): (&[(Range<usize>, Length)], &[CellRests]),
+        ends: &[(Length, CellRests)],
         (rule, end): (Option<(Length, HeightRule)>, Length),
     ) -> Option<RowRests> {
         let rest = |length| twips_rest(&self.device, length);
@@ -325,16 +326,14 @@ impl Layout<'_> {
             }
             _ => {
                 // quirk: LineHeightUnit::Whole4096ths (src/quirks.rs)
-                let height = laid
+                let height = ends
                     .iter()
-                    .zip(cell_ends)
-                    .filter(|((_, bottom), _)| *bottom == end)
+                    .filter(|(bottom, _)| *bottom == end)
                     .map(|(_, cell)| cell.end_height.unwrap_or(0))
                     .max()
                     .unwrap_or(0);
-                cell_ends
-                    .iter()
-                    .filter_map(|cell| cell.end)
+                ends.iter()
+                    .filter_map(|(_, cell)| cell.end)
                     .find(|cell| cell.at == end)
                     .map(|cell| RowRests {
                         at: end,
@@ -392,54 +391,79 @@ impl Layout<'_> {
     }
 
     /// How far each cell of a row moves down for its vertical alignment, from its bottom and its
-    /// rests laid out at the row's text top `inner`, in a row that ends at `row_end` with the
-    /// rests `end`, and the rests that its moved text top takes ([`Self::moved_top`]). A cell
-    /// that starts a merged region does not move with its row.
+    /// rests laid out at the row's text top, in a row that ends at `row_end` with the rests
+    /// `end`, and the rests that its moved text top takes ([`Self::moved_top`]). A cell that
+    /// starts a merged region does not move with its row.
     fn moves(
         &self,
         slots: &[Slot],
         (align_bottoms, cells): (&[Length], &[CellRests]),
-        (inner, row_end, end): (Length, Length, Option<RowRests>),
+        (row_end, end): (Length, Option<RowRests>),
     ) -> Vec<(Length, Option<MovedTop>)> {
         slots
             .iter()
             .zip(align_bottoms)
             .zip(cells)
             .map(|((slot, &bottom), cell)| {
-                let free = if slot.merged_below {
-                    Length::ZERO
-                } else {
-                    row_end - bottom
-                };
+                if slot.merged_below {
+                    return (Length::ZERO, None);
+                }
+                let free = row_end - bottom;
                 let shift = align(slot.align(), free);
-                let moved = self.moved_top(slot, (shift, bottom), cell, (inner, row_end, end));
+                let moved = self.moved_top(slot.align(), (free, shift), cell, end);
                 (shift, moved)
             })
             .collect()
     }
 
-    /// The rests that the text top of a cell takes where it moves down by `shift` for its
-    /// vertical alignment, from its rests (`cell`) and its bottom (`bottom`) before the move,
-    /// in a row whose text top is `inner` and whose end, `row_end`, has the rests `end`. The
-    /// content keeps the rests that it had and takes those of the move ([`moved_rest`]). A
-    /// moved text top of whole twips starts its rest as one length instead, as an unmoved one
-    /// does. `None` there, or where a rest is not known.
+    /// The bottom of the content of each merged region of `closed` that ends in a row of
+    /// `slots`, with the bottom margin of its last cell, and the rests that its first cell had
+    /// there, with that margin's in its twips rest: for a region whose content lies on this page
+    /// where it was laid out, whole.
+    fn region_ends(&self, slots: &[Slot], closed: &[Open]) -> Vec<(Length, CellRests)> {
+        closed
+            .iter()
+            .filter(|open| open.carried.is_none())
+            .filter_map(|open| {
+                let start = open
+                    .start
+                    .as_ref()
+                    .filter(|start| start.pages == self.output.pages.len())?;
+                let margin = slots
+                    .iter()
+                    .find(|slot| slot.first == open.first)?
+                    .margins
+                    .bottom;
+                let bottom = open.bottom + margin;
+                let end = start.rests.end?;
+                let rest = end.rest + twips_rest(&self.device, margin)?;
+                let end = Some(TwipsRest { at: bottom, rest });
+                Some((bottom, CellRests { end, ..start.rests }))
+            })
+            .collect()
+    }
+
+    /// The rests that the text top of a cell, or of a merged region, aligned to `align` takes
+    /// where it moves down by `shift` for its alignment, from its rests (`cell`) and its free
+    /// room (`free`) before the move, below which the row's end, or the region's, has the
+    /// rests `end`. The content keeps the rests that it had and takes those of the move
+    /// ([`moved_rest`]), also where the moved text top is whole twips, and where the content
+    /// moves only by the room that the rests leave below it, with no shift. `None` where a rest
+    /// is not known, or where the content moves by none.
     fn moved_top(
         &self,
-        slot: &Slot,
-        (shift, bottom): (Length, Length),
+        align: Option<VerticalAlign>,
+        (free, shift): (Length, Length),
         cell: &CellRests,
-        (inner, row_end, end): (Length, Length, Option<RowRests>),
+        end: Option<RowRests>,
     ) -> Option<MovedTop> {
-        if shift == Length::ZERO
-            || self.device.in_twip_parts(()).is_none()
-            || twips_rest(&self.device, inner + shift + slot.margins.top).is_some()
-        {
+        self.device.in_twip_parts(())?;
+        let end = end?;
+        let gap = end.twips + end.height - cell.bottom?;
+        let rest = moved_rest(align, gap, (free, shift))?;
+        if shift == Length::ZERO && rest <= 0 {
             return None;
         }
-        let dropped = row_end - bottom - shift - shift;
-        let end = end?;
-        let rest = moved_rest(slot.align(), end.twips + end.height - cell.bottom?, dropped)?;
         Some(MovedTop {
             twips: cell.top,
             rest: cell.top_height + rest,
@@ -580,6 +604,23 @@ impl Layout<'_> {
         })
     }
 
+    /// What the part of the split row `index` meets on a later page below the header rows that
+    /// repeat there: what a row that moves whole there meets ([`Self::below_headers`]), but with
+    /// the room of the line of a row that starts a page in place of the room of the line between
+    /// it and the row before it, where the target says so.
+    pub(super) fn part_below_headers(&self, shape: &Shape, index: usize) -> Option<Above> {
+        let above = self.below_headers(shape, index)?;
+        if above != Above::Headers(HeaderRoom::RowBefore) {
+            return Some(above);
+        }
+        Some(
+            decisions::split_part_page_top(&self.context.quirks, || {
+                Above::Headers(HeaderRoom::PageTop)
+            })
+            .unwrap_or(above),
+        )
+    }
+
     /// Whether the minimum height of a row, with its top at `top`, fits on the page. A row
     /// whose minimum height does not fit does not split there: it moves whole to the next
     /// page. At the top of a page the row has no other place, and it can split.
@@ -675,18 +716,20 @@ impl Layout<'_> {
             .collect();
         let rule = shape.grid.table.rows.get(index).and_then(|row| row.height);
         let height = row_height(border, &cells, rule, &self.context.quirks);
-        let end = self.row_end_rest(
-            (top_rests, border),
-            &cells,
-            (&row_contents.laid, &row_contents.rests),
-            (rule, top + height),
-        );
+        // The rests at the bottom of each cell's content, and of each region's that ends here.
+        let ends: Vec<(Length, CellRests)> = (row_contents.laid.iter())
+            .map(|(_, bottom)| *bottom)
+            .zip(row_contents.rests.iter().copied())
+            .chain(self.region_ends(&slots, &regions.closed))
+            .collect();
+        let end = self.row_end_rest((top_rests, border), &cells, &ends, (rule, top + height));
         let moves = self.moves(
             &slots,
             (&row_contents.align, &row_contents.rests),
-            (inner, top + height, end),
+            (top + height, end),
         );
-        let shifted = moves.iter().any(|(shift, _)| *shift != Length::ZERO);
+        let shifted =
+            (moves.iter()).any(|(shift, moved)| *shift != Length::ZERO || moved.is_some());
         self.output.end_trial(trial, !shifted);
         if shifted {
             self.back_to_row_mark(&mark);
@@ -717,7 +760,12 @@ impl Layout<'_> {
             merges,
         );
         let laid = row_contents.laid;
-        self.align_closed_regions(shape, merges, &regions.closed, (top + height, moved_on));
+        self.align_closed_regions(
+            shape,
+            merges,
+            &regions.closed,
+            (top + height, end, moved_on),
+        );
         // With cell spacing, the row also holds its cells' bottom lines and the spacing below
         // them; the table's own lines beside the row's top may come before the cells' lines.
         let bottoms = Shape::bottoms(&slots);
@@ -822,8 +870,10 @@ impl Layout<'_> {
             open.bottom = new_bottom.row;
             open.align_bottom = new_bottom.align;
             open.carried = new_carried;
+            // The content laid out again starts its rests anew, so its move takes none.
             open.start = Some(RegionStart {
                 records: new_records,
+                rests: CellRests::default(),
                 ..start
             });
         }
@@ -884,6 +934,7 @@ impl Layout<'_> {
                         records,
                         base,
                         has_notes,
+                        rests: contents.rests.get(i).copied().unwrap_or_default(),
                     }),
                 });
             }
@@ -911,19 +962,25 @@ impl Layout<'_> {
 
     /// Lays out the text of each region of turned text of `regions` over the region, from the
     /// top of the region's first row to `bottom` ([`Self::turned_content`]).
-    /// Moves the content of each merged region that ends in the row whose bottom is `bottom`
-    /// for its alignment, and notes each move, which a trial of the row takes back.
+    /// Moves the content of each merged region that ends in the row whose bottom is `bottom`,
+    /// with the rests `end`, for its alignment, and notes each move, which a trial of the row
+    /// takes back.
     fn align_closed_regions(
         &mut self,
         shape: &Shape,
         merges: &mut Merges,
         closed: &[Open],
-        (bottom, moved_on): (Length, bool),
+        (bottom, end, moved_on): (Length, Option<RowRests>, bool),
     ) {
         merges.aligned.clear();
         for open in closed {
-            let shift = align(open.align, bottom - open.align_bottom);
-            for (items, dy) in self.region_moves(shape, merges, open, (shift, moved_on)) {
+            let free = bottom - open.align_bottom;
+            let shift = align(open.align, free);
+            let moved = open
+                .start
+                .as_ref()
+                .and_then(|start| self.moved_top(open.align, (free, shift), &start.rests, end));
+            for (items, dy) in self.region_moves(shape, merges, open, (shift, moved, moved_on)) {
                 self.shift(items.clone(), dy);
                 merges.aligned.push((items, dy));
             }
@@ -933,19 +990,20 @@ impl Layout<'_> {
     /// How the items of a merged region that ends move for its alignment, `shift` down from
     /// its top: as one block by the shift rounded to the dot, or, on a target whose profile
     /// names `MergedCellLines::FromAlignedTop`, each item to its place in a trial layout of
-    /// the content from the exact aligned top. The trial counts only when it gives as many
-    /// items as the region holds, each within a dot of the block's move.
+    /// the content from the exact aligned top, whose text top takes the rests `aligned_top` of
+    /// the move where they are known. The trial counts only when it gives as many items as the
+    /// region holds, each within a dot of the block's move.
     fn region_moves(
         &mut self,
         shape: &Shape,
         merges: &Merges,
         open: &Open,
-        (shift, moved_on): (Length, bool),
+        (shift, aligned_top, moved_on): (Length, Option<MovedTop>, bool),
     ) -> Vec<(Range<usize>, Length)> {
         let block = self.device.snap(shift);
         let whole = vec![(open.items.clone(), block)];
         if decisions::lines_from_aligned_top(&self.context.quirks, open).is_none()
-            || shift == Length::ZERO
+            || (shift == Length::ZERO && aligned_top.is_none())
             || open.carried.is_some()
         {
             return whole;
@@ -963,8 +1021,11 @@ impl Layout<'_> {
         };
         let (mark, trial) = (self.row_mark(), self.output.start_trial());
         let (y, column, previous) = (self.y, self.column.clone(), self.previous.clone());
+        let table_twips = self.table_twips;
+        self.table_twips.moved = aligned_top;
         let from = self.items.len();
         self.content(slot, start.top + shift, moved_on);
+        self.table_twips = table_twips;
         let laid: Vec<Option<Length>> = self
             .items
             .placed(from..self.items.len())
@@ -1505,22 +1566,26 @@ pub(super) fn cell_fill_color(slot: &Slot) -> Option<Rgb> {
     slot.shading?.rgb()
 }
 
-/// The height rest that a cell's text top takes where the cell moves down for its vertical
-/// alignment `align`, in 1/[`REST_PARTS`] of a half-EMU, where the twips rest at the row's end
-/// lies `gap` past the sum of the rests at the cell's bottom before the move. Word moves the
-/// content by its free room with those rests: a cell aligned to the bottom takes all of `gap`,
-/// so that its bottom takes the row end's rest; a cell aligned to the center takes half of it,
-/// and half of the length `dropped` that the half of the free room in half-EMUs leaves out.
-/// `None` for a cell that does not move.
-pub(super) fn moved_rest(align: Option<VerticalAlign>, gap: i64, dropped: Length) -> Option<i64> {
-    match align {
-        Some(VerticalAlign::Bottom) => Some(gap),
-        Some(VerticalAlign::Center) => Some(f_office_units::div_round(
-            dropped.units() * REST_PARTS + gap,
-            2,
-        )),
-        Some(VerticalAlign::Top) | None => None,
-    }
+/// The height rest that a cell's text top takes where the cell moves down by `shift` for its
+/// vertical alignment `align`, in 1/[`REST_PARTS`] of a half-EMU, where its free room is `free`
+/// and the twips rest at the row's end lies `gap` past the sum of the rests at the cell's
+/// bottom before the move. Word moves the content by its free room in whole parts of a point:
+/// the row end's sum less the cell bottom's. A cell aligned to the bottom takes all of it, so
+/// that its bottom takes the row end's rest; a cell aligned to the center takes half of it,
+/// rounded down to a whole part. The rest is that move less `shift`. `None` for a cell that
+/// does not move.
+pub(super) fn moved_rest(
+    align: Option<VerticalAlign>,
+    gap: i64,
+    (free, shift): (Length, Length),
+) -> Option<i64> {
+    let room = free.units() * REST_PARTS + gap;
+    let moved = match align {
+        Some(VerticalAlign::Bottom) => room,
+        Some(VerticalAlign::Center) => room.div_euclid(2 * REST_PER_PART) * REST_PER_PART,
+        Some(VerticalAlign::Top) | None => return None,
+    };
+    Some(moved - shift.units() * REST_PARTS)
 }
 
 /// The inner edges of the side lines of the cell `slot`. Each side line of a cell is centered on

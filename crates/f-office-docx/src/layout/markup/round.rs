@@ -1,6 +1,6 @@
 //! The shapes of a print with markup whose balloons have round corners
-//! (`BalloonShape::Round`): each balloon's box, and the dotted connector from its anchor in the
-//! text to it.
+//! (`BalloonShape::Round`): each balloon's box, the dotted connector from its anchor in the
+//! text to it, and the change mark, the triangle at the anchor of a change.
 
 use f_office_paint::stroke::{self, StrokeCap};
 use f_office_paint::{FillRule, Item, PathCommand, PathItem, Point, Rgb};
@@ -8,13 +8,14 @@ use f_office_units::{Length, div_round};
 
 use super::{AnchorLine, Transform};
 use crate::params::{
-    CONNECTOR_DOT, CONNECTOR_DROP, CONNECTOR_ELBOW, CONNECTOR_STEP, ROUND_BALLOON_LINE,
+    CHANGE_MARK_BASE, CHANGE_MARK_DROP, CHANGE_MARK_HEIGHT, CHANGE_MARK_LINE, CONNECTOR_DOT,
+    CONNECTOR_DROP, CONNECTOR_ELBOW, CONNECTOR_STEP, PARAGRAPH_CHANGE_MARK_TIP, ROUND_BALLOON_LINE,
     ROUND_BALLOON_LINE_STEPS_PER_INCH, ROUND_BALLOON_RADIUS,
 };
 
 /// The lengths of a page's round balloons that the paper holds, on the page: the width of a
-/// balloon's line, and the side of each square of a connector and the step from one to the
-/// next.
+/// balloon's line, the side of each square of a connector and the step from one to the next,
+/// and the drop and the line of a change mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RoundSizes {
     /// The width of a balloon's line.
@@ -23,12 +24,17 @@ pub(super) struct RoundSizes {
     dot: Length,
     /// The distance from one square of a connector to the next.
     step: Length,
+    /// How far the middle of a change mark's base lies below its level line.
+    mark_drop: Length,
+    /// The width of the line about a change mark.
+    mark_line: Length,
 }
 
 impl RoundSizes {
     /// The sizes on a page that the paper holds by `t`. The line is a whole number of steps of
     /// `ROUND_BALLOON_LINE_STEPS_PER_INCH` wide on the paper, the nearest to its width on the
-    /// page at the page's scale; the squares keep their sizes on the paper.
+    /// page at the page's scale; the squares and the change mark's drop and line keep their
+    /// sizes on the paper.
     pub(super) fn of(t: Transform) -> Self {
         let (numerator, denominator) = t.scale;
         let steps = div_round(ROUND_BALLOON_LINE * numerator, denominator.max(1));
@@ -40,6 +46,8 @@ impl RoundSizes {
             line: t.page_len(paper),
             dot: t.page_len(CONNECTOR_DOT),
             step: t.page_len(CONNECTOR_STEP),
+            mark_drop: t.page_len(CHANGE_MARK_DROP),
+            mark_line: t.page_len(CHANGE_MARK_LINE),
         }
     }
 }
@@ -80,18 +88,24 @@ pub(super) fn balloon(
 /// The dotted connector of a round balloon whose line's middle has its top left corner at
 /// `corner`, beside a text column whose right edge is `right`, in the color `color`: from the
 /// balloon's left edge `CONNECTOR_DROP` below the corner to `CONNECTOR_ELBOW` right of the text
-/// column at the bottom of the anchor's line, and from there along that bottom to the anchor;
-/// for an anchor that has no place on its line, from the balloon to the middle of the line.
+/// column at the level of the anchor's line, the bottom of its comments' fills, and from there
+/// along that level to the anchor; for an anchor that has no place on its line, from the
+/// balloon to the middle of the line's box.
 /// Each part starts its squares at its end nearer the balloon.
+///
+/// Where `marked` says so, as for a change of formatting or a deleted cell, a change mark marks
+/// the anchor ([`change_mark`]): pointing up with its tip at the anchor's place, or, for an
+/// anchor without a place, pointing left with its tip `PARAGRAPH_CHANGE_MARK_TIP` right of the
+/// text column, where a short level line runs from the elbow to its base.
 pub(super) fn connector(
     right: Length,
     corner: Point,
     anchor: AnchorLine,
     sizes: RoundSizes,
-    color: Rgb,
+    (color, marked): (Rgb, bool),
 ) -> Vec<Item> {
     let level = match anchor.at {
-        Some(_) => anchor.bottom,
+        Some(_) => anchor.level,
         None => anchor.top + (anchor.bottom - anchor.top).div_round(2),
     };
     let elbow = Point {
@@ -102,12 +116,80 @@ pub(super) fn connector(
         x: corner.x,
         y: corner.y + CONNECTOR_DROP,
     };
-    let end = anchor.at.map(|x| Point { x, y: level });
-    [Some((start, elbow)), end.map(|end| (elbow, end))]
+    let (end, pointing) = match anchor.at {
+        Some(x) => (Some(x), Pointing::Up),
+        None => (
+            marked.then_some(right + PARAGRAPH_CHANGE_MARK_TIP + CHANGE_MARK_HEIGHT),
+            Pointing::Left,
+        ),
+    };
+    let end = end.map(|x| Point { x, y: level });
+    let mut items: Vec<Item> = [Some((start, elbow)), end.map(|end| (elbow, end))]
         .into_iter()
         .flatten()
         .filter_map(|(from, to)| dotted(from, to, sizes, color))
-        .collect()
+        .collect();
+    if marked && let Some(end) = end {
+        items.extend(change_mark(end, pointing, sizes, color));
+    }
+    items
+}
+
+/// Which way a change mark points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pointing {
+    /// Up, with its tip at the anchor's place on the line.
+    Up,
+    /// Left, with its base at the end of a short level line.
+    Left,
+}
+
+/// The change mark at the end `end` of a level line: a triangle `CHANGE_MARK_BASE` wide and
+/// `CHANGE_MARK_HEIGHT` high, with the middle of its base `sizes.mark_drop` below the level
+/// line; pointing up, its tip above `end`; pointing left, its base's middle at `end` and its tip
+/// left of it. It is filled and has a line `sizes.mark_line` wide about it, with round corners,
+/// in the color `color`.
+fn change_mark(end: Point, pointing: Pointing, sizes: RoundSizes, color: Rgb) -> [Item; 2] {
+    let (half, y) = (CHANGE_MARK_BASE.div_round(2), end.y + sizes.mark_drop);
+    let corners = match pointing {
+        Pointing::Up => [
+            Point {
+                x: end.x,
+                y: y - CHANGE_MARK_HEIGHT,
+            },
+            Point { x: end.x - half, y },
+            Point { x: end.x + half, y },
+        ],
+        Pointing::Left => [
+            Point {
+                x: end.x - CHANGE_MARK_HEIGHT,
+                y,
+            },
+            Point {
+                x: end.x,
+                y: y - half,
+            },
+            Point {
+                x: end.x,
+                y: y + half,
+            },
+        ],
+    };
+    let mut fill: Vec<PathCommand> = vec![PathCommand::MoveTo(corners[0])];
+    fill.extend(corners[1..].iter().map(|&p| PathCommand::LineTo(p)));
+    fill.push(PathCommand::Close);
+    [
+        Item::Path(PathItem {
+            commands: fill,
+            color,
+            fill_rule: FillRule::EvenOdd,
+        }),
+        Item::Path(PathItem {
+            commands: stroke::round_outline(&corners, sizes.mark_line.div_round(2)),
+            color,
+            fill_rule: FillRule::NonZero,
+        }),
+    ]
 }
 
 /// The squares of a dotted line from `from` to `to`, each `sizes.dot` wide and long along the

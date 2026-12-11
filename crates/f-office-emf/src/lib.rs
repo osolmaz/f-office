@@ -42,7 +42,9 @@ use f_office_units::Length;
 
 pub use emf::{FrameSpan, frame_size, play, play_with_span};
 pub use warning::{RecordType, Warned, Warning, Warnings};
-pub use wmf::{play_wmf, play_wmf_with_span};
+pub use wmf::{
+    PlaceableSize, WindowShare, creates_palette, placeable_size, play_wmf, play_wmf_with_span,
+};
 
 /// The place of a picture on the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,8 +92,8 @@ pub struct Text {
     pub height: FontHeight,
     /// The size of the font in logical units, as the record writes it without its sign
     /// (`|lfHeight|`). The size of a logical unit at the scale of the line is `height` over
-    /// it.
-    pub logical_height: u32,
+    /// it. `None` for a line of EMF+ text, whose font has no size in GDI's logical units.
+    pub logical_height: Option<u32>,
     /// The weight of the font, such as 400 for regular and 700 for bold.
     pub weight: i32,
     /// Whether the font is italic.
@@ -115,15 +117,34 @@ pub struct Text {
     pub y: i64,
     /// How the text lies around its reference point.
     pub align: TextAlign,
-    /// The advance of each character, when the record gives them, at the scale of the line
-    /// before its turn.
-    pub advances: Option<Vec<i64>>,
+    /// How the glyphs step along the line.
+    pub spacing: Spacing,
     /// How the line turns and stretches about its reference point: by the font's escapement
     /// (`lfEscapement`, counterclockwise on the device), then by the stretch of the picture's
     /// frame on the page. It gives where a step along the baseline and a step down a glyph go,
     /// and each glyph turns and stretches by it too; `None` for a level line that the frame
     /// stretches alike both ways.
     pub turn: Option<Turn>,
+}
+
+/// How the glyphs of a line of metafile text step along it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Spacing {
+    /// Each glyph by its own advance at the line's em, unkerned: GDI text whose record gives no
+    /// advances.
+    Own,
+    /// Each character by the advance that the record gives, at the scale of the line before its
+    /// turn.
+    Given(Vec<i64>),
+    /// EMF+ text: the line is shaped with the face's standard ligatures and the kerning pairs of
+    /// the `kern` feature of its `GPOS` table, never those of its `kern` table,
+    /// and each glyph steps by its kerned advance at the em `step_em`, at the scale of the line
+    /// before its turn, which is larger than the em that the glyphs are drawn at.
+    Shaped {
+        /// The em at which the glyphs' kerned advances are taken.
+        step_em: i64,
+    },
 }
 
 /// The size of a metafile font: the height of its em, or of its character cell, which is the
@@ -167,6 +188,9 @@ pub enum Vertical {
     Baseline,
     /// At the bottom of the character cell.
     Bottom,
+    /// The face's win top above the baseline at the em, unrounded: where a line of EMF+ text
+    /// hangs from the top of its layout rectangle.
+    WinTop,
 }
 
 #[cfg(test)]

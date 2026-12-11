@@ -143,6 +143,12 @@ if (wasmOpt) {
 console.log("Compiling TypeScript wrapper...");
 run("npx", ["tsc", "-p", path.join(pkgDir, "tsconfig.json")], { cwd: pkgDir });
 
+// The instructions and the tool list of `foffice mcp`, whose base tools `callTool` runs.
+copyFileSync(
+  path.join(repoDir, "docs", "surface", "foffice-mcp.json"),
+  path.join(pkgDir, "dist", "foffice-mcp.json"),
+);
+
 for (const name of ["LICENSE", "NOTICE"]) {
   const src = path.join(repoDir, name);
   if (existsSync(src)) {

@@ -89,6 +89,11 @@ fn takes_pair_kerning_and_ligatures_from_the_font_store() {
     // Carlito kerns "AV" by -89 units, and joins "fi" into one glyph.
     let kerning = |table| choice.kerning(carlito, glyph('A'), glyph('V'), table);
     assert_eq!(kerning(KerningTable::FaceSource), -89);
+    assert_eq!(kerning(KerningTable::KernFeature), -89);
+    assert_eq!(
+        kerning(KerningTable::KernFeature),
+        db.kerning_from(carlito, glyph('A'), glyph('V'), KerningSource::Gpos)
+    );
     assert_eq!(
         kerning(KerningTable::KernTable),
         db.kerning_from(carlito, glyph('A'), glyph('V'), KerningSource::KernTable)
@@ -2105,9 +2110,22 @@ fn six_font_document_matches_expected_substitutions_and_layouts() {
 
 #[test]
 fn resolves_localized_east_asian_family_aliases_to_compatifonts() {
-    let mut db = FontDb::new();
-    add_described(&mut db, ("Noto Hei SC CF", "5.04.1"), ("SimHei", "5.04"));
     let profile = Profile::of(crate::Target::default()).unwrap();
+    // The stand-in is made for the version of SimHei that the target's environment holds.
+    let simhei = (profile.font_environment().faces().iter())
+        .find(|face| face.family == "SimHei" && face.style == "Regular")
+        .expect("the environment holds SimHei");
+    let version = (simhei.version.trim_start_matches("Version "))
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let mut db = FontDb::new();
+    add_described(
+        &mut db,
+        ("Noto Hei SC CF", &format!("{version}.1")),
+        ("SimHei", &version),
+    );
     let choice = FontChoice::of(&db, &profile);
 
     let hei = FamilyName::from_static("黑体");

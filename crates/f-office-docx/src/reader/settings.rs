@@ -39,12 +39,13 @@ use crate::quirks::{
     ChartLabelFormats, ChartLabelKeys, ChartLineStrokes, ChartLowLabels, ChartMarkerLooks,
     ChartMissingFlags, ChartPieExplosion, ChartPies, ChartPies3D, ChartPlotArea, ChartPointLabels,
     ChartScatter, ChartSmoothLines, ChartStackedBars, ChartStyleLook, ChartTitlePlaceholder,
-    ChartTitleText, CommentBuffer, ContinuousSectionEnd, FieldBuffer, FourComponentInks,
-    HeaderFieldResults, InlineVmlSize, InsertionRevision, LargeGapBorders, LinkedStyles,
-    ListLevelReading, Markup, MoveMarks, NumberForms, OwnSeparatorSpacing, PageWithoutSection,
-    ParagraphStyleReference, PictureAspect, PicturePageBorders, PictureTurns, Quirks,
-    RepeatedNoteId, SavedDateWithoutPicture, SmallPageSides, TemplateFonts, TocLinkStyle,
-    VmlPictureRoom, VmlPreviewRoom, VmlTextPath, ZeroFontSize,
+    ChartTitleText, CommentBuffer, ContinuousSectionEnd, ElementsInText, FieldBuffer,
+    FourComponentInks, HeaderFieldResults, InlineVmlSize, InsertionRevision, LargeGapBorders,
+    LinkedStyles, ListLevelReading, Markup, MoveMarks, NumberForms, OwnSeparatorSpacing,
+    PageWithoutSection, ParagraphStyleReference, ParagraphsInText, PictureAspect,
+    PicturePageBorders, PictureTurns, Quirks, RepeatedNoteId, SavedDateWithoutPicture,
+    SmallPageSides, TemplateTheme, TocLinkStyle, VmlPictureRoom, VmlPreviewRoom, VmlTextPath,
+    ZeroFontSize,
 };
 use crate::reader::PartReader;
 use crate::styles::{Styles, TemplateStyles, Theme};
@@ -61,10 +62,11 @@ pub(crate) struct ReaderSettings {
     four_component_inks: FourComponentInks,
     linked_styles: LinkedStyles,
     paragraph_style_reference: ParagraphStyleReference,
-    template_fonts: TemplateFonts,
+    template_theme: TemplateTheme,
     number_formats: NumberFormats,
     vml_sizes: VmlSizes,
     font_sizes: FontSizes,
+    text_children: TextChildren,
     border_styles: BorderStyles,
     page_without_section: PageWithoutSection,
     small_page_sides: SmallPageSides,
@@ -109,10 +111,11 @@ impl ReaderSettings {
             four_component_inks: quirks.four_component_inks,
             linked_styles: quirks.linked_styles,
             paragraph_style_reference: quirks.paragraph_style_reference,
-            template_fonts: quirks.template_fonts,
+            template_theme: quirks.template_theme,
             number_formats: NumberFormats::of(quirks),
             vml_sizes: VmlSizes::of(quirks),
             font_sizes: FontSizes::of(quirks),
+            text_children: TextChildren::of(quirks),
             border_styles: BorderStyles::of(quirks),
             page_without_section: quirks.page_without_section,
             small_page_sides: quirks.small_page_sides,
@@ -283,6 +286,11 @@ impl ReaderSettings {
     /// How the target reads a run's font size.
     pub(crate) const fn font_sizes(self) -> FontSizes {
         self.font_sizes
+    }
+
+    /// How the target reads the elements that a run's text element holds.
+    pub(crate) const fn text_children(self) -> TextChildren {
+        self.text_children
     }
 
     /// How the reader reads the line style of a border side.
@@ -679,11 +687,12 @@ impl ReaderSettings {
         }
     }
 
-    /// The theme of a document without a theme part: the Latin fonts of the theme of the
-    /// target's default template, as the quirk `TemplateFonts` names them.
+    /// The theme of a document without a theme part: the Latin fonts and the color scheme of
+    /// the theme of the target's default template, as the quirk `TemplateTheme` names them.
     pub(crate) fn template_theme(self) -> Theme {
-        // quirk: TemplateFonts (src/quirks.rs)
-        Theme::of_template(self.template_fonts.minor(), self.template_fonts.major())
+        // quirk: TemplateTheme (src/quirks.rs)
+        let theme = self.template_theme;
+        Theme::of_template(theme.minor(), theme.major(), theme.colors())
     }
 }
 
@@ -1675,6 +1684,70 @@ impl FontSizes {
                     half_points
                 }
             }
+        }
+    }
+}
+
+/// How the reader reads the elements that a run's text element (`w:t`) holds, on a target, made
+/// from its resolved quirks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextChildren {
+    elements: ElementsInText,
+    paragraphs: ParagraphsInText,
+}
+
+/// What an element that a run's text element holds gives the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextChild {
+    /// The text of the element and its descendants, as part of the text element's text.
+    Text,
+    /// The run content that the element names, in its place between the pieces of the text
+    /// element's text, as the run reads it when the element is the run's own child.
+    RunContent,
+    /// Nothing.
+    LeftOut,
+    /// The end of a paragraph in its place, with the content before it, whose properties are the
+    /// element's paragraph properties applied over the outer paragraph's.
+    Paragraph,
+}
+
+impl TextChildren {
+    /// The reading of a target under the resolved quirks `quirks`.
+    pub(crate) const fn of(quirks: &Quirks) -> Self {
+        Self {
+            elements: quirks.elements_in_text,
+            paragraphs: quirks.paragraphs_in_text,
+        }
+    }
+
+    /// The reading of a target whose quirks `ElementsInText` and `ParagraphsInText` are
+    /// `elements` and `paragraphs`, as the tests choose them.
+    #[cfg(test)]
+    pub(crate) const fn with(elements: ElementsInText, paragraphs: ParagraphsInText) -> Self {
+        Self {
+            elements,
+            paragraphs,
+        }
+    }
+
+    /// What an element of the main namespace with the local name `local` (`main`), or of
+    /// another namespace, gives the run when a text element holds it.
+    pub(crate) fn child(self, local: &str, main: bool) -> TextChild {
+        if main && local == "p" {
+            return match self.paragraphs {
+                ParagraphsInText::InText => TextChild::Text,
+                // quirk: ParagraphsInText::EndsParagraph (src/quirks.rs)
+                ParagraphsInText::EndsParagraph => TextChild::Paragraph,
+            };
+        }
+        match self.elements {
+            ElementsInText::Descendants => TextChild::Text,
+            // quirk: ElementsInText::RunContent (src/quirks.rs)
+            ElementsInText::RunContent => match (main, local) {
+                (true, "t") => TextChild::Text,
+                (true, "tab") => TextChild::LeftOut,
+                _ => TextChild::RunContent,
+            },
         }
     }
 }

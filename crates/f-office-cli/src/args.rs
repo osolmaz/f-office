@@ -137,14 +137,17 @@ A PDF file holds every page, and its name is the input's name with .pdf unless -
 file. Pass several files or folders to convert a batch into --outdir in parallel (--jobs N),
 preserving folder structure and skipping temporary ~$ lock files. Page images are PNG files, one
 for each page, named NAME-N.png with the page's number from 1, padded with zeros to the digits of
-the last page. No file is written when one of them exists, unless --overwrite.
+the last page. With --region, the image of the one page of --pages shows only that box, in
+points from the page's top left corner. No file is written when one of them exists, unless
+--overwrite.
 
 Examples:
   foffice convert report.docx --to pdf --outdir out
   foffice convert a.docx b.docx reports/ --to pdf --outdir out --jobs 4
   foffice convert report.docx --to pdf --out out/report.pdf --markup all-markup
   foffice convert report.docx --to png --pages 3
-  foffice convert report.docx --to png --pages 2-4 --dpi 150 --outdir pages --overwrite";
+  foffice convert report.docx --to png --pages 2-4 --dpi 150 --outdir pages --overwrite
+  foffice convert report.docx --to png --pages 3 --region 72,90,300,120 --dpi 300";
 
 /// The text after the help of `foffice read`.
 const READ_AFTER_HELP: &str = "\
@@ -711,12 +714,9 @@ pub(crate) struct NewArgs {
 }
 
 /// The size of the paper of a blank document.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-#[cfg_attr(
-    feature = "mcp",
-    derive(serde::Deserialize, schemars::JsonSchema),
-    serde(rename_all = "lowercase")
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub(crate) enum PageSize {
     /// A4, 210 by 297 mm.
     #[default]
@@ -755,12 +755,9 @@ pub(crate) struct SkillArgs {
 }
 
 /// Visibility mode for `foffice report`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-#[cfg_attr(
-    feature = "mcp",
-    derive(serde::Deserialize, schemars::JsonSchema),
-    serde(rename_all = "kebab-case")
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub(crate) enum ReportAccess {
     /// Private check accessible only with the returned manage token.
     #[default]
@@ -931,12 +928,9 @@ pub(crate) struct RedlineArgs {
 
 /// Markup display mode for `foffice convert`. The default is all markup, as Word's Save as PDF
 /// and print give a document that holds tracked changes or comments.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
-#[cfg_attr(
-    feature = "mcp",
-    derive(serde::Deserialize, schemars::JsonSchema),
-    serde(rename_all = "kebab-case")
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub(crate) enum MarkupArg {
     /// Accepted final text without revision ink, change bars, or comment balloons.
     #[value(alias = "none")]
@@ -991,6 +985,12 @@ pub(crate) struct ConvertArgs {
     /// Valid only with --to png.
     #[arg(long, value_name = "DPI")]
     pub(crate) dpi: Option<NonZeroU32>,
+    /// Draw only this part of one page: a box in points from the page's top left corner, as
+    /// LEFT,TOP,WIDTH,HEIGHT, such as 72,90,300,120, in the units of the boxes that `foffice
+    /// read` gives. Valid only with --to png and --pages of one page; the image has at most
+    /// 1,700 × 2,200 pixels.
+    #[arg(long, value_name = "LEFT,TOP,WIDTH,HEIGHT")]
+    pub(crate) region: Option<PageRegion>,
     /// Markup display mode: no-markup (none), simple-markup (simple), all-markup (all), or
     /// original. The default, all-markup, is what Word's Save as PDF gives: the document showing
     /// its markup.
@@ -1162,6 +1162,64 @@ impl fmt::Display for PageRange {
         } else {
             write!(f, "{}-{}", self.first, self.last)
         }
+    }
+}
+
+/// A part of one page (**Page region**): a box in points from the page's top left corner, with
+/// the fields of the boxes that `read` gives, as `--region` names it: `LEFT,TOP,WIDTH,HEIGHT`,
+/// such as `72,90,300,120`. `convert` checks that the box is finite, not empty and on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the fields have the names and the unit of the boxes that read gives"
+)]
+pub(crate) struct PageRegion {
+    /// The left edge, in points from the page's left edge.
+    pub(crate) left_pt: f64,
+    /// The top edge, in points from the page's top edge.
+    pub(crate) top_pt: f64,
+    /// The width, in points.
+    pub(crate) width_pt: f64,
+    /// The height, in points.
+    pub(crate) height_pt: f64,
+}
+
+/// Why a text does not read as a page region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageRegionError(String);
+
+impl fmt::Display for PageRegionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` is not a region: write the left edge, the top edge, the width and the height \
+             in points, such as 72,90,300,120",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for PageRegionError {}
+
+impl FromStr for PageRegion {
+    type Err = PageRegionError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bad = || PageRegionError(text.to_owned());
+        let numbers = (text.split(','))
+            .map(|part| part.trim().parse::<f64>().map_err(|_| bad()))
+            .collect::<Result<Vec<f64>, _>>()?;
+        let &[left_pt, top_pt, width_pt, height_pt] = numbers.as_slice() else {
+            return Err(bad());
+        };
+        Ok(Self {
+            left_pt,
+            top_pt,
+            width_pt,
+            height_pt,
+        })
     }
 }
 

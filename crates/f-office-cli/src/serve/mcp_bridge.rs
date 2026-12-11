@@ -1,9 +1,9 @@
 //! Streamable HTTP MCP bridge mounted at `/mcp` inside `foffice serve`.
 //!
-//! Wraps the existing standalone `crate::mcp::Server` so all 7 document tools (`new`, `read`,
-//! `edit`, `check`, `diff`, `convert`, `report`) run with zero duplication while coordinating
+//! Wraps the standalone `crate::mcp::Server` so that its eight base tools (`new`, `read`,
+//! `edit`, `check`, `convert`, `diff`, `redline`, `report`) run unchanged while coordinating
 //! per-document write locks, undo snapshots, live agent status pills, and instant SSE updates,
-//! plus exposing `workspace_state`, `open_document`, `focus_document`, and the
+//! and adds the viewer tools `status`, `open` and `focus`, and the
 //! `foffice://workspace/state` resource.
 
 use std::path::{Path, PathBuf};
@@ -25,7 +25,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::failure::Failure;
-use crate::mcp::{self, DocumentTool, ToolAccess};
+use crate::mcp;
+use crate::tools::{DocumentTool, ToolAccess};
 
 use super::docs_pool::DocPool;
 use super::security::random_hex_token;
@@ -94,10 +95,10 @@ impl LiveMcpHandler {
     }
 }
 
-/// Arguments for `open_document`.
+/// Arguments for `open`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct OpenDocumentArgs {
+struct OpenArgs {
     /// Path to the `.docx` file to open in the live workspace.
     file: PathBuf,
     /// Whether to switch the active browser tab to this document (default `true`).
@@ -105,11 +106,11 @@ struct OpenDocumentArgs {
     focus: bool,
 }
 
-/// Arguments for `focus_document`.
+/// Arguments for `focus`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct FocusDocumentArgs {
-    /// Opaque document ID from `workspace_state` (optional if `file` is given).
+struct FocusArgs {
+    /// Opaque document ID from `status` (optional if `file` is given).
     doc_id: Option<String>,
     /// Path to an open `.docx` file (optional if `doc_id` is given).
     file: Option<PathBuf>,
@@ -120,13 +121,13 @@ struct FocusDocumentArgs {
 }
 
 #[derive(Serialize)]
-struct OpenDocumentReply {
+struct OpenReply {
     doc_id: String,
     active: bool,
 }
 
 #[derive(Serialize)]
-struct FocusDocumentReply {
+struct FocusReply {
     doc_id: String,
     focused: bool,
 }
@@ -136,21 +137,21 @@ impl LiveMcpHandler {
     /// Returns the live workspace state: open documents, active tab, human selection, session
     /// annotations, mounted folders, and connected agents.
     #[tool(
-        name = "workspace_state",
+        name = "status",
         description = "Read the live F-Office workspace state: open documents, active tab, the user's current page and selected element addresses, ephemeral review annotations, mounted folders, and connected agents."
     )]
-    async fn workspace_state(&self) -> Result<CallToolResult, ErrorData> {
+    async fn status(&self) -> Result<CallToolResult, ErrorData> {
         self.pool.store().read(json_tool_result)
     }
 
     /// Opens a `.docx` file as a tab in the live workspace (and optionally focuses it).
     #[tool(
-        name = "open_document",
+        name = "open",
         description = "Open a local .docx file as a tab in the live F-Office workspace browser UI and optionally focus it."
     )]
-    async fn open_document(
+    async fn open(
         &self,
-        Parameters(args): Parameters<OpenDocumentArgs>,
+        Parameters(args): Parameters<OpenArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let client = Self::client_label(&context);
@@ -163,7 +164,7 @@ impl LiveMcpHandler {
             self.pool
                 .emit_focus(&doc_id, None, None, "agent", Some(client));
         }
-        json_tool_result(&OpenDocumentReply {
+        json_tool_result(&OpenReply {
             doc_id,
             active: args.focus,
         })
@@ -171,12 +172,12 @@ impl LiveMcpHandler {
 
     /// Switches the live workspace browser UI to an open document and scrolls to a page/address.
     #[tool(
-        name = "focus_document",
+        name = "focus",
         description = "Focus an open document tab in the live F-Office workspace and optionally scroll the user's viewport to a 1-based page or foffice address (such as p12)."
     )]
-    async fn focus_document(
+    async fn focus(
         &self,
-        Parameters(args): Parameters<FocusDocumentArgs>,
+        Parameters(args): Parameters<FocusArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let client = Self::client_label(&context);
@@ -186,7 +187,7 @@ impl LiveMcpHandler {
             .map_err(|error| ErrorData::invalid_params(error.into_message(), None))?;
         self.pool
             .emit_focus(&doc_id, args.page, args.address, "agent", Some(client));
-        json_tool_result(&FocusDocumentReply {
+        json_tool_result(&FocusReply {
             doc_id,
             focused: true,
         })
@@ -197,9 +198,9 @@ impl ServerHandler for LiveMcpHandler {
     fn get_info(&self) -> ServerConfig {
         let base = self.inner.get_info();
         let instructions = format!(
-            "{}\nLive workspace tools: workspace_state reads open tabs, human selection, and \
-             session annotations; open_document opens a .docx in the live browser; focus_document \
-             scrolls the user to a page or address.",
+            "{}\nViewer tools: status reads the open tabs, the user's selection and the session \
+             annotations; open opens a .docx file in a tab of the viewer; focus brings a tab \
+             to the front and scrolls the user to a page or an address.",
             base.instructions.unwrap_or_default()
         );
         ServerConfig::new(
@@ -395,7 +396,7 @@ fn resolve_focus_target(
         return pool.doc_id_for_open_path(path).ok_or_else(|| {
             ErrorData::invalid_params(
                 format!(
-                    "{} is not open in the workspace; call open_document first",
+                    "{} is not open in the workspace; call open first",
                     path.display()
                 ),
                 None,

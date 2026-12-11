@@ -183,15 +183,97 @@ pub enum BalloonShape {
     /// the line; a balloon below another starts `ROUND_BALLOON_GAP` below its line. A dotted
     /// line of squares `CONNECTOR_DOT` wide every `CONNECTOR_STEP` on the paper, in the
     /// author's color, runs from the balloon's left edge `CONNECTOR_DROP` below its top to
-    /// `CONNECTOR_ELBOW` right of the text column, at the bottom of the anchor's line, and on
-    /// along that bottom to the anchor; for a change of a paragraph's properties, which has no
-    /// place on the line, it ends at the middle of the line.
+    /// `CONNECTOR_ELBOW` right of the text column, at the bottom of the anchor line's fill
+    /// ([`CommentFill`]), and on along that bottom to the anchor; for a change of a paragraph's
+    /// properties, which has no place on the line, it ends at the middle of the line's box. A
+    /// change mark, a triangle
+    /// `CHANGE_MARK_BASE` wide and `CHANGE_MARK_HEIGHT` high, filled and with a line
+    /// `CHANGE_MARK_LINE` wide on the paper about it, its base's middle `CHANGE_MARK_DROP` on
+    /// the paper below the level line, marks the anchor of a change of formatting and of a
+    /// deleted cell: pointing up with its tip at the anchor's place, the left edge of a deleted
+    /// cell's text; for a change of a paragraph's properties, pointing left with its tip
+    /// `PARAGRAPH_CHANGE_MARK_TIP` right of the text column, where a short level line from the
+    /// connector's elbow ends at its base. A deleted cell's balloon, its connector and its
+    /// change mark take the color `DELETED_CELL_COLOR`.
     ///
     /// - class: undocumented
     /// - status: measured
     Round,
 }
 quirk!(BalloonShape: Square, Round);
+
+/// Where a print with all markup fills a comment's range on each body line that holds a part of
+/// it (**Comment fill**): across, from the left edge of the part's first glyph to the right
+/// edge of its last, and down, as the variant says. A line's fill's bottom is also where the
+/// round balloons' connectors meet the line ([`BalloonShape::Round`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentFill {
+    /// The line's box, from its top to its bottom, over the spaces at the line's end too. This
+    /// keeps F-Office's existing fills rather than asserting a behavior of the targets that
+    /// choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    LineBox,
+    /// The box of the line's text, from the ascent of its tallest run above the baseline that
+    /// the line draws on to the descent of its deepest below it, whatever runs the range
+    /// holds; a line of exact spacing fills its whole box. The extra room of a line of a
+    /// multiple or of at-least spacing lies outside the fill, and so do the spaces at the
+    /// line's end.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    TextBox,
+}
+quirk!(CommentFill: LineBox, TextBox);
+
+/// The label at the start of a comment's balloon in a print with markup, "Commented \[K1\]: ",
+/// which the balloon of a deleted cell shows alone as "Deleted Cells": its face where the
+/// document has no "Balloon Text" style, in bold, and how it sizes the line that holds it.
+/// Where the document has that style, the label takes the style's face in bold, at the style's
+/// size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentLabel {
+    /// Times New Roman, and a run of the comment's first paragraph, whose ascent and descent
+    /// size its line as any text's do. This keeps F-Office's existing labels rather than
+    /// asserting how the targets that choose it size the line.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    TimesText,
+    /// Segoe UI, and a label of the comment's first paragraph, as a list label is: its ascent
+    /// sizes its line, and its descent stays out of the line where the line holds text
+    /// ([`ListLabelDescent`]).
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    SegoeLabel,
+}
+quirk!(CommentLabel: TimesText, SegoeLabel);
+
+/// The brackets at the ends of a comment's range in a print with all markup: an opening one at
+/// the left of the range's first line and a closing one at the right of its last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentBracket {
+    /// A bar one device dot wide over the whole box of the line, inside the edges of the
+    /// range's fill. This keeps F-Office's existing brackets rather than asserting how the
+    /// targets that choose it draw them.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    LineBoxDot,
+    /// A bar outside the range's glyphs on the line, the closing one also outside the spaces at
+    /// the line's end that the fill leaves out, from a little below the line's top in whole
+    /// pixels of the layout device to a little above its bottom in whole pixels, the largest
+    /// over the line's runs, with a short serif at each end that slants into the range at 45
+    /// degrees. The bar and the serifs are as wide as a line of the paper, and the PDF writer
+    /// moves their points as it moves a filled rectangle's edges.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    PixelBar,
+}
+quirk!(CommentBracket: LineBoxDot, PixelBar);
 
 /// The color of the line along a run's glyphs (`w14:textOutline`) whose solid fill names a color
 /// of the theme (`w14:schemeClr`).
@@ -211,6 +293,28 @@ pub enum TextOutlineColor {
     Theme,
 }
 quirk!(TextOutlineColor: Yellow, Theme);
+
+/// The color that a highlight of each of its 16 names (`w:highlight`, `ST_HighlightColor`) fills
+/// a run with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightColors {
+    /// The color of each name in the table of ECMA-376 Part 1, 17.18.40, `HIGHLIGHT_COLORS`.
+    ///
+    /// - class: specification
+    /// - status: specified
+    Specified,
+    /// In a document of a compatibility mode from `WEB_HIGHLIGHT_MODE`, the table's color for
+    /// 10 names, and for the other 6, `darkBlue`, `darkCyan`, `darkGreen`, `darkRed`,
+    /// `darkGray` and `lightGray`, the color of the same name in the web's list of named
+    /// colors, as `SIX_WEB_HIGHLIGHT_COLORS` gives all 16. `darkMagenta` and `green` keep the
+    /// table's color, though the web's colors of those names differ. In the modes before it,
+    /// and without a mode, the table's colors.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    SixWebColors,
+}
+quirk!(HighlightColors: Specified, SixWebColors);
 
 /// How a glyph advance at a size on the device grid is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1226,8 +1330,15 @@ pub enum MultipleBaseline {
     /// - class: undocumented
     /// - status: derived
     DescentAboveExtra,
+    /// As `DescentAboveExtra`, but the baseline lies at most one device dot below the ascent
+    /// part, also where the rounded parts of a box that holds its spaces leave the descent part
+    /// two dots below it.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    DescentAboveExtraOneDot,
 }
-quirk!(MultipleBaseline: RoundedAscent, DescentAboveExtra);
+quirk!(MultipleBaseline: RoundedAscent, DescentAboveExtra, DescentAboveExtraOneDot);
 
 /// How the ascent part rounds in the baseline of a first line whose box holds its paragraph's
 /// own space before under `MultipleBaseline::DescentAboveExtra`: the baseline lies the larger of
@@ -2054,6 +2165,29 @@ pub enum RowBelowHeaders {
 }
 quirk!(RowBelowHeaders: RowBefore, LastHeader);
 
+/// Which line's room the part of a split row on a later page keeps below the header rows that
+/// repeat there, where the row keeps the room of the line between it and the row before it in
+/// the table (from `HEADER_LINE_ROOM_MODE` on). The line drawn above the part stays the wider of
+/// its own top line and the last header row's bottom line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitPartBelowHeaders {
+    /// The part keeps the room of the wider of its own top line, the table's inside horizontal
+    /// line where its cells set none, and the bottom line of the row before it, as a row that
+    /// moves whole below the header rows does. The variant follows from the rule of those rows.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    RowBefore,
+    /// The part keeps the room of the line that a row that starts a page takes: the top line that
+    /// its cells set, else the table's top line; none for the inside horizontal line or the row
+    /// before's bottom line.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    PageTop,
+}
+quirk!(SplitPartBelowHeaders: RowBefore, PageTop);
+
 /// Which cells of the row above give the room of the line between two rows over a cell of the
 /// lower row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2456,6 +2590,75 @@ pub enum SpacedBoxPieces {
 }
 quirk!(SpacedBoxPieces: WholeLines, CornerSquares);
 
+/// In which colors a table with cell spacing (`w:tblCellSpacing`, of zero too) draws the sides of
+/// a line of the style `inset` or `outset` (`layout/table/borders.rs`): its own outline and the
+/// own box of each cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepthShades {
+    /// Every side in the line's color, as a `single` line.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    OneColor,
+    /// Two shades of the line's color: the line's color, or two grays for the automatic color,
+    /// and a dark shade with each channel halved. The table's outline draws an `outset` line in
+    /// the light shade on its top and left sides and in the dark shade on its bottom and right
+    /// sides, and an `inset` line the reverse; each cell's own box draws its lines the reverse of
+    /// their style. A table without the element draws every side in the line's color.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    SpacedTables,
+}
+quirk!(DepthShades: OneColor, SpacedTables);
+
+/// Which line a cell of a table with cell spacing (`w:tblCellSpacing`) draws on a side of its own
+/// box that the cell does not set (`layout/table/shape.rs` and `layout/table/borders.rs`). Each
+/// side keeps the room of the line that the table gives it, its outer line at the table's edges
+/// and its inside line between the cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpacedBoxSides {
+    /// The line whose room the side keeps: at the table's edges the table's line of that side.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    TableLines,
+    /// The table's inside line of the side's direction, the inside horizontal line on top and at
+    /// the bottom and the inside vertical line on the left and right, at the table's edges as
+    /// well, and no line where the table has none. The line's edge toward the cell lies at the
+    /// inner edge of the room, and the line reaches out from there by its own thickness; the top
+    /// line's inner edge lies on the nearest dot of the row's top on its dot, the gap above the
+    /// box and the room.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    InsideLines,
+}
+quirk!(SpacedBoxSides: TableLines, InsideLines);
+
+/// How a table with cell spacing (`w:tblCellSpacing`) paints its own lines where they meet at
+/// the corners of its outline (`layout/table/borders.rs`), when the row's lines are painted
+/// around its cells' lines: the pieces decide which line's color shows at each corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpacedOutlinePieces {
+    /// The line above and the line below across the table and the side lines down it, each
+    /// whole, so that the side lines' color shows at the right corners and the bottom corners.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    WholeLines,
+    /// Each side line's head from the row's top, or from the line above's bottom where the two
+    /// differ in thickness; the line above up to the right line, and after the right line's head
+    /// a square of the corner in the line above's color; the side lines' rests down to the line
+    /// below, whose corners are squares painted as a cell's box paints them. The line above's or
+    /// below's color shows at every corner.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    CornerSquares,
+}
+quirk!(SpacedOutlinePieces: WholeLines, CornerSquares);
+
 /// Where the lines of a merged cell (`w:vMerge`) whose content is centered or at the bottom
 /// take their dots, once the merged cell ends in a row of the page where it starts
 /// (`layout/table/rows.rs`).
@@ -2664,6 +2867,67 @@ pub enum GridSingleLine {
 }
 quirk!(GridSingleLine: Middle, PartsRounded);
 
+/// Where a line of automatic spacing other than single spacing on a section's line grid lies in
+/// the steps that it fills, the multiple of the pitch or the steps that its single line needs,
+/// whichever are more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridMultipleLine {
+    /// Its single line lies in the middle of its steps: the baseline lies its ascent, rounded to
+    /// the device, plus half of what the steps add to its exact ascent and descent, below its
+    /// exact top, and the page rounds that place once. The variant follows from the rule of a
+    /// line in the middle of its steps on a line grid.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Middle,
+    /// On a line that its paragraph's space after does not follow, as a single line of
+    /// `GridSingleLine::PartsRounded`: the top of its steps and their height each take the
+    /// nearest dot, its ascent and descent each round to the device's dots on their own, and
+    /// its baseline lies the rounded ascent plus half of what the rounded height adds to them, a
+    /// half away from zero, below the top's dot. A line that the space after follows lies as in
+    /// `Middle`.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    PartsRounded,
+}
+quirk!(GridMultipleLine: Middle, PartsRounded);
+
+/// Which dot the top of the steps of a line on a section's line grid takes, for a line that
+/// lies in its steps with its ascent and descent rounded apart (`GridSingleLine::PartsRounded`
+/// and `GridMultipleLine::PartsRounded`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridStepsTop {
+    /// The nearest dot of its exact place, from a pitch held in binary fixed-point points cut
+    /// toward zero: a half goes down the page where those points hold the pitch exactly, else
+    /// up, whatever rests the cursor carries. The variant follows from the rule of a single line
+    /// in its steps.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    PitchTies,
+    /// Where the cursor has a twips rest, the top of the line's box, above its paragraph's own
+    /// space before, takes the dot nearest to the sum that the device adds down the page in
+    /// whole parts of a point: the top margin and each length of whole twips and each line of
+    /// whole steps above, with the cursor's height rest, and in a table cell the move of the
+    /// cell's text for its vertical alignment; a sum that lies exactly half a dot past a whole
+    /// dot goes down the page. Below that dot, a single line's baseline lies at the nearest dot
+    /// of the space before, as the nearest whole part of a point, plus the line's exact place in
+    /// its steps, a half down the page. That place is the line's place in whole dots plus a part
+    /// of a dot: the line's single height centered in the steps, entered in whole parts of a
+    /// point rounded down, gives a top and a bottom, and where the line's whole dots, from the
+    /// nearest dot of that top, end an even number of dots from the first whole dot at or below
+    /// that bottom, the part by which the centered place lies past its nearest dot, and where an
+    /// odd number, the part by which the steps lie past their whole dots. Another line's steps
+    /// start the space before below that dot, in whole dots, a half up the page. Where the
+    /// cursor has none, as `PitchTies`.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    FixedPointSum,
+}
+quirk!(GridStepsTop: PitchTies, FixedPointSum);
+
 /// What the part of an inline object above the baseline counts against in its line, for an
 /// object of a run that is not raised: its height, less the lowering of a lowered run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2683,6 +2947,27 @@ pub enum ObjectAscent {
     Ascent,
 }
 quirk!(ObjectAscent: SingleLine, Ascent);
+
+/// How far below its line's top the baseline of a line of automatic spacing lies whose tallest
+/// item is an inline picture of a lowered run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoweredPictureAscent {
+    /// The picture's height less the lowering, the exact distance from the picture's top to the
+    /// baseline, rounded with the line's top. This keeps F-Office's reading rather than
+    /// asserting a behavior of the targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Exact,
+    /// The picture's height rounded up to whole dots of the device, less the lowering rounded
+    /// to the nearest dot, a half to the deeper one, below the dot of the line's top.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    WholeDots,
+}
+quirk!(LoweredPictureAscent: Exact, WholeDots);
 
 /// Whether an inline object alone on its line and taller than its font line, whose run draws an
 /// underline below it, keeps room below the baseline for that underline.
@@ -2927,8 +3212,9 @@ pub enum BoxOutlineLeft {
     /// - class: undocumented
     /// - status: derived
     ExactHalf,
-    /// Half the outline's width cut to whole twips on both horizontal edges: a line of 15 twips
-    /// keeps the text 7 twips inside both the left and right edges.
+    /// Half the outline's width rounded to the nearest whole twip, an exact half twip down, on
+    /// both horizontal edges: a line of 15 twips keeps the text 7 twips inside both the left and
+    /// right edges, and one of 9.6 twips 5 twips.
     ///
     /// - class: undocumented
     /// - status: derived
@@ -2948,10 +3234,11 @@ pub enum BoxTextTop {
     /// - class: undocumented
     /// - status: derived
     ExactTop,
-    /// The box's top rounded to the nearest whole twip, and half the outline's width cut to
-    /// whole twips: a box whose top lies 0.6 of a twip past a whole twip starts its text from
-    /// the next whole twip, and an outline of 15 twips keeps the text 7 twips below the top
-    /// edge.
+    /// The box's top rounded to the nearest whole twip, and half the outline's width rounded to
+    /// the nearest whole twip, an exact half twip down, as at the left edge
+    /// ([`BoxOutlineLeft::WholeTwipsHalf`]): a box whose top lies 0.6 of a twip past a whole
+    /// twip starts its text from the next whole twip, an outline of 0.48 pt, 9.6 twips, keeps
+    /// the text 5 twips below the top edge, and one of 15 twips 7 twips.
     ///
     /// - class: undocumented
     /// - status: derived
@@ -3005,6 +3292,26 @@ pub enum AreaShare {
     WholeTenths,
 }
 quirk!(AreaShare: AsWritten, WholeTenths);
+
+/// Which floating drawings, in compatibility modes below 15, lie the top of their effect extent
+/// (`wp:effectExtent`, or a VML shadow's room) below the place that an offset down gives them,
+/// when they are aligned across (`wp:align`, or `mso-position-horizontal`) and not aligned down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignedEffectTop {
+    /// Only a VML shape with an active shadow (`v:shadow`). This is F-Office's layout before the
+    /// rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    VmlShadows,
+    /// Every floating drawing, DrawingML shapes and pictures with the file's own effect extent
+    /// among them.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    AllDrawings,
+}
+quirk!(AlignedEffectTop: VmlShadows, AllDrawings);
 
 /// The width or the height of a drawing that a share of an area of the page gives
 /// (`wp14:pctWidth` or `wp14:pctHeight`), from the share's part of the area, as [`AreaShare`]
@@ -3301,23 +3608,26 @@ pub enum SmallPageSides {
 }
 quirk!(SmallPageSides: AsWritten, Raised);
 
-/// The Latin fonts of the theme of the target's own default template. A document without a
-/// theme part takes them for its theme font references, among them the minor font that the
-/// template's run defaults name when the document has no `w:rPrDefault`.
+/// The theme of the target's own default template. A document without a theme part takes its
+/// Latin fonts for its theme font references, among them the minor font that the template's run
+/// defaults name when the document has no `w:rPrDefault`, and its color scheme for its theme
+/// colors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TemplateFonts {
-    /// Aptos for the minor (body) font and Aptos Display for the major (heading) font.
+pub enum TemplateTheme {
+    /// The Office theme since 2023: Aptos for the minor (body) font, Aptos Display for the major
+    /// (heading) font, and the colors of `OFFICE_2023_THEME_COLORS`.
     ///
     /// - class: undocumented
     /// - status: measured
-    Aptos,
-    /// Calibri for the minor (body) font and Calibri Light for the major (heading) font.
+    Office2023,
+    /// The Office theme of 2013 to 2022: Calibri for the minor (body) font, Calibri Light for
+    /// the major (heading) font, and the colors of `OFFICE_2013_THEME_COLORS`.
     ///
     /// - class: undocumented
     /// - status: measured
-    Calibri,
+    Office2013,
 }
-quirk!(TemplateFonts: Aptos, Calibri);
+quirk!(TemplateTheme: Office2023, Office2013);
 
 /// What the target does with a document whose settings ask it to update the styles from the
 /// template (`w:linkStyles`) and name no attached template.
@@ -3407,6 +3717,36 @@ pub enum VmlPictureRoom {
     NaturalScale,
 }
 quirk!(VmlPictureRoom: AsWritten, NaturalScale);
+
+/// Where the window of the WMF file of a picture is drawn in the picture's box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WmfForm {
+    /// The window fills the picture's box. This keeps F-Office's reading rather than asserting a
+    /// behavior of the targets that choose it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    WholeBox,
+    /// The file is drawn on whole pixels of the screen of Word's machine. On each side, the
+    /// file's own size is its placeable header's bounding box over its units an inch. The file
+    /// of a VML picture, inline or floating, or of the preview of an embedded object, holds that
+    /// size in whole steps of `WMF_SIZE_STEPS_PER_MILLIMETER`, rounded down, and its window
+    /// fills the held size in pixels of the screen rounded to the nearest whole pixel while the
+    /// held size fills the box. The file of a DrawingML picture, inline or floating, takes its
+    /// own size in pixels as it is, and its window fills that size rounded to the nearest whole
+    /// pixel while the size fills the box; the box starts at the bounding box's origin held in
+    /// whole steps of `WMF_SIZE_STEPS_PER_MILLIMETER`, rounded to the nearest, a half down, and
+    /// the window at the origin's exact place rounded to the nearest whole pixel, unless the file
+    /// creates a palette, whose window starts at the box's corner. A file without
+    /// a placeable header and one that carries an EMF file fill the box, and so does the file of
+    /// a VML picture whose only drawing is one bitmap over its whole window.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    ScreenForm,
+}
+quirk!(WmfForm: WholeBox, ScreenForm);
 
 /// The size at which the preview of an embedded object, the picture of a `w:object` with an
 /// `o:OLEObject` in its line, is drawn, and the room that it takes on its line, across and down,
@@ -3975,6 +4315,30 @@ pub enum TwipLengthUnit {
 }
 quirk!(TwipLengthUnit: HalfEmus, Nearest4096ths);
 
+/// The unit in which a target enters the pitch of a section's line grid down the page, for the
+/// twips rest of a line whose height fills whole steps of that pitch
+/// (`layout::line::height::grid_twips`). Only a place that lies exactly on half a dot below
+/// such lines can take another dot by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridPitchUnit {
+    /// As any other length of whole twips (`TwipLengthUnit`): a line of whole steps adds the
+    /// rest of its whole height. This is F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AsTwips,
+    /// Whole 1/4096 pt (`params::HEIGHT_PARTS_PER_POINT`) rounded down: a pitch of n twips, n ×
+    /// 204.8 parts, enters 0.2, 0.4, 0.6 or 0.8 of a part short of its exact length unless 5
+    /// divides n, and a line of whole steps adds that shortfall once for each step to the twips
+    /// rest below it, so a place on half a dot below such lines takes the dot toward the page's
+    /// top unless the lengths above it make up for it.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    RoundedDown4096ths,
+}
+quirk!(GridPitchUnit: AsTwips, RoundedDown4096ths);
+
 /// The length on which the target decides whether the box of an exact line, with the space
 /// before that it holds, rounds down to the device grid, so that the box forms of
 /// `ExactBaseline::BoxForms` place its baseline (`layout::line::height::exact_box_rounds_down`).
@@ -4394,23 +4758,45 @@ pub enum AlignedLineEdge {
 }
 quirk!(AlignedLineEdge: FromLineStart, FromColumnEdge);
 
-impl TemplateFonts {
+impl TemplateTheme {
+    /// The minor (body) Latin font, the major (heading) Latin font and the color scheme, from
+    /// `a:dk1` to `a:folHlink`.
+    const fn parts(self) -> (&'static str, &'static str, [[u8; 3]; 12]) {
+        match self {
+            Self::Office2023 => (
+                "Aptos",
+                "Aptos Display",
+                crate::params::OFFICE_2023_THEME_COLORS,
+            ),
+            Self::Office2013 => (
+                "Calibri",
+                "Calibri Light",
+                crate::params::OFFICE_2013_THEME_COLORS,
+            ),
+        }
+    }
+
     /// The minor (body) Latin font.
     #[must_use]
     pub const fn minor(self) -> &'static str {
-        match self {
-            Self::Aptos => "Aptos",
-            Self::Calibri => "Calibri",
-        }
+        self.parts().0
     }
 
     /// The major (heading) Latin font.
     #[must_use]
     pub const fn major(self) -> &'static str {
-        match self {
-            Self::Aptos => "Aptos Display",
-            Self::Calibri => "Calibri Light",
-        }
+        self.parts().1
+    }
+
+    /// The color scheme.
+    #[must_use]
+    pub fn colors(self) -> f_office_drawingml::color::SchemeColors {
+        let colors = self.parts().2;
+        f_office_drawingml::color::SchemeColors::new(colors.map(|[r, g, b]| f_office_paint::Rgb {
+            r,
+            g,
+            b,
+        }))
     }
 }
 
@@ -5374,6 +5760,32 @@ pub enum MissingComplexOthers {
 }
 quirk!(MissingComplexOthers: LettersFace, LatinFallback);
 
+/// Whether a paragraph takes room below its last line for the faces that the line's fit measures
+/// its lines' characters with where they are not the faces that draw them: the face of the
+/// missing font's Latin text for the other characters of a missing complex script font that
+/// keep the letters' face (`MissingComplexOthers::LatinFallback`), and the face that a
+/// direction mark (U+200E, U+200F), which draws nothing, takes as a character of its run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FitRoomPlace {
+    /// It takes none: its lines take the height that the faces that draw them give. This keeps
+    /// F-Office's existing layout rather than asserting a behavior of the targets that choose
+    /// it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Ignored,
+    /// Below its last line on each page, the content after the paragraph lies lower, without
+    /// moving a line of it, by the sum over its lines on that page of the room by which those
+    /// faces, beside the line's own faces, make the line's box of its spacing taller, as the
+    /// line's multiple scales it. A space does not count, as it does not size a line that holds
+    /// anything else.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    BelowParagraph,
+}
+quirk!(FitRoomPlace: Ignored, BelowParagraph);
+
 /// The face that Word draws a character with when the face of the character's slot lacks it
 /// (its substitute face).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5475,7 +5887,12 @@ pub enum ChartAxisRoom {
     /// At most as many as the labels' single lines that fit the plot area's height less
     /// `CHART_AXIS_LABEL_ROOM`, at least one, and at most `CHART_AXIS_STEPS`, for a chart whose
     /// plot area comes from the lines of its labels' font (`ChartPlotArea::FontLines`): larger
-    /// labels and a shorter plot area take fewer and larger units.
+    /// labels and a shorter plot area take fewer and larger units. The height is that of the
+    /// plot area whose category labels below take one upright line, before they are wrapped or
+    /// turned. A deleted value axis (`c:delete val="1"`), which has no labels, takes at most as
+    /// many as leave room for `CHART_DELETED_AXIS_LINES` more single lines of the chart text in
+    /// the height of the automatic plot area without category labels below it, also where the
+    /// plot area has a manual inner box.
     ///
     /// - class: undocumented
     /// - status: measured
@@ -6829,6 +7246,25 @@ pub enum CheckBoxSide {
 }
 quirk!(CheckBoxSide: ThreeStrokes, ThreeStrokesAndDot);
 
+/// Where a line of a right-to-left paragraph (`w:bidi`) draws the square of a check box form
+/// field: in the room that the line keeps for it, or from the room's right end rightward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightToLeftCheckBoxPlace {
+    /// In its room, as in a left-to-right paragraph.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    InRoom,
+    /// From the right end of its room rightward, one room right of it: over the indent or the
+    /// margin at the start of a line, and over the text that follows the field in the middle of
+    /// one. The line keeps its room as before, and its text stays where it was.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    PastRoom,
+}
+quirk!(RightToLeftCheckBoxPlace: InRoom, PastRoom);
+
 /// How a paragraph's list level (`w:ilvl` of `w:numPr`, `ST_DecimalNumber`) reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListLevelReading {
@@ -7508,6 +7944,164 @@ pub enum CellBreak {
 }
 quirk!(CellBreak: EndsLine, Ignored);
 
+/// What a page or column break (`w:br` of the type `page` or `column`) does in the text of a
+/// header or footer outside table cells, where Word starts no page or column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderFooterBreak {
+    /// The break starts a new page or column of the story, and the lines before it are not
+    /// drawn. This is F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Paginates,
+    /// The break ends its line as a text-wrapping break of its run does: the text after it
+    /// starts the next line of the paragraph, and a paragraph that starts or ends with it has
+    /// one more line.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    EndsLine,
+}
+quirk!(HeaderFooterBreak: Paginates, EndsLine);
+
+/// Which baseline of its line an inline drawing that is not a picture stands on: a DrawingML
+/// shape, group or text box (`wp:inline`), or an inline VML shape, the bottom of its room on
+/// that baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineShapeBaseline {
+    /// The baseline that the page rounds to a device dot for the line's text. This keeps
+    /// F-Office's drawing before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Rounded,
+    /// The line's exact baseline, its exact top plus its baseline offset, before the page rounds
+    /// it for the text, as an inline picture stands.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Exact,
+}
+quirk!(InlineShapeBaseline: Rounded, Exact);
+
+/// Where the page puts the text of a line of single automatic spacing, without a line grid,
+/// whose height an inline object taller than the line's single line of text sets: an object of
+/// a run that is not lowered, beside text on its line, on a line that the paragraph's space
+/// after does not follow. The object stands on the line's exact baseline either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TallObjectBaseline {
+    /// The line's exact baseline, its exact top plus the object's height, rounded once to a
+    /// device dot. This keeps F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Rounded,
+    /// Where the rules of a single line's box put the baseline of a line whose ascent is the
+    /// object's height and whose descent is the text's: where the box's height rounds up, the
+    /// rounded descent above the rounded exact bottom, and otherwise the form of the target's
+    /// `SingleBaseline` below the box's rounded top, below the paragraph's space before on its
+    /// first line.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    SingleBox,
+}
+quirk!(TallObjectBaseline: Rounded, SingleBox);
+
+/// The font that a missing font whose font table entry names an East Asian character set gives
+/// way to, for its Latin and its East Asian text, by the entry's font class (`w:family`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CharsetClassFaces {
+    /// Every class takes the one font of the set: `Yu Gothic` for Shift JIS, `Malgun Gothic`
+    /// for Hangul, `Microsoft YaHei` for GB 2312 and `Microsoft JhengHei` for Big5. This is
+    /// F-Office's choice before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    OneFace,
+    /// The class `roman` takes the set's serif font, `Batang` for Hangul, `SimSun` for GB 2312
+    /// and `PMingLiU` for Big5; Shift JIS has none and keeps `Yu Gothic`, and every other class,
+    /// and an entry without a class, keeps the one font of the set.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    RomanSerif,
+}
+quirk!(CharsetClassFaces: OneFace, RomanSerif);
+
+/// Which parts of a missing font's font table entry give it an East Asian set, whose font then
+/// draws its Latin and its East Asian text, and what the East Asian text of a missing font
+/// without a set takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingFontSets {
+    /// Only the entry's character set (`w:charset`) names a set; the East Asian text of a
+    /// missing font without one takes `Microsoft YaHei`, as Word for Mac draws it.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Charset,
+    /// The character set names a set, or else, for a name that the target has no substitute of
+    /// its own for, the first code page of the entry's font signature of Shift JIS, Wansung,
+    /// Big5 and GB 2312, in that order, or else its Unicode range of Bopomofo, which names Big5;
+    /// the class `roman` takes the serif font of the set as with the character set, and
+    /// `MingLiU` for Big5 of the range. The East Asian text of a missing font without a set, with
+    /// or without an entry, takes the faces of East Asian text in a Latin font: the target's
+    /// substitute or the Latin fallback, which have no East Asian glyphs, and the fonts that Word
+    /// tries for missing glyphs.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    CharsetOrSignature,
+}
+quirk!(MissingFontSets: Charset, CharsetOrSignature);
+
+/// What a run's text element (`w:t`) does with the elements that it holds, which some
+/// generators write between pieces of its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ElementsInText {
+    /// The text element's text is the text of all its descendants, and the elements themselves
+    /// do nothing. This is F-Office's choice before the rule of the other variant, and the
+    /// reading of a part read without a target.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    Descendants,
+    /// Each element acts as the run content that it names, in its place between the pieces of
+    /// text: a break, a carriage return, a non-breaking hyphen, a symbol and a position tab do
+    /// what they do in a run, a nested text element gives its text, and a tab is left out.
+    /// Without `xml:space="preserve"`, line ends in the pieces are spaces, and only the two ends
+    /// of the whole element are trimmed.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    RunContent,
+}
+quirk!(ElementsInText: Descendants, RunContent);
+
+/// What a paragraph (`w:p`) inside a run's text element (`w:t`) does, which some generators
+/// write in place of paragraphs of their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParagraphsInText {
+    /// The paragraph's text is part of the text element's text, in the run's properties, and the
+    /// paragraph itself does nothing. This is F-Office's choice before the rule of the other
+    /// variant, and the reading of a part read without a target.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    #[default]
+    InText,
+    /// The paragraph ends a paragraph in its place: the outer paragraph's content before it, in
+    /// its own properties, and the nested paragraph's runs form a paragraph whose properties are
+    /// the nested paragraph's properties applied over the outer paragraph's. The outer paragraph
+    /// keeps the content after it, and its own mark.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    EndsParagraph,
+}
+quirk!(ParagraphsInText: InText, EndsParagraph);
+
 /// What a `STYLEREF` field in a header or footer shows of a no-break space in the text that it
 /// takes from the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7696,6 +8290,25 @@ pub enum FixedSpaceWidths {
 }
 quirk!(FixedSpaceWidths: OwnGlyphs, DashWidths);
 
+/// The **missing white space glyph**: what a white space character draws where the face that
+/// draws it has no glyph for it, such as an en space of a text form field's blank result, which
+/// stays in its own face. Its width and its line's height do not change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingWhiteSpaceGlyph {
+    /// The face's missing glyph, glyph 0, which most faces draw as a box. This is F-Office's
+    /// drawing before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    MissingGlyph,
+    /// The face's space glyph, the glyph of U+0020, which draws no ink, where the face has one.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    SpaceGlyph,
+}
+quirk!(MissingWhiteSpaceGlyph: MissingGlyph, SpaceGlyph);
+
 /// What a justified line does where the settings ask for the justification of `WordPerfect`
 /// (`w:wpJustification`) and the compatibility mode does not shrink the spaces of justified
 /// lines: from the mode of Word 2013 the mode's own shrink holds, and the option changes
@@ -7855,6 +8468,8 @@ pub struct Quirks {
     pub(crate) unset_cell_margins: UnsetCellMargins,
     /// See [`RowBelowHeaders`].
     pub(crate) row_below_headers: RowBelowHeaders,
+    /// See [`SplitPartBelowHeaders`].
+    pub(crate) split_part_below_headers: SplitPartBelowHeaders,
     /// See [`RowLineRoom`].
     pub(crate) row_line_room: RowLineRoom,
     /// See [`MergedTopRoom`].
@@ -7891,6 +8506,12 @@ pub struct Quirks {
     pub(crate) spaced_outline_order: SpacedOutlineOrder,
     /// See [`SpacedBoxPieces`].
     pub(crate) spaced_box_pieces: SpacedBoxPieces,
+    /// See [`DepthShades`].
+    pub(crate) depth_shades: DepthShades,
+    /// See [`SpacedBoxSides`].
+    pub(crate) spaced_box_sides: SpacedBoxSides,
+    /// See [`SpacedOutlinePieces`].
+    pub(crate) spaced_outline_pieces: SpacedOutlinePieces,
     /// See [`MergedCellLines`].
     pub(crate) merged_cell_lines: MergedCellLines,
     /// See [`HiddenLastMark`].
@@ -7911,8 +8532,14 @@ pub struct Quirks {
     pub(crate) vml_object_size: VmlObjectSize,
     /// See [`GridSingleLine`].
     pub(crate) grid_single_line: GridSingleLine,
+    /// See [`GridMultipleLine`].
+    pub(crate) grid_multiple_line: GridMultipleLine,
+    /// See [`GridStepsTop`].
+    pub(crate) grid_steps_top: GridStepsTop,
     /// See [`ObjectAscent`].
     pub(crate) object_ascent: ObjectAscent,
+    /// See [`LoweredPictureAscent`].
+    pub(crate) lowered_picture_ascent: LoweredPictureAscent,
     /// See [`UnderlinedObjectRoom`].
     pub(crate) underlined_object_room: UnderlinedObjectRoom,
     /// See [`ObjectLineMultiple`].
@@ -7943,6 +8570,8 @@ pub struct Quirks {
     pub(crate) box_last_line: BoxLastLine,
     /// See [`AreaShare`].
     pub(crate) area_share: AreaShare,
+    /// See [`AlignedEffectTop`].
+    pub(crate) aligned_effect_top: AlignedEffectTop,
     /// See [`ShareSize`].
     pub(crate) share_size: ShareSize,
     /// See [`SmartArtLowSpacing`].
@@ -8073,8 +8702,8 @@ pub struct Quirks {
     pub(crate) page_without_section: PageWithoutSection,
     /// See [`SmallPageSides`].
     pub(crate) small_page_sides: SmallPageSides,
-    /// See [`TemplateFonts`].
-    pub(crate) template_fonts: TemplateFonts,
+    /// See [`TemplateTheme`].
+    pub(crate) template_theme: TemplateTheme,
     /// See [`LinkedStyles`].
     pub(crate) linked_styles: LinkedStyles,
     /// See [`ParagraphStyleReference`].
@@ -8083,6 +8712,8 @@ pub struct Quirks {
     pub(crate) inline_vml_size: InlineVmlSize,
     /// See [`VmlPictureRoom`].
     pub(crate) vml_picture_room: VmlPictureRoom,
+    /// See [`WmfForm`].
+    pub(crate) wmf_form: WmfForm,
     /// See [`VmlPreviewRoom`].
     pub(crate) vml_preview_room: VmlPreviewRoom,
     /// See [`VmlTextPath`].
@@ -8125,6 +8756,8 @@ pub struct Quirks {
     pub(crate) line_height_unit: LineHeightUnit,
     /// See [`TwipLengthUnit`].
     pub(crate) twip_length_unit: TwipLengthUnit,
+    /// See [`GridPitchUnit`].
+    pub(crate) grid_pitch_unit: GridPitchUnit,
     /// See [`ExactBoxLength`].
     pub(crate) exact_box_length: ExactBoxLength,
     /// See [`ExactFifthHalves`].
@@ -8229,6 +8862,8 @@ pub struct Quirks {
     pub(crate) cell_end_list_space: CellEndListSpace,
     /// See [`CheckBoxSide`].
     pub(crate) check_box_side: CheckBoxSide,
+    /// See [`RightToLeftCheckBoxPlace`].
+    pub(crate) right_to_left_check_box_place: RightToLeftCheckBoxPlace,
     /// See [`ListLevelReading`].
     pub(crate) list_level_reading: ListLevelReading,
     /// See [`RepeatedNoteId`].
@@ -8379,6 +9014,20 @@ pub struct Quirks {
     pub(crate) note_reference_break: NoteReferenceBreak,
     /// See [`CellBreak`].
     pub(crate) cell_break: CellBreak,
+    /// See [`HeaderFooterBreak`].
+    pub(crate) header_footer_break: HeaderFooterBreak,
+    /// See [`InlineShapeBaseline`].
+    pub(crate) inline_shape_baseline: InlineShapeBaseline,
+    /// See [`TallObjectBaseline`].
+    pub(crate) tall_object_baseline: TallObjectBaseline,
+    /// See [`CharsetClassFaces`].
+    pub(crate) charset_class_faces: CharsetClassFaces,
+    /// See [`MissingFontSets`].
+    pub(crate) missing_font_sets: MissingFontSets,
+    /// See [`ElementsInText`].
+    pub(crate) elements_in_text: ElementsInText,
+    /// See [`ParagraphsInText`].
+    pub(crate) paragraphs_in_text: ParagraphsInText,
     /// See [`StyleRefNoBreakSpace`].
     pub(crate) style_ref_no_break_space: StyleRefNoBreakSpace,
     /// See [`StyleRefTrailingSpaces`].
@@ -8397,6 +9046,8 @@ pub struct Quirks {
     pub(crate) leading_page_break: LeadingPageBreak,
     /// See [`FixedSpaceWidths`].
     pub(crate) fixed_space_widths: FixedSpaceWidths,
+    /// See [`MissingWhiteSpaceGlyph`].
+    pub(crate) missing_white_space_glyph: MissingWhiteSpaceGlyph,
     /// See [`WordPerfectJustification`].
     pub(crate) word_perfect_justification: WordPerfectJustification,
     /// See [`KashidaJustification`].
@@ -8441,10 +9092,20 @@ pub struct Quirks {
     pub(crate) text_outline_color: TextOutlineColor,
     /// See [`FloatingBreakTop`].
     pub(crate) floating_break_top: FloatingBreakTop,
+    /// See [`FitRoomPlace`].
+    pub(crate) fit_room_place: FitRoomPlace,
+    /// See [`CommentFill`].
+    pub(crate) comment_fill: CommentFill,
+    /// See [`CommentLabel`].
+    pub(crate) comment_label: CommentLabel,
+    /// See [`CommentBracket`].
+    pub(crate) comment_bracket: CommentBracket,
+    /// See [`HighlightColors`].
+    pub(crate) highlight_colors: HighlightColors,
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 332] = [
+pub const NAMES: [&str; 356] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -8479,6 +9140,7 @@ pub const NAMES: [&str; 332] = [
     CellTextRoom::NAME,
     UnsetCellMargins::NAME,
     RowBelowHeaders::NAME,
+    SplitPartBelowHeaders::NAME,
     RowLineRoom::NAME,
     MergedTopRoom::NAME,
     MergedCellFill::NAME,
@@ -8497,6 +9159,9 @@ pub const NAMES: [&str; 332] = [
     CellBoxLines::NAME,
     SpacedOutlineOrder::NAME,
     SpacedBoxPieces::NAME,
+    DepthShades::NAME,
+    SpacedBoxSides::NAME,
+    SpacedOutlinePieces::NAME,
     MergedCellLines::NAME,
     TableIndent::NAME,
     IndentLineRoom::NAME,
@@ -8512,7 +9177,10 @@ pub const NAMES: [&str; 332] = [
     ScriptRoom::NAME,
     VmlObjectSize::NAME,
     GridSingleLine::NAME,
+    GridMultipleLine::NAME,
+    GridStepsTop::NAME,
     ObjectAscent::NAME,
+    LoweredPictureAscent::NAME,
     UnderlinedObjectRoom::NAME,
     ObjectLineMultiple::NAME,
     HorizontalRuleRoom::NAME,
@@ -8528,6 +9196,7 @@ pub const NAMES: [&str; 332] = [
     BoxTextTop::NAME,
     BoxLastLine::NAME,
     AreaShare::NAME,
+    AlignedEffectTop::NAME,
     ShareSize::NAME,
     SmartArtLowSpacing::NAME,
     VmlBoxOutline::NAME,
@@ -8593,11 +9262,12 @@ pub const NAMES: [&str; 332] = [
     HintedSlot::NAME,
     ThemeEastAsian::NAME,
     WriterAdjustments::NAME,
-    TemplateFonts::NAME,
+    TemplateTheme::NAME,
     LinkedStyles::NAME,
     ParagraphStyleReference::NAME,
     InlineVmlSize::NAME,
     VmlPictureRoom::NAME,
+    WmfForm::NAME,
     VmlPreviewRoom::NAME,
     VmlTextPath::NAME,
     StoryMarginArea::NAME,
@@ -8619,6 +9289,7 @@ pub const NAMES: [&str; 332] = [
     ShiftDots::NAME,
     LineHeightUnit::NAME,
     TwipLengthUnit::NAME,
+    GridPitchUnit::NAME,
     ExactBoxLength::NAME,
     ExactFifthHalves::NAME,
     FooterHalves::NAME,
@@ -8671,6 +9342,7 @@ pub const NAMES: [&str; 332] = [
     FixedAutoSpacing::NAME,
     CellEndListSpace::NAME,
     CheckBoxSide::NAME,
+    RightToLeftCheckBoxPlace::NAME,
     ListLevelReading::NAME,
     RepeatedNoteId::NAME,
     SeparatorSpaceAfter::NAME,
@@ -8743,6 +9415,13 @@ pub const NAMES: [&str; 332] = [
     AlignedTabOverrun::NAME,
     NoteReferenceBreak::NAME,
     CellBreak::NAME,
+    HeaderFooterBreak::NAME,
+    InlineShapeBaseline::NAME,
+    TallObjectBaseline::NAME,
+    CharsetClassFaces::NAME,
+    MissingFontSets::NAME,
+    ElementsInText::NAME,
+    ParagraphsInText::NAME,
     StyleRefNoBreakSpace::NAME,
     StyleRefTrailingSpaces::NAME,
     LeftStopPastEnd::NAME,
@@ -8752,6 +9431,7 @@ pub const NAMES: [&str; 332] = [
     LeaderEnds::NAME,
     LeadingPageBreak::NAME,
     FixedSpaceWidths::NAME,
+    MissingWhiteSpaceGlyph::NAME,
     WordPerfectJustification::NAME,
     KashidaJustification::NAME,
     SeenKashidas::NAME,
@@ -8777,6 +9457,11 @@ pub const NAMES: [&str; 332] = [
     BalloonShape::NAME,
     TextOutlineColor::NAME,
     FloatingBreakTop::NAME,
+    FitRoomPlace::NAME,
+    CommentFill::NAME,
+    CommentLabel::NAME,
+    CommentBracket::NAME,
+    HighlightColors::NAME,
 ];
 
 /// A quirk that a profile does not name, or names with a variant that the registry lacks. It
@@ -8856,6 +9541,7 @@ impl Quirks {
             cell_text_room: one(variant)?,
             unset_cell_margins: one(variant)?,
             row_below_headers: one(variant)?,
+            split_part_below_headers: one(variant)?,
             row_line_room: one(variant)?,
             merged_top_room: one(variant)?,
             merged_cell_fill: one(variant)?,
@@ -8874,6 +9560,9 @@ impl Quirks {
             cell_box_lines: one(variant)?,
             spaced_outline_order: one(variant)?,
             spaced_box_pieces: one(variant)?,
+            depth_shades: one(variant)?,
+            spaced_box_sides: one(variant)?,
+            spaced_outline_pieces: one(variant)?,
             merged_cell_lines: one(variant)?,
             table_indent: one(variant)?,
             indent_line_room: one(variant)?,
@@ -8889,7 +9578,10 @@ impl Quirks {
             script_room: one(variant)?,
             vml_object_size: one(variant)?,
             grid_single_line: one(variant)?,
+            grid_multiple_line: one(variant)?,
+            grid_steps_top: one(variant)?,
             object_ascent: one(variant)?,
+            lowered_picture_ascent: one(variant)?,
             underlined_object_room: one(variant)?,
             object_line_multiple: one(variant)?,
             horizontal_rule_room: one(variant)?,
@@ -8905,6 +9597,7 @@ impl Quirks {
             box_text_top: one(variant)?,
             box_last_line: one(variant)?,
             area_share: one(variant)?,
+            aligned_effect_top: one(variant)?,
             share_size: one(variant)?,
             smartart_low_spacing: one(variant)?,
             vml_box_outline: one(variant)?,
@@ -8970,11 +9663,12 @@ impl Quirks {
             hinted_slot: one(variant)?,
             theme_east_asian: one(variant)?,
             writer_adjustments: one(variant)?,
-            template_fonts: one(variant)?,
+            template_theme: one(variant)?,
             linked_styles: one(variant)?,
             paragraph_style_reference: one(variant)?,
             inline_vml_size: one(variant)?,
             vml_picture_room: one(variant)?,
+            wmf_form: one(variant)?,
             vml_preview_room: one(variant)?,
             vml_text_path: one(variant)?,
             story_margin_area: one(variant)?,
@@ -8996,6 +9690,7 @@ impl Quirks {
             shift_dots: one(variant)?,
             line_height_unit: one(variant)?,
             twip_length_unit: one(variant)?,
+            grid_pitch_unit: one(variant)?,
             exact_box_length: one(variant)?,
             exact_fifth_halves: one(variant)?,
             footer_halves: one(variant)?,
@@ -9048,6 +9743,7 @@ impl Quirks {
             fixed_auto_spacing: one(variant)?,
             cell_end_list_space: one(variant)?,
             check_box_side: one(variant)?,
+            right_to_left_check_box_place: one(variant)?,
             list_level_reading: one(variant)?,
             repeated_note_id: one(variant)?,
             separator_space_after: one(variant)?,
@@ -9120,6 +9816,13 @@ impl Quirks {
             aligned_tab_overrun: one(variant)?,
             note_reference_break: one(variant)?,
             cell_break: one(variant)?,
+            header_footer_break: one(variant)?,
+            inline_shape_baseline: one(variant)?,
+            tall_object_baseline: one(variant)?,
+            charset_class_faces: one(variant)?,
+            missing_font_sets: one(variant)?,
+            elements_in_text: one(variant)?,
+            paragraphs_in_text: one(variant)?,
             style_ref_no_break_space: one(variant)?,
             style_ref_trailing_spaces: one(variant)?,
             left_stop_past_end: one(variant)?,
@@ -9129,6 +9832,7 @@ impl Quirks {
             leader_ends: one(variant)?,
             leading_page_break: one(variant)?,
             fixed_space_widths: one(variant)?,
+            missing_white_space_glyph: one(variant)?,
             word_perfect_justification: one(variant)?,
             kashida_justification: one(variant)?,
             seen_kashidas: one(variant)?,
@@ -9154,6 +9858,11 @@ impl Quirks {
             balloon_shape: one(variant)?,
             text_outline_color: one(variant)?,
             floating_break_top: one(variant)?,
+            fit_room_place: one(variant)?,
+            comment_fill: one(variant)?,
+            comment_label: one(variant)?,
+            comment_bracket: one(variant)?,
+            highlight_colors: one(variant)?,
         })
     }
 }
@@ -9201,6 +9910,7 @@ impl Quirks {
             chosen(self.cell_text_room),
             chosen(self.unset_cell_margins),
             chosen(self.row_below_headers),
+            chosen(self.split_part_below_headers),
             chosen(self.row_line_room),
             chosen(self.merged_top_room),
             chosen(self.merged_cell_fill),
@@ -9219,6 +9929,9 @@ impl Quirks {
             chosen(self.cell_box_lines),
             chosen(self.spaced_outline_order),
             chosen(self.spaced_box_pieces),
+            chosen(self.depth_shades),
+            chosen(self.spaced_box_sides),
+            chosen(self.spaced_outline_pieces),
             chosen(self.merged_cell_lines),
             chosen(self.table_indent),
             chosen(self.indent_line_room),
@@ -9234,7 +9947,10 @@ impl Quirks {
             chosen(self.script_room),
             chosen(self.vml_object_size),
             chosen(self.grid_single_line),
+            chosen(self.grid_multiple_line),
+            chosen(self.grid_steps_top),
             chosen(self.object_ascent),
+            chosen(self.lowered_picture_ascent),
             chosen(self.underlined_object_room),
             chosen(self.object_line_multiple),
             chosen(self.horizontal_rule_room),
@@ -9250,6 +9966,7 @@ impl Quirks {
             chosen(self.box_text_top),
             chosen(self.box_last_line),
             chosen(self.area_share),
+            chosen(self.aligned_effect_top),
             chosen(self.share_size),
             chosen(self.smartart_low_spacing),
             chosen(self.vml_box_outline),
@@ -9315,11 +10032,12 @@ impl Quirks {
             chosen(self.hinted_slot),
             chosen(self.theme_east_asian),
             chosen(self.writer_adjustments),
-            chosen(self.template_fonts),
+            chosen(self.template_theme),
             chosen(self.linked_styles),
             chosen(self.paragraph_style_reference),
             chosen(self.inline_vml_size),
             chosen(self.vml_picture_room),
+            chosen(self.wmf_form),
             chosen(self.vml_preview_room),
             chosen(self.vml_text_path),
             chosen(self.story_margin_area),
@@ -9341,6 +10059,7 @@ impl Quirks {
             chosen(self.shift_dots),
             chosen(self.line_height_unit),
             chosen(self.twip_length_unit),
+            chosen(self.grid_pitch_unit),
             chosen(self.exact_box_length),
             chosen(self.exact_fifth_halves),
             chosen(self.footer_halves),
@@ -9393,6 +10112,7 @@ impl Quirks {
             chosen(self.fixed_auto_spacing),
             chosen(self.cell_end_list_space),
             chosen(self.check_box_side),
+            chosen(self.right_to_left_check_box_place),
             chosen(self.list_level_reading),
             chosen(self.repeated_note_id),
             chosen(self.separator_space_after),
@@ -9465,6 +10185,13 @@ impl Quirks {
             chosen(self.aligned_tab_overrun),
             chosen(self.note_reference_break),
             chosen(self.cell_break),
+            chosen(self.header_footer_break),
+            chosen(self.inline_shape_baseline),
+            chosen(self.tall_object_baseline),
+            chosen(self.charset_class_faces),
+            chosen(self.missing_font_sets),
+            chosen(self.elements_in_text),
+            chosen(self.paragraphs_in_text),
             chosen(self.style_ref_no_break_space),
             chosen(self.style_ref_trailing_spaces),
             chosen(self.left_stop_past_end),
@@ -9474,6 +10201,7 @@ impl Quirks {
             chosen(self.leader_ends),
             chosen(self.leading_page_break),
             chosen(self.fixed_space_widths),
+            chosen(self.missing_white_space_glyph),
             chosen(self.word_perfect_justification),
             chosen(self.kashida_justification),
             chosen(self.seen_kashidas),
@@ -9499,6 +10227,11 @@ impl Quirks {
             chosen(self.balloon_shape),
             chosen(self.text_outline_color),
             chosen(self.floating_break_top),
+            chosen(self.fit_room_place),
+            chosen(self.comment_fill),
+            chosen(self.comment_label),
+            chosen(self.comment_bracket),
+            chosen(self.highlight_colors),
         ]
     }
 }

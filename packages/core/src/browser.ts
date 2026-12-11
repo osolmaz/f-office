@@ -4,6 +4,7 @@ import type { WasmInitSource } from "./types.js";
 
 export {
   applyEdits,
+  callTool,
   createBlobSource,
   createMemorySource,
   createOpfsSource,
@@ -14,6 +15,7 @@ export {
   redline,
   Renderer,
   Session,
+  toolNeeds,
   wasmMemoryBytes,
   type ApplyEditsOptions,
   type ByteSource,
@@ -42,6 +44,12 @@ export {
   type SearchRange,
   type TargetId,
   type TextRun,
+  type ToolBlock,
+  type ToolCallFiles,
+  type ToolCallOptions,
+  type ToolCallResult,
+  type ToolFile,
+  type ToolNeeds,
   type TrackChangesOptions,
   type WasmInitSource,
 } from "./core.js";

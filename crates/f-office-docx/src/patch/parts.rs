@@ -12,7 +12,8 @@
 use std::collections::{HashMap, HashSet};
 
 use f_office_opc::{
-    CONTENT_TYPES_PART, Package, RELATIONSHIPS_NAMESPACE, Relationship, relationships_part,
+    CONTENT_TYPES_PART, ContentTypes, Package, RELATIONSHIPS_NAMESPACE, Relationship,
+    relationships_part,
 };
 use f_office_xml::{Document, Limits as XmlLimits, NodeId, empty_element, qualified};
 
@@ -153,9 +154,8 @@ pub(super) struct Additions<'a> {
     /// The new overrides of the content types: the index of the operation, the part and the
     /// type.
     overrides: Vec<(usize, String, &'static str)>,
-    /// The defaults of the content types part, by their extension in lower case, read on first
-    /// use.
-    held_defaults: Option<Vec<(String, String)>>,
+    /// The content types of the package, read on first use.
+    held_types: Option<ContentTypes>,
     comments: Vec<NewComment>,
     comments_part: Option<CommentsPart>,
     comments_ex_part: Option<CommentsPart>,
@@ -198,7 +198,7 @@ impl<'a> Additions<'a> {
             taken_ids: HashMap::new(),
             defaults: Vec::new(),
             overrides: Vec::new(),
-            held_defaults: None,
+            held_types: None,
             comments: Vec::new(),
             comments_part: None,
             comments_ex_part: None,
@@ -620,7 +620,7 @@ impl<'a> Additions<'a> {
         let name = self.unused_name("media/image", &format!(".{extension}"));
         let source = self.main.to_owned();
         let id = self.relationship(edit, &source, IMAGE, &name, None)?;
-        self.default_type(edit, &name, content_type);
+        self.default_type(edit, &name, content_type)?;
         let drawing = match self.next_drawing {
             Some(id) => id,
             None => self.first_drawing_id(main),
@@ -639,7 +639,7 @@ impl<'a> Additions<'a> {
         let svg_id = if let Some(svg_bytes) = image.svg_data() {
             let svg_name = self.unused_name("media/image", ".svg");
             let svg_rel = self.relationship(edit, &source, IMAGE, &svg_name, None)?;
-            self.default_type(edit, &svg_name, "image/svg+xml");
+            self.default_type(edit, &svg_name, "image/svg+xml")?;
             self.pictures.push(NewPart {
                 edit,
                 name: svg_name,
@@ -679,18 +679,28 @@ impl<'a> Additions<'a> {
 
     /// Adds the content type of the new part `name` of the kind `kind`, for the operation
     /// `edit`.
-    pub(super) fn content_type(&mut self, edit: usize, name: &str, kind: Kind) {
+    pub(super) fn content_type(
+        &mut self,
+        edit: usize,
+        name: &str,
+        kind: Kind,
+    ) -> Result<(), PatchFault> {
         if kind.binary {
-            self.default_type(edit, name, kind.content_type);
-        } else {
-            self.overrides
-                .push((edit, format!("/{name}"), kind.content_type));
+            return self.default_type(edit, name, kind.content_type);
         }
+        self.overrides
+            .push((edit, format!("/{name}"), kind.content_type));
+        Ok(())
     }
 
     /// Gives the new binary part `name` the content type `content_type`: by the default of its
     /// extension when the content types have it or can take it, else by an override.
-    fn default_type(&mut self, edit: usize, name: &str, content_type: &'static str) {
+    fn default_type(
+        &mut self,
+        edit: usize,
+        name: &str,
+        content_type: &'static str,
+    ) -> Result<(), PatchFault> {
         let extension = name
             .rsplit('/')
             .next()
@@ -699,13 +709,9 @@ impl<'a> Additions<'a> {
         if extension.is_empty() {
             self.overrides
                 .push((edit, format!("/{name}"), content_type));
-            return;
+            return Ok(());
         }
-        let held = self
-            .held_defaults()
-            .iter()
-            .find(|(known, _)| *known == extension)
-            .map(|(_, held)| held.clone());
+        let held = (self.held_types()?.of_extension(&extension)).map(str::to_owned);
         let added = self
             .defaults
             .iter()
@@ -718,31 +724,23 @@ impl<'a> Additions<'a> {
                 .push((edit, format!("/{name}"), content_type)),
             None => self.defaults.push((edit, extension, content_type)),
         }
+        Ok(())
     }
 
-    /// The defaults of the content types part.
-    fn held_defaults(&mut self) -> &[(String, String)] {
-        if self.held_defaults.is_none() {
-            let found = self
+    /// The content types of the package, read on first use within the package's limits: none
+    /// for a package without a content types part.
+    fn held_types(&mut self) -> Result<&ContentTypes, PatchFault> {
+        if self.held_types.is_none() {
+            let read = self
                 .package
-                .part(CONTENT_TYPES_PART)
-                .and_then(|bytes| Document::parse(bytes, self.limits).ok())
-                .map_or_default(|doc| {
-                    let Ok(root) = doc.root() else {
-                        return Vec::new();
-                    };
-                    doc.child_elements(root)
-                        .filter_map(|node| {
-                            Some((
-                                doc.attribute(node, None, "Extension")?.to_ascii_lowercase(),
-                                doc.attribute(node, None, "ContentType")?.to_owned(),
-                            ))
-                        })
-                        .collect()
-                });
-            self.held_defaults = Some(found);
+                .content_types()
+                .map_err(|error| PatchFault::Part {
+                    part: CONTENT_TYPES_PART.to_owned(),
+                    why: error.to_string(),
+                })?;
+            self.held_types = Some(read.unwrap_or_default());
         }
-        self.held_defaults.as_deref().unwrap_or_default()
+        Ok(self.held_types.get_or_insert_default())
     }
 
     /// Adds the relationship `rel` of the operation `edit` to the new part `name`, whose type

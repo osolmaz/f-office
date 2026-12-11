@@ -6,18 +6,18 @@
 
 mod tools;
 
-// The live server's bridge reads the access of a document tool from them.
-#[cfg(any(feature = "serve", test))]
-pub(crate) use tools::{DocumentTool, ToolAccess};
-
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use base64::Engine as _;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::schema_for_output;
 use rmcp::model::{
     CacheScope, CallToolResult, ContentBlock, DiscoverResult, Implementation, JsonObject,
-    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion,
+    ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion, Resource,
     ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
@@ -29,20 +29,13 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::args::Cli;
 use crate::context::Context;
-use crate::failure::{ErrorKind, Failure, Front, text};
-use crate::next::Next;
+use crate::failure::{ErrorKind, Failure};
 use crate::output::{Notes, Out};
+use crate::tools::{Answer, Block, ImageLabel, WarningLine, error_text};
 
 /// The most calls that run at once; more calls wait for a place. Each call lays out a document,
 /// which takes memory.
 pub(crate) const MAX_PARALLEL_CALLS: usize = 2;
-
-/// The most bytes of one result as the server sends it: its text, its structured content and
-/// its images after base64.
-pub(crate) const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
-
-/// The most bytes of the JSON of a reply of `read`, about 25,000 tokens.
-pub(crate) const MAX_TEXT_REPLY_BYTES: usize = 100_000;
 
 /// How long a client may keep the tool list and the answer of `server/discover`: one day, in
 /// milliseconds.
@@ -69,8 +62,10 @@ The usual job:
 t2/r4/c1/p1), pages, styles and text. Pass pages or at for a long document, or revisions and \
 comments to inspect tracked changes and threaded comments.
 2. convert with to png and no out or outdir draws pages as images in its result (with markup_mode to \
-choose no-markup, simple-markup, all-markup or original). After each edit, \
-render the changed pages with convert and inspect them against the request before reporting done.
+choose no-markup, simple-markup, all-markup or original). Pass region, a box in points such as \
+read gives, with pages of one page and a higher dpi to look closely at a part of a page. After \
+each edit, render the changed pages with convert and inspect them against the request before \
+reporting done.
 3. edit makes an edit list of patch operations (add, replace, remove, accept, reject) all or none, \
 and writes a new DOCX file to out. Pass track_changes with author to record tracked revisions. An \
 operation names a block by its address, a node of any part by its path, a range of a paragraph's \
@@ -197,9 +192,9 @@ impl Server {
                 None,
             )),
             Ok((Err(failure), _)) => Ok(error_result(&failure)),
-            Ok((Ok(answer), warnings)) => Ok(answer
-                .result(warnings)
-                .unwrap_or_else(|failure| error_result(&failure))),
+            Ok((Ok(answer), warnings)) => {
+                Ok(result(answer, warnings).unwrap_or_else(|failure| error_result(&failure)))
+            }
         }
     }
 }
@@ -213,32 +208,7 @@ fn cancelled() -> ErrorData {
 /// The result of a failed call: one text block, `error[kind]: message`, with the fix in the
 /// server's spelling.
 fn error_result(failure: &Failure) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(format!(
-        "error[{}]: {}",
-        failure.kind.name(),
-        failure.message(Front::Mcp)
-    ))])
-}
-
-/// A warning of a call, as its result lists it.
-#[derive(Debug, Serialize, JsonSchema)]
-pub(crate) struct WarningLine {
-    /// The warning's kind, such as `font-substituted`.
-    kind: String,
-    /// What happened.
-    message: String,
-    /// How many times it came.
-    count: u32,
-}
-
-/// What one image of a result shows, in the order of the images.
-#[derive(Serialize, JsonSchema)]
-pub(crate) struct ImageLabel {
-    /// The page, from 1.
-    pub(crate) page: usize,
-    /// The changed region of the page, from 1, for an image of diff.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) region: Option<usize>,
+    CallToolResult::error(vec![ContentBlock::text(error_text(failure))])
 }
 
 /// The structured content of a result: the command reply, the warnings of the call, the next
@@ -270,91 +240,50 @@ pub(crate) fn output_schema<R: JsonSchema + 'static>() -> Arc<JsonObject> {
     schema
 }
 
-/// What a call gives before its result is made: the reply as JSON, the next step and the
-/// blocks of its images or files.
-pub(crate) struct Answer {
-    /// The command reply.
-    reply: serde_json::Value,
-    /// The next step.
-    next: Option<Next>,
-    /// The image blocks or the links of the files, in order.
-    blocks: Vec<ContentBlock>,
-    /// What each image block shows, in order.
-    images: Vec<ImageLabel>,
+/// The result of a call that succeeded: the structured content (the reply, the warnings, the
+/// next step and what each image shows), the same JSON as text, and the blocks of its images, texts
+/// and files.
+///
+/// # Errors
+///
+/// A failure of [`ErrorKind::LimitExceeded`] when the result is above
+/// [`crate::tools::MAX_RESULT_BYTES`].
+fn result(answer: Answer, warnings: Vec<WarningLine>) -> Result<CallToolResult, Failure> {
+    let done = answer.finish(warnings)?;
+    let mut content = vec![ContentBlock::text(done.json)];
+    content.extend(done.blocks.into_iter().map(content_block));
+    let mut result = CallToolResult::success(content);
+    result.structured_content = Some(done.structured);
+    Ok(result)
 }
 
-impl Answer {
-    /// The answer of the reply and next step of `done`, with `blocks`.
-    ///
-    /// # Errors
-    ///
-    /// When the reply does not serialize, which no command reply does.
-    pub(crate) fn of<R: Serialize>(
-        done: crate::Done<R>,
-        blocks: Vec<ContentBlock>,
-    ) -> Result<Self, Failure> {
-        Ok(Self {
-            reply: serde_json::to_value(&done.reply).map_err(|error| {
-                Failure::new(
-                    ErrorKind::Render,
-                    format!(
-                        "the reply cannot be written as JSON: {error}: report this fault of foffice"
-                    ),
-                )
-            })?,
-            next: done.next,
-            blocks,
-            images: Vec::new(),
-        })
+/// The content block of `block`: a link of a file, a text, or an image.
+fn content_block(block: Block) -> ContentBlock {
+    match block {
+        Block::File { path, media_type } => file_link(&path, media_type),
+        Block::Text(text) => ContentBlock::text(text),
+        Block::Png(png) => ContentBlock::image(
+            base64::engine::general_purpose::STANDARD.encode(png),
+            "image/png",
+        ),
     }
+}
 
-    /// The answer with `images`, what each image block shows, in order.
-    pub(crate) fn with_images(self, images: Vec<ImageLabel>) -> Self {
-        Self { images, ..self }
-    }
-
-    /// The result: the structured content (the reply, the warnings, the next step and what each
-    /// image shows), the same JSON as text, and the blocks.
-    ///
-    /// # Errors
-    ///
-    /// A failure of [`ErrorKind::LimitExceeded`] when the result is above
-    /// [`MAX_RESULT_BYTES`].
-    fn result(self, warnings: Vec<WarningLine>) -> Result<CallToolResult, Failure> {
-        let mut structured = self.reply;
-        if let serde_json::Value::Object(fields) = &mut structured {
-            let warnings = serde_json::to_value(warnings).unwrap_or_default();
-            fields.insert("warnings".to_owned(), warnings);
-            if let Some(next) = &self.next {
-                fields.insert("next".to_owned(), next.tool_call().into());
-            }
-            if !self.images.is_empty() {
-                let images = serde_json::to_value(&self.images).unwrap_or_default();
-                fields.insert("images".to_owned(), images);
-            }
+/// A `file://` link of the file `path`, with the bytes that a URI cannot hold escaped.
+fn file_link(path: &Path, mime_type: &str) -> ContentBlock {
+    let mut uri = String::from("file://");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(byte) {
+            uri.push(char::from(*byte));
+        } else {
+            // Writing to a String does not fail.
+            let _ = write!(uri, "%{byte:02X}");
         }
-        let json = structured.to_string();
-        let bytes = (self.blocks.iter()).fold(2 * json.len(), |sum, block| {
-            sum.saturating_add(block.as_image().map_or_else(
-                || serde_json::to_vec(block).map_or(0, |bytes| bytes.len()),
-                |image| image.data.len(),
-            ))
-        });
-        if bytes > MAX_RESULT_BYTES {
-            return Err(Failure::of(
-                ErrorKind::LimitExceeded,
-                vec![text(format!(
-                    "the result of {bytes} bytes is above the limit of {MAX_RESULT_BYTES} bytes: \
-                     ask for fewer pages, a lower \"dpi\" or a lower \"max_regions\""
-                ))],
-            ));
-        }
-        let mut content = vec![ContentBlock::text(json)];
-        content.extend(self.blocks);
-        let mut result = CallToolResult::success(content);
-        result.structured_content = Some(structured);
-        Ok(result)
     }
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    ContentBlock::resource_link(Resource::new(uri, name).with_mime_type(mime_type))
 }
 
 /// The notes of one call: its warnings, its progress and whether the client cancelled it.
@@ -371,11 +300,7 @@ pub(crate) struct CallNotes {
 
 impl Notes for CallNotes {
     fn warning(&mut self, kind: &str, text: &dyn std::fmt::Display, count: u32) {
-        self.warnings.push(WarningLine {
-            kind: kind.to_owned(),
-            message: text.to_string(),
-            count,
-        });
+        self.warnings.warning(kind, text, count);
     }
 
     fn progress(&mut self, done: usize, total: usize) {

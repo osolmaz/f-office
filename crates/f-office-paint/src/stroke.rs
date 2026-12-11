@@ -91,6 +91,24 @@ pub fn round_line(points: &[Point], half: Length) -> Vec<PathCommand> {
     commands
 }
 
+/// The outlines of a line through `points`, `half` thick on each side, with flat ends and round
+/// joins: each straight piece ending flat at its points, and a disc of radius `half` at each point
+/// between two pieces. Every outline turns the same way, so that their overlaps stay filled under
+/// the nonzero rule.
+#[must_use]
+pub fn flat_line(points: &[Point], half: Length) -> Vec<PathCommand> {
+    let pieces = points.windows(2).filter_map(|pair| match pair {
+        [a, b] => band(*a, *b, half),
+        _ => None,
+    });
+    let mut commands: Vec<PathCommand> = pieces.flatten().collect();
+    let bends = points.len().saturating_sub(2);
+    for point in points.iter().skip(1).take(bends) {
+        commands.extend(disc(*point, half));
+    }
+    commands
+}
+
 /// How the ends of each dash of a dashed stroke are shaped.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StrokeCap {
@@ -417,8 +435,8 @@ fn quadrilateral(start: Point, end: Point, (ux, uy): (Length, Length)) -> [PathC
 #[cfg(test)]
 mod tests {
     use super::{
-        CURVE_PIECES, cubic_points, kappa, line_pieces, piece, quad_as_cubic, round_dashes,
-        round_line,
+        CURVE_PIECES, cubic_points, flat_line, kappa, line_pieces, piece, quad_as_cubic,
+        round_dashes, round_line,
     };
     use crate::{PathCommand, Point};
     use f_office_units::Length;
@@ -475,6 +493,26 @@ mod tests {
         let piece_turn = turn(&commands[..5]);
         let disc_turn = turn(&commands[10..16]);
         assert!(piece_turn != 0 && piece_turn.signum() == disc_turn.signum());
+    }
+
+    #[test]
+    fn a_flat_line_ends_flat_and_has_a_disc_at_each_bend_only() {
+        let commands = flat_line(
+            &[at(0, 0), at(1000, 0), at(1000, 600)],
+            Length::from_units(50),
+        );
+        // Two pieces of five commands and one disc of six, at the bend.
+        assert_eq!(commands.len(), 2 * 5 + 6);
+        assert_eq!(commands[0], PathCommand::MoveTo(at(0, 50)));
+        assert_eq!(commands[10], PathCommand::MoveTo(at(1000, -50)));
+        let piece_turn = turn(&commands[..5]);
+        let disc_turn = turn(&commands[10..16]);
+        assert!(piece_turn != 0 && piece_turn.signum() == disc_turn.signum());
+        // A line of two points is one piece and no disc.
+        assert_eq!(
+            flat_line(&[at(0, 0), at(0, 600)], Length::from_units(50)).len(),
+            5
+        );
     }
 
     #[test]

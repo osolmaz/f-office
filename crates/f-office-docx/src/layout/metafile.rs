@@ -13,7 +13,7 @@ use f_office_drawingml::color::on_white;
 use f_office_drawingml::shape::{Geometry, outside_ring, picture_clip_path, picture_outside_ring};
 use f_office_drawingml::{Feature as DrawingMlFeature, Warning as DrawingMlWarning};
 use f_office_effects::{MaskFormat, MaskSource};
-use f_office_emf::{Drawing, FontHeight, Frame, Horizontal, Text, Vertical};
+use f_office_emf::{Drawing, FontHeight, Frame, Horizontal, Spacing, Text, Vertical};
 use f_office_paint::{
     Clip, FillRule, Glyph as PaintGlyph, GlyphRun, Group, GroupClip, GroupPlaces, ImageFormat,
     Item, Opacity, PathCommand, PathItem, Point, Rect, Rgb, Turn,
@@ -386,7 +386,13 @@ impl Layout<'_> {
                 // (`warnings::of_metafile`), so each placement drops its own.
                 let bytes = image.load_bytes()?;
                 let played = if image.format == ImageFormat::Wmf {
-                    decisions::play_wmf(&self.context.quirks, picture.from_vml, &bytes, frame)
+                    decisions::play_wmf(
+                        &self.context.quirks,
+                        self.context.screen,
+                        picture.from_vml,
+                        &bytes,
+                        frame,
+                    )
                 } else {
                     decisions::play_emf(&self.context.quirks, picture.from_vml, &bytes, frame)
                 };
@@ -462,11 +468,10 @@ impl Layout<'_> {
                     )
             }
             Vertical::Bottom => text.y - scaled(descent),
+            Vertical::WinTop => text.y + scaled(i64::from(metrics.script_top)),
         };
         let (start, total, placed) =
-            self.place_metafile_glyphs(text, face, found.font, baseline, |font_units| {
-                f_office_units::div_round(font_units * em, per_em)
-            });
+            self.place_metafile_glyphs(text, face, found.font, baseline, (em, per_em));
         let Some(placed) = placed else {
             return Vec::new();
         };
@@ -509,44 +514,75 @@ impl Layout<'_> {
     }
 
     /// Places the glyphs of a metafile text line, returning `(start_x, total_width, glyphs)`.
+    /// The glyph of each character steps by its own advance at the line's em `em` or by the
+    /// advance that the record gives; a shaped line's glyphs take the face's standard ligatures
+    /// and step by their advances and kerning pairs at the line's step em, the pairs coming from
+    /// the `kern` feature of the face's `GPOS` table alone.
     fn place_metafile_glyphs(
         &mut self,
         text: &Text,
         face: FaceIndex,
         font: f_office_fonts::FontId,
         baseline: i64,
-        scaled: impl Fn(i64) -> i64,
+        (em, per_em): (i64, i64),
     ) -> (i64, i64, Option<Vec<PaintGlyph>>) {
         let chars: Vec<(usize, char)> = text.text.char_indices().collect();
-        let glyphs: Vec<(u32, i64)> = chars
+        let ids: Vec<u32> = chars
             .iter()
-            .enumerate()
-            .map(|(index, (_, ch))| {
-                let id = self.shaper.glyph(face, *ch).map_or(0, |g| g.id);
-                let own = self
-                    .shaper
-                    .font_advance(font, id)
-                    .map_or(0, |advance| scaled(i64::from(advance)));
-                let advance = text
-                    .advances
-                    .as_ref()
-                    .and_then(|list| list.get(index).copied())
-                    .unwrap_or(own);
-                (id, advance)
-            })
+            .map(|(_, ch)| self.shaper.glyph(face, *ch).map_or(0, |g| g.id))
             .collect();
-        let total: i64 = glyphs.iter().map(|(_, advance)| advance).sum();
+        let own = |id: u32, at: i64| {
+            self.shaper.font_advance(font, id).map_or(0, |advance| {
+                f_office_units::div_round(i64::from(advance) * at, per_em)
+            })
+        };
+        let clusters: Vec<(u32, std::ops::Range<usize>, i64)> = match &text.spacing {
+            Spacing::Shaped { step_em } => {
+                let fonts = self.shaper.fonts();
+                let shaped = shaped_clusters(&ids, &fonts.ligatures(font, &ids));
+                let mut out = Vec::with_capacity(shaped.len());
+                for (k, (id, range)) in shaped.iter().enumerate() {
+                    let pair = shaped.get(k + 1).map_or(0, |(next, _)| {
+                        fonts.kerning(font, *id, *next, crate::KerningTable::KernFeature)
+                    });
+                    let units = self.shaper.font_advance(font, *id).map_or(0, i64::from);
+                    let advance =
+                        f_office_units::div_round((units + i64::from(pair)) * step_em, per_em);
+                    out.push((*id, range.clone(), advance));
+                }
+                out
+            }
+            Spacing::Given(list) => ids
+                .iter()
+                .enumerate()
+                .map(|(index, &id)| {
+                    let advance = list.get(index).copied().unwrap_or_else(|| own(id, em));
+                    (id, index..index + 1, advance)
+                })
+                .collect(),
+            _ => ids
+                .iter()
+                .enumerate()
+                .map(|(index, &id)| (id, index..index + 1, own(id, em)))
+                .collect(),
+        };
+        let total: i64 = clusters.iter().map(|(_, _, advance)| advance).sum();
         let start = match text.align.horizontal {
             Horizontal::Left => text.x,
             Horizontal::Center => text.x - total / 2,
             Horizontal::Right => text.x - total,
         };
         let mut x = start;
-        let mut placed = Vec::with_capacity(chars.len());
-        for ((id, advance), (index, ch)) in glyphs.iter().zip(&chars) {
-            let end = index + ch.len_utf8();
+        let mut placed = Vec::with_capacity(clusters.len());
+        for (id, range, advance) in &clusters {
+            let first = chars.get(range.start).map(|(index, _)| *index);
+            let last = chars
+                .get(range.end - 1)
+                .map(|(index, ch)| index + ch.len_utf8());
             let (x_turned, y_turned) = turned(text.turn, (text.x, text.y), (x, baseline));
-            let (Ok(text_start), Ok(text_end)) = (u32::try_from(*index), u32::try_from(end)) else {
+            let (Some(Ok(text_start)), Some(Ok(text_end))) =
+                (first.map(u32::try_from), last.map(u32::try_from))
+            else {
                 return (start, total, None);
             };
             placed.push(PaintGlyph {
@@ -563,12 +599,12 @@ impl Layout<'_> {
 
     /// The pixel ascent of the face `face` at the size of a line's font in whole logical units,
     /// times the size of a logical unit at the scale of the line; `None` for a font of a cell
-    /// height or of a size beyond the pixel sizes of a font.
+    /// height, of no size in logical units or of a size beyond the pixel sizes of a font.
     fn logical_pixel_ascent(&self, text: &Text, face: FaceIndex) -> Option<i64> {
         let FontHeight::Em(em) = text.height else {
             return None;
         };
-        let pels = u16::try_from(text.logical_height).ok()?;
+        let pels = u16::try_from(text.logical_height?).ok()?;
         let (ascent, _) = self.shaper.whole_pixel_heights(face, pels)?;
         Some(f_office_units::div_round(
             ascent * em,
@@ -591,6 +627,33 @@ impl Layout<'_> {
             .metafile_face(&own, text.charset, text.pitch_and_family)
             .map_or_else(|| text.face.clone(), |mapped| mapped.as_str().to_owned())
     }
+}
+
+/// The glyphs of a shaped line of the glyphs `ids`, one for each character, with the standard
+/// ligatures `ligatures` of the face, in order and without overlaps: each glyph with the range of
+/// the characters that it draws.
+fn shaped_clusters(
+    ids: &[u32],
+    ligatures: &[f_office_fonts::Ligature],
+) -> Vec<(u32, std::ops::Range<usize>)> {
+    let mut out = Vec::with_capacity(ids.len());
+    let mut ligatures = ligatures.iter().peekable();
+    let mut index = 0;
+    while let Some(&id) = ids.get(index) {
+        while ligatures
+            .next_if(|ligature| ligature.start < index)
+            .is_some()
+        {}
+        if let Some(ligature) = ligatures.next_if(|ligature| ligature.start == index) {
+            let end = (index + ligature.len.max(1)).min(ids.len());
+            out.push((ligature.glyph, index..end));
+            index = end;
+        } else {
+            out.push((id, index..index + 1));
+            index += 1;
+        }
+    }
+    out
 }
 
 /// A filled axis-aligned or turned box in `color` with level corners `(left, top)` and

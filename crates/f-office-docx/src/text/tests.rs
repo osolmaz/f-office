@@ -4,16 +4,17 @@ use f_office_fonts::FamilyName;
 use f_office_paint::{Join, Outline, Rgb};
 
 use super::{
-    Edges, MathRoom, ScriptMove, ScriptScale, SpaceKind, SymbolFont, outline, size_and_rise,
-    symbol_stand_in,
+    Edges, MathRoom, ScriptMove, ScriptScale, SpaceKind, SymbolFont, background, outline,
+    size_and_rise, symbol_stand_in,
 };
 use crate::character_class::CharacterClass;
 use crate::props::{
-    Limit, MathScript, MathStep, OutlineColor, RunProps, TextOutline, VerticalAlign,
+    Highlight, HighlightColor, Limit, MathScript, MathStep, OutlineColor, RunProps, TextOutline,
+    VerticalAlign,
 };
 use crate::quirks::{
-    DisplayFractionRoom, LineHeight, MirroredBracketText, ScriptRoom, ShapedGlyphText, SymbolText,
-    TextOutlineColor,
+    DisplayFractionRoom, HighlightColors, LineHeight, MirroredBracketText, ScriptRoom,
+    ShapedGlyphText, SymbolText, TextOutlineColor,
 };
 
 /// One dot of a layout device with `dots` per inch.
@@ -1045,6 +1046,154 @@ fn draws_a_missing_font_with_the_font_of_its_east_asian_character_set() {
     assert_eq!(drawn("Ansi").last(), Some(&1));
 }
 
+/// The indexes of the fonts that a Latin letter and a Chinese character of a run in the missing
+/// font `name` take under `variant`, from fonts that have the one and the serif fonts of the East
+/// Asian sets, and a font table whose entries name each set with a font class.
+fn charset_class_drawn(variant: crate::quirks::CharsetClassFaces, name: &str) -> Vec<u32> {
+    use std::fmt::Write as _;
+    let fonts = Only(&[
+        "Latin",
+        "Microsoft YaHei",
+        "Microsoft JhengHei",
+        "Yu Gothic",
+        "Malgun Gothic",
+        "SimSun",
+        "PMingLiU",
+        "Batang",
+    ]);
+    let mut entries = String::new();
+    for (name, charset, class) in [
+        ("Big5", "88", "roman"),
+        ("GB", "86", "roman"),
+        ("JIS", "80", "roman"),
+        ("Hangul", "81", "roman"),
+        ("HangulSwiss", "81", "swiss"),
+        ("標楷體", "88", "roman"),
+    ] {
+        let _ = write!(
+            entries,
+            r#"<w:font w:name="{name}"><w:charset w:val="{charset}"/><w:family w:val="{class}"/></w:font>"#
+        );
+    }
+    let settings = super::ShaperSettings::base_with(|p| p.with_variant(variant));
+    entry_font_drawn(&fonts, &entries, name, &settings)
+}
+
+/// The fonts of a Latin letter and an ideograph in a run whose Latin and East Asian font is the
+/// named font, with the font table entries `entries` and the settings `settings`.
+fn entry_font_drawn(
+    fonts: &Only,
+    entries: &str,
+    name: &str,
+    settings: &super::ShaperSettings,
+) -> Vec<u32> {
+    use crate::props::FontRef;
+    let xml = format!(r#"<w:fonts xmlns:w="{}">{entries}</w:fonts>"#, crate::ns::W);
+    let doc =
+        f_office_xml::Document::parse(xml.as_bytes(), &f_office_xml::Limits::default()).unwrap();
+    let table = crate::styles::FontTable::read(&doc, doc.root().unwrap());
+    let theme = crate::styles::Theme::default();
+    let props = RunProps {
+        font_ascii: Some(FontRef::Name(name.into())),
+        font_east_asia: Some(Box::new(FontRef::Name(name.into()))),
+        ..RunProps::default()
+    };
+    let mut shaper = super::Shaper::new(fonts, &theme, &table, settings);
+    let mut glyphs = Vec::new();
+    shaper.measure(&props, "a\u{4E2D}", &mut glyphs);
+    glyphs
+        .iter()
+        .map(|g| shaper.faces[g.face.0].font.index())
+        .collect()
+}
+
+#[test]
+fn draws_a_roman_missing_font_with_the_serif_font_of_its_set_where_the_target_decides_by_class() {
+    let drawn = |name| charset_class_drawn(crate::quirks::CharsetClassFaces::RomanSerif, name);
+    // The class roman takes the serif font of Big5, GB 2312 and Hangul for both scripts; Shift
+    // JIS keeps its one font, as does another class and the name with its own font.
+    assert_eq!(drawn("Big5"), [6, 6]);
+    assert_eq!(drawn("GB"), [5, 5]);
+    assert_eq!(drawn("Hangul"), [7, 7]);
+    assert_eq!(drawn("JIS"), [3, 3]);
+    assert_eq!(drawn("HangulSwiss"), [4, 4]);
+    assert_eq!(drawn("標楷體"), [1, 1]);
+}
+
+#[test]
+fn draws_a_roman_missing_font_with_the_one_font_of_its_set_where_every_class_takes_it() {
+    let drawn = |name| charset_class_drawn(crate::quirks::CharsetClassFaces::OneFace, name);
+    assert_eq!(drawn("Big5"), [2, 2]);
+    assert_eq!(drawn("GB"), [1, 1]);
+    assert_eq!(drawn("Hangul"), [4, 4]);
+}
+
+/// The fonts of a run's Latin letter and ideograph in a missing font of the named entry, under
+/// the variant of `MissingFontSets`, `CharsetClassFaces::RomanSerif` and
+/// `MissingFontFallback::ByFontTable`, which gives the entries of other classes than roman
+/// Calibri.
+fn missing_font_set_drawn(variant: crate::quirks::MissingFontSets, name: &str) -> Vec<u32> {
+    use std::fmt::Write as _;
+    let fonts = Only(&[
+        "Calibri",
+        "Microsoft YaHei",
+        "Microsoft JhengHei",
+        "Yu Gothic",
+        "Malgun Gothic",
+        "MingLiU",
+    ]);
+    let mut entries = String::new();
+    // Each entry names the character set 00 and a signature: the code pages of csb0 (Shift JIS
+    // bit 17, GB 2312 bit 18, Wansung bit 19, Big5 bit 20, Johab bit 21) and the ranges of usb1
+    // (Bopomofo bit 19).
+    for (name, class, csb0, usb1) in [
+        ("GbBig5", "swiss", "00140000", "00000000"),
+        ("JisWansung", "swiss", "000A0000", "00000000"),
+        ("Johab", "swiss", "00200000", "00000000"),
+        ("Bopomofo", "swiss", "00000000", "00080000"),
+        ("GbBopomofo", "swiss", "00040000", "00080000"),
+        ("RomanBopomofo", "roman", "00000000", "00080000"),
+        ("Zero", "auto", "00000000", "00000000"),
+    ] {
+        let _ = write!(
+            entries,
+            r#"<w:font w:name="{name}"><w:charset w:val="00"/><w:family w:val="{class}"/><w:sig w:usb0="00000000" w:usb1="{usb1}" w:usb2="00000000" w:usb3="00000000" w:csb0="{csb0}" w:csb1="00000000"/></w:font>"#
+        );
+    }
+    let settings = super::ShaperSettings::base_with(|p| {
+        p.with_variant(variant)
+            .with_variant(crate::quirks::CharsetClassFaces::RomanSerif)
+            .with_variant(crate::quirks::MissingFontFallback::ByFontTable)
+    });
+    entry_font_drawn(&fonts, &entries, name, &settings)
+}
+
+#[test]
+fn gives_a_missing_font_the_set_of_its_signature_where_the_target_reads_it() {
+    let drawn =
+        |name| missing_font_set_drawn(crate::quirks::MissingFontSets::CharsetOrSignature, name);
+    // Big5 comes before GB 2312 and Shift JIS before Wansung; Johab names no set. The range of
+    // Bopomofo names Big5 after the code pages, and MingLiU for the class roman.
+    assert_eq!(drawn("GbBig5"), [2, 2]);
+    assert_eq!(drawn("JisWansung"), [3, 3]);
+    assert_eq!(drawn("Bopomofo"), [2, 2]);
+    assert_eq!(drawn("GbBopomofo"), [1, 1]);
+    assert_eq!(drawn("RomanBopomofo"), [5, 5]);
+    // Without a set, the ideograph starts from the Latin fallback, as the letter does, and not
+    // from Microsoft YaHei.
+    assert_eq!(drawn("Johab"), [0, 0]);
+    assert_eq!(drawn("Zero"), [0, 0]);
+}
+
+#[test]
+fn gives_a_missing_font_without_a_charset_set_microsoft_yahei_where_the_target_reads_no_signature()
+{
+    let drawn = |name| missing_font_set_drawn(crate::quirks::MissingFontSets::Charset, name);
+    assert_eq!(drawn("GbBig5"), [0, 1]);
+    assert_eq!(drawn("Bopomofo"), [0, 1]);
+    assert_eq!(drawn("Zero"), [0, 1]);
+}
+
 #[test]
 fn draws_shared_punctuation_with_the_east_asian_font_only_with_the_east_asian_hint() {
     use crate::props::FontRef;
@@ -1521,6 +1670,37 @@ fn fits_the_other_characters_in_the_letters_face_with_the_advances_of_the_latin_
     // Where the target keeps them in the letters' face, they fit in it too.
     let letters_face = glyphs("European Arabic", LettersFace);
     assert_eq!(differences(&letters_face), [Length::ZERO; 5]);
+}
+
+#[test]
+fn measures_the_line_of_the_other_characters_that_keep_the_letters_face_in_the_latin_face() {
+    use crate::props::BidiScript::Arabic;
+    use crate::props::FontRef;
+    use crate::quirks::MissingComplexOthers::{LatinFallback, LettersFace};
+    let table = font_table(&[
+        ("European", entry_parts("00", "roman", Some("0000001F"))),
+        (
+            "European Arabic",
+            entry_parts("00", "roman", Some("0000005F")),
+        ),
+    ]);
+    let fit_faces = |missing: &str, quirk| -> Vec<Option<super::FaceIndex>> {
+        let font = FontRef::Name(missing.into());
+        other_character_glyphs(&NarrowCambria, &table, quirk, (&font, Some(Arabic)), false)
+            .into_iter()
+            .map(|(_, g)| g.fit_face)
+            .collect()
+    };
+    // The hyphen, the full stop and the space keep the letters' face, Times New Roman, and the
+    // line's fit measures them in one other face, Cambria, the face of the font's Latin text.
+    let kept = fit_faces("European Arabic", LatinFallback);
+    let measured: Vec<bool> = kept.iter().map(Option::is_some).collect();
+    assert_eq!(measured, [false, true, true, true, false]);
+    assert!(kept[1] == kept[2] && kept[2] == kept[3]);
+    // Where Cambria draws them, or where the target keeps them in the letters' face, the faces
+    // that draw them measure their line.
+    assert_eq!(fit_faces("European", LatinFallback), [None; 5]);
+    assert_eq!(fit_faces("European Arabic", LettersFace), [None; 5]);
 }
 
 /// Has the families "Named", "Arial", "Calibri" and "Times New Roman" as fonts 0 to 3, and
@@ -3057,6 +3237,84 @@ fn draws_outlines_with_a_theme_color_as_the_target_does() {
     for (outline, yellow, theme) in cases {
         assert_eq!(drawn_outline(outline, TextOutlineColor::Yellow), yellow);
         assert_eq!(drawn_outline(outline, TextOutlineColor::Theme), theme);
+    }
+}
+
+/// The fill behind a run with the highlight `highlight` over a red shading, in a document of
+/// the compatibility mode `mode`, on a target whose `HighlightColors` is `variant`.
+fn drawn_background(
+    highlight: Option<Highlight>,
+    mode: crate::mode::CompatibilityMode,
+    variant: HighlightColors,
+) -> Option<Rgb> {
+    let props = RunProps {
+        highlight,
+        shading: Some(crate::props::Color::Rgb([255, 0, 0])),
+        ..RunProps::default()
+    };
+    let settings = super::ShaperSettings {
+        mode_rules: crate::mode::ModeRules::of(mode),
+        ..super::ShaperSettings::base_with(|p| p.with_variant(variant))
+    };
+    background(&props, &settings)
+}
+
+#[test]
+fn fills_highlights_in_the_targets_color_of_their_name() {
+    use crate::mode::CompatibilityMode::{Below14, Mode14, Mode15};
+    let rgb = |r, g, b| Some(Rgb { r, g, b });
+    let red = rgb(255, 0, 0);
+    // Each highlight, and the fill of a target that takes the table of ECMA-376 and of one
+    // that takes the web's colors for six names in mode 14 and later: the highlight covers the
+    // shading, and `none` or no highlight leaves the shading. In the modes before 14, both
+    // targets take the table.
+    let cases = [
+        (
+            Some(Highlight::Color(HighlightColor::LightGray)),
+            rgb(192, 192, 192),
+            rgb(211, 211, 211),
+        ),
+        (
+            Some(Highlight::Color(HighlightColor::DarkGray)),
+            rgb(128, 128, 128),
+            rgb(169, 169, 169),
+        ),
+        (
+            Some(Highlight::Color(HighlightColor::DarkBlue)),
+            rgb(0, 0, 128),
+            rgb(0, 0, 139),
+        ),
+        (
+            Some(Highlight::Color(HighlightColor::DarkGreen)),
+            rgb(0, 128, 0),
+            rgb(0, 100, 0),
+        ),
+        (
+            Some(Highlight::Color(HighlightColor::DarkMagenta)),
+            rgb(128, 0, 128),
+            rgb(128, 0, 128),
+        ),
+        (
+            Some(Highlight::Color(HighlightColor::Green)),
+            rgb(0, 255, 0),
+            rgb(0, 255, 0),
+        ),
+        (Some(Highlight::None), red, red),
+        (None, red, red),
+    ];
+    for (highlight, specified, six_web) in cases {
+        for mode in [Below14, Mode14, Mode15] {
+            assert_eq!(
+                drawn_background(highlight, mode, HighlightColors::Specified),
+                specified
+            );
+        }
+        for (mode, fill) in [(Below14, specified), (Mode14, six_web), (Mode15, six_web)] {
+            assert_eq!(
+                drawn_background(highlight, mode, HighlightColors::SixWebColors),
+                fill
+            );
+        }
     }
 }
 
@@ -5640,7 +5898,7 @@ impl crate::Fonts for TwoTables {
         table: crate::KerningTable,
     ) -> i32 {
         match table {
-            crate::KerningTable::FaceSource => -20,
+            crate::KerningTable::FaceSource | crate::KerningTable::KernFeature => -20,
             crate::KerningTable::KernTable => -50,
         }
     }
@@ -5663,6 +5921,7 @@ fn kern_test_glyph(ch: char, id: u32, side: super::FontSide) -> super::Glyph {
         grid_pitch: Length::ZERO,
         counted: Length::ZERO,
         fit_difference: Length::ZERO,
+        fit_face: None,
         written: None,
         part: false,
         label: false,
@@ -6493,6 +6752,80 @@ fn lays_out_en_and_em_spaces_with_their_dashes_widths_where_the_target_does() {
     assert_eq!(dashes[2], dashes[3]);
     assert_eq!(dashes[0].1, Length::ZERO);
     assert_eq!(&dashes[1..2], &own[1..2]);
+}
+
+/// The fonts of [`Joining`] without the en space, the thin space or the letter `b`, and with a
+/// plain space when `space` is set; the missing glyph is 700 units wide, the space 440 and every
+/// other glyph 100.
+struct Gaps {
+    space: bool,
+}
+
+impl crate::Fonts for Gaps {
+    fn face(&self, family: &FamilyName, bold: bool, italic: bool) -> Option<crate::ChosenFace> {
+        Joining.face(family, bold, italic)
+    }
+
+    fn glyph(&self, _font: f_office_fonts::FontId, ch: char) -> Option<u32> {
+        match ch {
+            '\u{2002}' | '\u{2009}' | 'b' => None,
+            ' ' if !self.space => None,
+            _ => Some(u32::from(ch)),
+        }
+    }
+
+    fn advance(&self, _font: f_office_fonts::FontId, glyph: u32) -> Option<u16> {
+        Some(match glyph {
+            0 => 700,
+            32 => 440,
+            _ => 100,
+        })
+    }
+}
+
+#[test]
+fn draws_white_space_that_its_face_lacks_with_the_space_glyph_where_the_target_does() {
+    use crate::quirks::MissingWhiteSpaceGlyph;
+    let (theme, table) = (
+        crate::styles::Theme::default(),
+        crate::styles::FontTable::default(),
+    );
+    let drawn = |glyph: MissingWhiteSpaceGlyph, space: bool| {
+        let settings = super::ShaperSettings::base_with(|p| p.with_variant(glyph));
+        let fonts = Gaps { space };
+        let mut shaper = super::Shaper::new(&fonts, &theme, &table, &settings);
+        let mut glyphs = Vec::new();
+        shaper.measure(&RunProps::default(), "\u{2002}\u{2009}ba", &mut glyphs);
+        glyphs
+            .iter()
+            .map(|g| (g.id, g.advance, shaper.drawn_id(g).0))
+            .collect::<Vec<_>>()
+    };
+    let missing = drawn(MissingWhiteSpaceGlyph::MissingGlyph, true);
+    let space = drawn(MissingWhiteSpaceGlyph::SpaceGlyph, true);
+    // Both lay out the missing glyph with its widths.
+    let laid_out =
+        |glyphs: &[(u32, Length, u32)]| glyphs.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>();
+    assert_eq!(laid_out(&missing), laid_out(&space));
+    assert_eq!(
+        &missing.iter().map(|g| g.0).collect::<Vec<_>>(),
+        &[0, 0, 0, 97]
+    );
+    // The page draws the face's missing glyph for each, or the space glyph for the white space.
+    assert_eq!(
+        &missing.iter().map(|g| g.2).collect::<Vec<_>>(),
+        &[0, 0, 0, 97]
+    );
+    assert_eq!(
+        &space.iter().map(|g| g.2).collect::<Vec<_>>(),
+        &[32, 32, 0, 97]
+    );
+    // A face without a space glyph keeps its missing glyph.
+    let spaceless = drawn(MissingWhiteSpaceGlyph::SpaceGlyph, false);
+    assert_eq!(
+        &spaceless.iter().map(|g| g.2).collect::<Vec<_>>(),
+        &[0, 0, 0, 97]
+    );
 }
 
 #[test]

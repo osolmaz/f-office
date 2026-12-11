@@ -15,6 +15,8 @@ pub enum Error {
     Limit(Limit),
     /// A relationships part is not valid XML.
     Xml(f_office_xml::Error),
+    /// The content types part is not XML within the limits.
+    ContentTypes(f_office_xml::Error),
     /// The package has no main document relationship.
     NoMainDocument,
 }
@@ -74,6 +76,7 @@ impl fmt::Display for Error {
             Self::CompoundFile(kind) => write!(f, "{kind}"),
             Self::Limit(limit) => write!(f, "package breaks the limit on {limit}"),
             Self::Xml(_) => f.write_str("bad relationships part"),
+            Self::ContentTypes(error) => write!(f, "bad content types part: {error}"),
             Self::NoMainDocument => f.write_str("package has no main document"),
         }
     }
@@ -119,7 +122,7 @@ impl fmt::Display for Limit {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Xml(error) => Some(error),
+            Self::Xml(error) | Self::ContentTypes(error) => Some(error),
             Self::Zip(_) | Self::CompoundFile(_) | Self::Limit(_) | Self::NoMainDocument => None,
         }
     }

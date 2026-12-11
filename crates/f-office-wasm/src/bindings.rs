@@ -26,7 +26,7 @@ fn js(error: &Error) -> JsError {
 /// Fonts for rendering. Add the fonts first, then open documents.
 #[wasm_bindgen(js_name = Renderer)]
 #[derive(Debug, Default)]
-pub struct JsRenderer(Renderer);
+pub struct JsRenderer(pub(crate) Renderer);
 
 #[wasm_bindgen(js_class = Renderer)]
 impl JsRenderer {

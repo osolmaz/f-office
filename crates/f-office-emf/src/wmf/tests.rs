@@ -468,21 +468,127 @@ fn wmfc_plays_embedded_emf_across_chunks_and_honors_checksum() {
         b: 40,
     };
 
-    let single_frame = crate::play_wmf_with_span(&single, frame(), crate::FrameSpan::Frame)
-        .unwrap()
-        .value;
-    let single_inc = crate::play_wmf_with_span(&single, frame(), crate::FrameSpan::InclusivePlain)
-        .unwrap()
-        .value;
-    let multi_frame = crate::play_wmf_with_span(&multi, frame(), crate::FrameSpan::Frame)
-        .unwrap()
-        .value;
-    let bad_frame = crate::play_wmf_with_span(&bad, frame(), crate::FrameSpan::Frame)
-        .unwrap()
-        .value;
+    let single_frame = crate::play_wmf_with_span(
+        &single,
+        frame(),
+        crate::FrameSpan::Frame,
+        crate::WindowShare::WHOLE,
+    )
+    .unwrap()
+    .value;
+    let single_inc = crate::play_wmf_with_span(
+        &single,
+        frame(),
+        crate::FrameSpan::InclusivePlain,
+        crate::WindowShare::WHOLE,
+    )
+    .unwrap()
+    .value;
+    let multi_frame = crate::play_wmf_with_span(
+        &multi,
+        frame(),
+        crate::FrameSpan::Frame,
+        crate::WindowShare::WHOLE,
+    )
+    .unwrap()
+    .value;
+    let bad_frame = crate::play_wmf_with_span(
+        &bad,
+        frame(),
+        crate::FrameSpan::Frame,
+        crate::WindowShare::WHOLE,
+    )
+    .unwrap()
+    .value;
 
     assert_eq!(first_fill_rgb(&single_frame), green);
     assert_eq!(first_fill_rgb(&multi_frame), green);
     assert_eq!(first_fill_rgb(&bad_frame), red);
     assert_ne!(single_frame, single_inc);
+}
+
+/// A window share draws the window over that share of the box from its top left corner, and
+/// a share above one past the box's right or bottom edge.
+#[test]
+fn draws_the_window_over_its_share_of_the_box() {
+    let file = placeable_wmf((100, 200), 72, &[rectangle(0, 0, 100, 200)]);
+    let share = crate::WindowShare::new((3, 2), (1, 2)).unwrap();
+    let drawn = crate::play_wmf_with_span(&file, frame(), crate::FrameSpan::Frame, share)
+        .unwrap()
+        .value;
+    let corners: Vec<(Point, Point)> = drawn
+        .iter()
+        .filter_map(|drawing| match drawing {
+            Drawing::Item(Item::Path(path)) => {
+                match (path.commands.first(), path.commands.get(2)) {
+                    (Some(PathCommand::MoveTo(first)), Some(PathCommand::LineTo(across))) => {
+                        Some((*first, *across))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    // The frame is 100 by 200 pt at (10, 20): the window fills 150 by 100 pt of it. The fill
+    // comes first, then the default pen's outline.
+    assert_eq!(corners.first(), Some(&(at(10, 20), at(160, 120))));
+    assert_eq!(crate::WindowShare::new((0, 1), (1, 1)), None);
+    assert_eq!(crate::WindowShare::new((1, 1), (1, 0)), None);
+    assert_eq!(
+        crate::WindowShare::new((6, 4), (2, 4)),
+        crate::WindowShare::new((3, 2), (1, 2))
+    );
+}
+
+/// A window share that starts away from the box's corner draws the window from that start, and
+/// a start below zero left of or above the box.
+#[test]
+fn draws_the_window_from_its_start() {
+    let file = placeable_wmf((100, 200), 72, &[rectangle(0, 0, 100, 200)]);
+    let share = crate::WindowShare::WHOLE
+        .starting_at((1, 10), (-1, 20))
+        .unwrap();
+    let drawn = crate::play_wmf_with_span(&file, frame(), crate::FrameSpan::Frame, share)
+        .unwrap()
+        .value;
+    let first = drawn.iter().find_map(|drawing| match drawing {
+        Drawing::Item(Item::Path(path)) => match (path.commands.first(), path.commands.get(2)) {
+            (Some(PathCommand::MoveTo(first)), Some(PathCommand::LineTo(across))) => {
+                Some((*first, *across))
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    // The frame is 100 by 200 pt at (10, 20): the window starts 10 pt right of it and 10 pt
+    // above it, and fills its size.
+    assert_eq!(first, Some((at(20, 10), at(120, 210))));
+    assert_eq!(
+        crate::WindowShare::WHOLE.starting_at((2, 20), (-3, 60)),
+        crate::WindowShare::WHOLE.starting_at((1, 10), (-1, 20))
+    );
+    assert_eq!(crate::WindowShare::WHOLE.starting_at((1, 0), (0, 1)), None);
+}
+
+/// The size of a placeable file is its bounding box and its units an inch, and a file without a
+/// placeable header has none.
+#[test]
+fn gives_the_size_of_a_placeable_file() {
+    let file = placeable_wmf((1_000, 800), 1_440, &[rectangle(0, 0, 1_000, 800)]);
+    assert_eq!(
+        crate::placeable_size(&file),
+        Some(crate::PlaceableSize {
+            across: 1_000,
+            down: 800,
+            left: 0,
+            top: 0,
+            units_per_inch: 1_440,
+        })
+    );
+    // The helper's file without its placeable header of 22 bytes.
+    assert_eq!(
+        crate::placeable_size(&wmf(&[rectangle(0, 0, 10, 10)])[22..]),
+        None
+    );
 }

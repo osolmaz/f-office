@@ -20,6 +20,7 @@ use f_office_xml::Document;
 
 mod check;
 mod compound;
+mod content_types;
 mod error;
 mod source;
 #[cfg(any(test, feature = "testing"))]
@@ -27,6 +28,7 @@ pub mod testing;
 mod write;
 
 pub use check::{PackageFinding, PackageFindingKind};
+pub use content_types::ContentTypes;
 pub use error::{CompoundFile, Error, Limit, ZipFault};
 /// The limits of each XML part, which [`Limits::xml`] holds.
 pub use f_office_xml::Limits as XmlLimits;

@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::Done;
 use crate::args::{PageRange, ReadArgs, ReadAt};
 use crate::context::Context;
-use crate::document;
+use crate::document::{self, Opened};
 use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
 use crate::next::Next;
 use crate::output::{Format, Notes, Out, escaped};
@@ -66,8 +66,8 @@ pub(crate) enum ReadReply {
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub(crate) struct ReviewReply {
-    /// The pages of the document under `AllMarkup`.
-    pub(crate) page_count: usize,
+    /// The pages of the document under `AllMarkup`, or none when the host has no fonts.
+    pub(crate) page_count: Option<usize>,
     /// Tracked revisions when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) revisions: Option<Vec<RevisionItem>>,
@@ -120,8 +120,8 @@ pub(crate) struct RevisionItem {
     pub(crate) address: Option<String>,
     /// Plain text inserted, deleted, or affected.
     pub(crate) text: String,
-    /// Bounding boxes on laid-out pages.
-    pub(crate) boxes: Vec<BoxItem>,
+    /// Bounding boxes on laid-out pages, or none when the host has no fonts.
+    pub(crate) boxes: Option<Vec<BoxItem>>,
 }
 
 /// One threaded comment returned by `read --comments`.
@@ -146,16 +146,16 @@ pub(crate) struct CommentItem {
     pub(crate) anchor_address: Option<String>,
     /// Plain text inside the comment anchor range, if any.
     pub(crate) anchor_text: Option<String>,
-    /// Bounding boxes on laid-out pages.
-    pub(crate) boxes: Vec<BoxItem>,
+    /// Bounding boxes on laid-out pages, or none when the host has no fonts.
+    pub(crate) boxes: Option<Vec<BoxItem>>,
 }
 
 /// The blocks of the body, with the document's page count.
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub(crate) struct BlocksReply {
-    /// The pages of the document.
-    pub(crate) page_count: usize,
+    /// The pages of the document, or none when the host has no fonts.
+    pub(crate) page_count: Option<usize>,
     /// The blocks, in the order of the document.
     pub(crate) blocks: Vec<Block>,
 }
@@ -317,7 +317,7 @@ pub(crate) fn execute(
     context: &Context,
     notes: &mut dyn Notes,
 ) -> Result<Done<ReadReply>, Failure> {
-    context.check_allowed(&request.file)?;
+    context.files().check_allowed(&request.file)?;
     if let Some(ReadAt::Nodes { part, path }) = &request.at {
         if request.revisions || request.comments {
             return Err(Failure::new(
@@ -342,7 +342,11 @@ pub(crate) fn execute(
     if request.revisions || request.comments {
         return read_review(request, context, notes);
     }
-    let document = document::open(&request.file, context, notes)?;
+    let document = match request.pages {
+        // Only the layout gives the pages that the filter reads.
+        Some(_) => Opened::laid(document::open(&request.file, context, notes)?),
+        None => document::open_for_text(&request.file, MarkupMode::NoMarkup, context, notes)?,
+    };
     let all = document.text_blocks();
     let paths = paths(&request.file, all, context)?;
     let blocks: Vec<(&TextBlock, Option<String>)> = match &request.at {
@@ -357,9 +361,9 @@ pub(crate) fn execute(
         }
         _ => all.iter().zip(paths).collect(),
     };
-    let blocks: Vec<(&TextBlock, Option<String>)> = match request.pages {
-        Some(pages) => {
-            let span = page_span(Some(pages), document.page_count())?;
+    let blocks: Vec<(&TextBlock, Option<String>)> = match (request.pages, document.page_count()) {
+        (Some(pages), Some(count)) => {
+            let span = page_span(Some(pages), count)?;
             let (first, last) = (span.start().saturating_sub(1), span.end().saturating_sub(1));
             (blocks.into_iter())
                 .filter(|(block, _)| {
@@ -368,7 +372,7 @@ pub(crate) fn execute(
                 })
                 .collect()
         }
-        None => blocks,
+        _ => blocks,
     };
     let blocks: Vec<Block> = (blocks.into_iter())
         .map(|(block, path)| Block::of(block, path))
@@ -393,7 +397,7 @@ fn paths(
     blocks: &[TextBlock],
     context: &Context,
 ) -> Result<Vec<Option<String>>, Failure> {
-    let bytes = document::read(file)?;
+    let bytes = document::read(file, context)?;
     let layered = context.layered()?;
     f_office::text_block_paths(&bytes, blocks, &f_office::Limits::default())
         .map_err(|error| Failure::of_document(file, &error, layered))
@@ -407,7 +411,7 @@ fn nodes(
     (part, path): (&str, &edit::Path),
     context: &Context,
 ) -> Result<Done<ReadReply>, Failure> {
-    let bytes = document::read(file)?;
+    let bytes = document::read(file, context)?;
     let found = edit::node_texts(&bytes, part, path, &context.limits)
         .map_err(|error| crate::edit::failure_of_edit(file, &error))?;
     let nodes: Vec<Node> = (found.into_iter())
@@ -488,16 +492,24 @@ fn read_review(
     context: &Context,
     notes: &mut dyn Notes,
 ) -> Result<Done<ReadReply>, Failure> {
-    let document =
-        document::open_with_markup(&request.file, MarkupMode::AllMarkup, context, notes)?;
+    let document = match request.pages {
+        // Only the layout gives the boxes that the filter of pages reads.
+        Some(_) => Opened::laid(document::open_with_markup(
+            &request.file,
+            MarkupMode::AllMarkup,
+            context,
+            notes,
+        )?),
+        None => document::open_for_text(&request.file, MarkupMode::AllMarkup, context, notes)?,
+    };
     let filter_at = match &request.at {
         Some(ReadAt::Block(at)) => Some(at),
         _ => None,
     };
-    let page_filter = request
-        .pages
-        .map(|pages| page_span(Some(pages), document.page_count()))
+    let page_filter = (request.pages.zip(document.page_count()))
+        .map(|(pages, count)| page_span(Some(pages), count))
         .transpose()?;
+    let laid = document.pages().is_some();
     let revisions = request.revisions.then(|| {
         document
             .revisions()
@@ -510,7 +522,7 @@ fn read_review(
                     page_filter.as_ref(),
                 )
             })
-            .map(revision_item)
+            .map(|revision| revision_item(revision, laid))
             .collect()
     });
     let comments = request.comments.then(|| {
@@ -525,7 +537,7 @@ fn read_review(
                     page_filter.as_ref(),
                 )
             })
-            .map(comment_item)
+            .map(|comment| comment_item(comment, laid))
             .collect()
     });
     Ok(Done {
@@ -558,7 +570,8 @@ fn matches_review_filters(
     true
 }
 
-fn revision_item(rev: &Revision) -> RevisionItem {
+/// The item of the revision `rev`, with its boxes when the document was `laid` out.
+fn revision_item(rev: &Revision, laid: bool) -> RevisionItem {
     RevisionItem {
         id: rev.id.clone(),
         kind: rev.kind.name(),
@@ -566,11 +579,12 @@ fn revision_item(rev: &Revision) -> RevisionItem {
         date: rev.date.clone(),
         address: rev.address.as_ref().map(ToString::to_string),
         text: rev.text.clone(),
-        boxes: rev.boxes.iter().map(BoxItem::of).collect(),
+        boxes: laid.then(|| rev.boxes.iter().map(BoxItem::of).collect()),
     }
 }
 
-fn comment_item(comment: &CommentInfo) -> CommentItem {
+/// The item of the comment `comment`, with its boxes when the document was `laid` out.
+fn comment_item(comment: &CommentInfo, laid: bool) -> CommentItem {
     CommentItem {
         id: comment.id.clone(),
         parent_id: comment.parent_id.clone(),
@@ -581,7 +595,7 @@ fn comment_item(comment: &CommentInfo) -> CommentItem {
         resolved: comment.resolved,
         anchor_address: comment.anchor_address.as_ref().map(ToString::to_string),
         anchor_text: comment.anchor_text.clone(),
-        boxes: comment.boxes.iter().map(BoxItem::of).collect(),
+        boxes: laid.then(|| comment.boxes.iter().map(BoxItem::of).collect()),
     }
 }
 

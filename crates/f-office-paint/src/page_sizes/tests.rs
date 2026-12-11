@@ -1,4 +1,4 @@
-use f_office_units::binary32::Binary32;
+use f_office_units::binary::Binary32;
 
 use super::{GivenSize, PageSizes};
 use crate::paper_forms::{ClassRule, FormSide, PaperForm, entry_steps, page_entry};

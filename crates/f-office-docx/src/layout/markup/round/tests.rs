@@ -103,9 +103,10 @@ fn runs_a_connector_from_the_balloon_down_to_the_elbow_and_along_the_line_to_its
     let line = AnchorLine {
         top: points(7_200),
         bottom: points(8_543),
+        level: points(8_543),
         at: Some(points(21_920)),
     };
-    let items = connector(right, corner, line, sizes, Rgb::BLACK);
+    let items = connector(right, corner, line, sizes, (Rgb::BLACK, false));
     assert_eq!(items.len(), 2, "the slant and the level line");
     let slant = bounds(&path_points(&items[0]));
     let level = bounds(&path_points(&items[1]));
@@ -143,9 +144,10 @@ fn runs_the_connector_of_an_anchor_without_a_place_to_the_middle_of_its_line() {
     let line = AnchorLine {
         top: points(7_200),
         bottom: points(8_543),
+        level: points(8_543),
         at: None,
     };
-    let items = connector(right, corner, line, sizes, Rgb::BLACK);
+    let items = connector(right, corner, line, sizes, (Rgb::BLACK, false));
     assert_eq!(items.len(), 1, "the slant alone");
     let slant = bounds(&path_points(&items[0]));
     let middle = line.top + (line.bottom - line.top).div_round(2);
@@ -154,4 +156,113 @@ fn runs_the_connector_of_an_anchor_without_a_place_to_the_middle_of_its_line() {
         "{slant:?}"
     );
     assert!(slant.0 >= right + points(447) - sizes.dot, "{slant:?}");
+}
+
+/// The corners of a triangle's fill: its first outline's points.
+fn corners(item: &Item) -> Vec<Point> {
+    path_points(item)
+}
+
+#[test]
+fn marks_the_anchor_of_a_change_with_a_triangle_pointing_up_at_its_place() {
+    // Letter at the scale 0.7589, where the triangle's drop of 0.06 pt on the paper is
+    // 0.079 pt on the page.
+    let t = transform(61_200, 80_640);
+    let sizes = RoundSizes::of(t);
+    let right = points(54_000);
+    let corner = Point {
+        x: right + points(3_087),
+        y: points(7_200),
+    };
+    let line = AnchorLine {
+        top: points(7_200),
+        bottom: points(8_543),
+        level: points(8_543),
+        at: Some(points(21_920)),
+    };
+    let items = connector(right, corner, line, sizes, (Rgb::BLACK, true));
+    assert_eq!(
+        items.len(),
+        4,
+        "the slant, the level line, the fill and the ring"
+    );
+    let drop = sizes.mark_drop;
+    assert!((t.len(drop) - points(6)).units().abs() <= 1, "{drop:?}");
+    let fill = corners(&items[2]);
+    let base = line.bottom + drop;
+    assert_eq!(
+        fill,
+        [
+            Point {
+                x: points(21_920),
+                y: base - points(300),
+            },
+            Point {
+                x: points(21_920) - points(144),
+                y: base,
+            },
+            Point {
+                x: points(21_920) + points(144),
+                y: base,
+            },
+        ]
+    );
+    // The ring reaches half its line, 0.072 pt on the paper, past the fill on each side.
+    let ring = bounds(&path_points(&items[3]));
+    let half = sizes.mark_line.div_round(2);
+    assert!((t.len(half * 2) - points(14)).units().abs() <= Length::UNITS_PER_POINT / 200);
+    assert_eq!(ring.0, points(21_920) - points(144) - half);
+    assert_eq!(ring.3, base + half);
+}
+
+#[test]
+fn marks_a_change_of_a_paragraph_with_a_short_level_line_to_a_triangle_pointing_left() {
+    let sizes = RoundSizes::of(transform(61_200, 80_640));
+    let right = points(54_000);
+    let corner = Point {
+        x: right + points(3_087),
+        y: points(7_200),
+    };
+    let line = AnchorLine {
+        top: points(7_200),
+        bottom: points(8_543),
+        level: points(8_543),
+        at: None,
+    };
+    let items = connector(right, corner, line, sizes, (Rgb::BLACK, true));
+    assert_eq!(
+        items.len(),
+        4,
+        "the slant, the short level line, the fill and the ring"
+    );
+    let middle = line.top + (line.bottom - line.top).div_round(2);
+    // The short level line runs from the elbow at 4.47 pt to the triangle's base at 3.09 pt.
+    let level = bounds(&path_points(&items[1]));
+    let dot = sizes.dot;
+    assert!(
+        level.0 >= right + points(309) - dot && level.2 <= right + points(447) + dot,
+        "{level:?}"
+    );
+    assert!(
+        level.1 >= middle - dot && level.3 <= middle + dot,
+        "{level:?}"
+    );
+    let y = middle + sizes.mark_drop;
+    assert_eq!(
+        corners(&items[2]),
+        [
+            Point {
+                x: right + points(9),
+                y,
+            },
+            Point {
+                x: right + points(309),
+                y: y - points(144),
+            },
+            Point {
+                x: right + points(309),
+                y: y + points(144),
+            },
+        ]
+    );
 }

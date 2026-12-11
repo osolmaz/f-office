@@ -11,7 +11,7 @@ use crate::ns::W;
 use crate::params;
 use crate::reader::{PartReader, attribute};
 use crate::warnings::Feature;
-use shades::relief_shades;
+use shades::{depth_shades, relief_shades};
 
 mod shades;
 
@@ -32,6 +32,10 @@ pub struct Border {
     /// Whether the side carries a shadow (`w:shadow="1"`): doubles the side's vertical layout
     /// room and draws a solid black shadow beside the bottom and right sides.
     pub(crate) shadow: bool,
+    /// How the side's style `inset` or `outset` makes its box look, which a target may draw in
+    /// two shades ([`Border::in_shade`]): `None` for every other style, and for a side that is
+    /// read without it, such as a paragraph's.
+    pub(crate) depth: Option<Depth>,
 }
 
 /// The lines of a border and the gaps between them across its width, from its top or left
@@ -110,6 +114,7 @@ impl Border {
             parts,
             dash: None,
             shadow: false,
+            depth: None,
         }
     }
 
@@ -150,6 +155,7 @@ impl Border {
         Self {
             dash: self.dash,
             shadow: self.shadow,
+            depth: self.depth,
             ..Self::new(self.parts.in_whole_twips(), self.space, self.color)
         }
     }
@@ -239,6 +245,24 @@ impl Border {
         }
     }
 
+    /// The side of the style `inset` or `outset` in the shade `shade` of its color
+    /// ([`depth_shades`]); every other side as it is.
+    #[must_use]
+    pub(crate) fn in_shade(self, shade: Shade) -> Self {
+        if self.depth.is_none() {
+            return self;
+        }
+        let [light, dark] = depth_shades(self.color);
+        let channels = match shade {
+            Shade::Light => light,
+            Shade::Dark => dark,
+        };
+        Self {
+            color: Color::Rgb(channels),
+            ..self
+        }
+    }
+
     /// The side with a 3-D style drawn as one line of its width, as a `single` line, for a
     /// target that draws it so (`ThreeDBorders::OneLine`); every other side as it is.
     #[must_use]
@@ -247,6 +271,7 @@ impl Border {
             Self {
                 dash: self.dash,
                 shadow: self.shadow,
+                depth: self.depth,
                 ..Self::new(BorderParts::single(self.parts.line), self.space, self.color)
             }
         } else {
@@ -313,6 +338,59 @@ pub(crate) enum Relief {
     Engrave,
 }
 
+/// How a line of the style `inset` or `outset` makes the box that it draws look: set into the
+/// page or out of it, which a target may show by drawing two of the box's sides in a dark shade
+/// of the line's color ([`Border::in_shade`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Depth {
+    /// `inset`: set into the page, its top and left sides in the dark shade.
+    Inset,
+    /// `outset`: set out of the page, its bottom and right sides in the dark shade.
+    Outset,
+}
+
+impl Depth {
+    /// The other depth.
+    #[must_use]
+    pub(crate) const fn reversed(self) -> Self {
+        match self {
+            Self::Inset => Self::Outset,
+            Self::Outset => Self::Inset,
+        }
+    }
+
+    /// The shade of the top and the left side of a box that looks so: the light one for a box
+    /// set out of the page and the dark one for a box set into it. Its bottom and right sides
+    /// take the other shade.
+    #[must_use]
+    pub(crate) const fn top_and_left(self) -> Shade {
+        match self {
+            Self::Inset => Shade::Dark,
+            Self::Outset => Shade::Light,
+        }
+    }
+}
+
+/// One of the two shades of a line of the style `inset` or `outset` ([`depth_shades`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shade {
+    /// The line's color.
+    Light,
+    /// The line's color made darker.
+    Dark,
+}
+
+impl Shade {
+    /// The other shade.
+    #[must_use]
+    pub(crate) const fn other(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Light,
+        }
+    }
+}
+
 /// A dash style of `ST_Border` that a target can stroke as a dashed line (ECMA-376 Part 1,
 /// 17.18.2): its dashes and gaps along the line, which a target lays from a dash at the line's
 /// start or fixes to the page.
@@ -356,6 +434,12 @@ const DASHED_LINES: [Case<DashStyle>; 5] = [
 
 /// The dashes of the styles of `ST_Border` that have them.
 const BORDER_DASH: &Values<DashStyle> = &Values::new(&DASHED_LINES);
+
+/// The styles of `ST_Border` that make a box look set into the page or out of it, by name.
+const DEPTH_LINES: [Case<Depth>; 2] = [own("inset", Depth::Inset), own("outset", Depth::Outset)];
+
+/// The depth of the styles of `ST_Border` that have one.
+const BORDER_DEPTH: &Values<Depth> = &Values::new(&DEPTH_LINES);
 
 /// The names of `ST_Border`: the 27 line styles and the 164 art borders.
 pub(crate) const BORDER_NAMES: &[&str] = &[
@@ -1059,11 +1143,17 @@ pub(crate) fn read_line_style(
 }
 
 /// Reads one side of a table's or a cell's borders, as [`read_border`] does, with the dashes
-/// of its style. A side of a 3-D style is one line ([`Border::as_one_line`]).
+/// and the depth of its style. A side of a 3-D style is one line ([`Border::as_one_line`]).
 pub(crate) fn read_table_border(reader: &mut PartReader, side: NodeId) -> Option<Border> {
     let dash = dash_of(reader.doc, side);
+    let depth = reader
+        .doc
+        .attribute(side, Some(W), "val")
+        .and_then(|name| BORDER_DEPTH.find(name))
+        .map(|(depth, _, _)| *depth);
     read_border(reader, side).map(|border| Border {
         dash,
+        depth,
         ..border.as_one_line()
     })
 }
@@ -1100,8 +1190,8 @@ pub(crate) fn read_border_as(
 #[cfg(test)]
 mod tests {
     use super::{
-        Border, BorderParts, Borders, Color, Gap, LineStyle, NamedBar, NamedSide, NamedSides,
-        Relief, border_parts,
+        Border, BorderParts, Borders, Color, Depth, Gap, LineStyle, NamedBar, NamedSide,
+        NamedSides, Relief, Shade, border_parts,
     };
     use f_office_paint::Rgb;
     use f_office_units::Length;
@@ -1115,6 +1205,48 @@ mod tests {
             Length::ZERO,
             color,
         )
+    }
+
+    #[test]
+    fn shades_an_inset_or_outset_side_and_leaves_every_other_side_as_it_is() {
+        let side = |color: Color, depth: Option<Depth>| Border {
+            depth,
+            ..Border::new(
+                border_parts(LineStyle::Single, Length::from_eighth_points(12).unwrap()),
+                Length::ZERO,
+                color,
+            )
+        };
+        let shaded =
+            |color: Color, shade: Shade| side(color, Some(Depth::Outset)).in_shade(shade).color;
+        // The dark shade halves each channel, rounded down; the light shade is the color.
+        assert_eq!(
+            shaded(Color::Rgb([0xC0, 0, 0]), Shade::Dark),
+            Color::Rgb([96, 0, 0])
+        );
+        assert_eq!(
+            shaded(Color::Rgb([0x7F, 0xFF, 0x01]), Shade::Dark),
+            Color::Rgb([63, 127, 0])
+        );
+        assert_eq!(
+            shaded(Color::Rgb([0x44, 0x72, 0xC4]), Shade::Light),
+            Color::Rgb([0x44, 0x72, 0xC4])
+        );
+        // The automatic color takes two grays.
+        assert_eq!(shaded(Color::Auto, Shade::Light), Color::Rgb([240; 3]));
+        assert_eq!(shaded(Color::Auto, Shade::Dark), Color::Rgb([160; 3]));
+        let single = side(Color::Auto, None);
+        assert_eq!(single.in_shade(Shade::Dark), single);
+    }
+
+    #[test]
+    fn lights_the_top_and_left_of_an_outset_box_and_darkens_those_of_an_inset_one() {
+        assert_eq!(Depth::Outset.top_and_left(), Shade::Light);
+        assert_eq!(Depth::Inset.top_and_left(), Shade::Dark);
+        assert_eq!(Depth::Outset.reversed(), Depth::Inset);
+        assert_eq!(Depth::Inset.reversed(), Depth::Outset);
+        assert_eq!(Shade::Light.other(), Shade::Dark);
+        assert_eq!(Shade::Dark.other(), Shade::Light);
     }
 
     #[test]

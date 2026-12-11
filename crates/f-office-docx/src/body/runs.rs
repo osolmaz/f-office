@@ -5,10 +5,12 @@ use std::rc::Rc;
 
 use f_office_units::{Edges, Length};
 use f_office_xml::enumeration::{Values, another, own};
-use f_office_xml::{Document, NodeId};
+use f_office_xml::{Document, NodeId, NodeKind};
 
 use super::links::{Hyperlink, LinkMark};
-use super::{BufferOnly, Content, InlineDrawing, NoteId, Paragraph, Run, shown_branch};
+use super::{
+    Block, BufferOnly, Content, ElementBlocks, InlineDrawing, NoteId, Paragraph, Run, shown_branch,
+};
 use crate::authors::{ChangeLine, ChangeMark, InlineChange};
 use crate::ns::{MC, R, W, W14, W16SE, WP, XML};
 use crate::numbers;
@@ -22,6 +24,7 @@ use crate::props::{
     Underline,
 };
 use crate::reader::PartReader;
+use crate::reader::settings::TextChild;
 use crate::source_span::SourceSpan;
 use crate::warnings::{Drawing, Feature, Reason};
 
@@ -482,22 +485,13 @@ fn apply_simple_changed_flag(
     }
 }
 
-/// Reads a `w:p` element.
-pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> Paragraph {
+/// Reads a `w:p` element: the paragraph, and before it the paragraphs that paragraphs inside its
+/// runs' text elements end, as the target reads them ([`split_at_nested_paragraphs`]).
+pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> ElementBlocks {
     let doc = reader.doc;
     let id = reader.paragraph_id();
     let mut props = ParaProps::default();
-    for ppr in doc
-        .child_elements(node)
-        .filter(|child| doc.is(*child, W, "pPr"))
-    {
-        props.read_into(reader, ppr);
-        // A paragraph's properties belong to its mark, so a tracked change of them marks the
-        // paragraph's last line, as a formatting change of the mark does.
-        if doc.child(ppr, W, "pPrChange").is_some() {
-            props.mark.changed = Some(true);
-        }
-    }
+    read_paragraph_properties(reader, node, &mut props);
     // A paragraph that holds only equations (`m:oMath` or `m:oMathPara`) is a display, unless
     // a list label, its own or its style's, stands before them: when another sibling (such as
     // text or a `w:sdt` content control) or a list label is present, every direct equation,
@@ -514,6 +508,7 @@ pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> Paragraph
     };
     props.first_cp_indent = leading_deleted_indent(reader, node);
     let mut runs = collect_runs(reader, node, equations);
+    let before = split_at_nested_paragraphs(reader, &props, &mut runs);
     if props.first_cp_indent.is_none() {
         props.first_cp_indent = leading_field_indent(&runs);
     }
@@ -531,12 +526,74 @@ pub(super) fn read_paragraph(reader: &mut PartReader, node: NodeId) -> Paragraph
         props.indent_first = Some(Length::ZERO);
         props.char_indents.clear_first_line();
     }
-    Paragraph {
-        id,
-        props: reader.shared_paragraph_properties(props),
-        runs,
-        source: SourceSpan::of(doc, node),
+    ElementBlocks {
+        before,
+        own: Block::Paragraph(Paragraph {
+            id,
+            props: reader.shared_paragraph_properties(props),
+            runs,
+            source: SourceSpan::of(doc, node),
+        }),
     }
+}
+
+/// Reads the properties of the paragraph `node` (each of its `w:pPr`, the later over the
+/// earlier) into `props`.
+fn read_paragraph_properties(reader: &mut PartReader, node: NodeId, props: &mut ParaProps) {
+    let doc = reader.doc;
+    for ppr in doc
+        .child_elements(node)
+        .filter(|child| doc.is(*child, W, "pPr"))
+    {
+        props.read_into(reader, ppr);
+        // A paragraph's properties belong to its mark, so a tracked change of them marks the
+        // paragraph's last line, as a formatting change of the mark does.
+        if doc.child(ppr, W, "pPrChange").is_some() {
+            props.mark.changed = Some(true);
+        }
+    }
+}
+
+/// Splits the runs `runs` of a paragraph with the properties `outer` at each run that marks a
+/// paragraph inside a text element ([`Run::nested_paragraph`]), and gives the paragraphs that
+/// they end, in order; `runs` keeps the runs after the last one. Each such paragraph holds the
+/// runs before its mark, back to the previous mark, and then its own runs, and its properties
+/// are its own over `outer`. A paragraph inside one of its own text elements ends a paragraph
+/// in it the same way.
+fn split_at_nested_paragraphs(
+    reader: &mut PartReader,
+    outer: &ParaProps,
+    runs: &mut Vec<Run>,
+) -> Vec<Block> {
+    if runs.iter().all(|run| run.nested_paragraph.is_none()) {
+        return Vec::new();
+    }
+    let doc = reader.doc;
+    let mut before = Vec::new();
+    let mut current = Vec::new();
+    for run in std::mem::take(runs) {
+        let Some(node) = run.nested_paragraph else {
+            current.push(run);
+            continue;
+        };
+        let mut props = outer.clone();
+        read_paragraph_properties(reader, node, &mut props);
+        let has_list = reader.list_of(&props).and_then(ListRef::id).is_some();
+        current.extend(collect_runs(
+            reader,
+            node,
+            Equations::AsWritten { has_list },
+        ));
+        before.extend(split_at_nested_paragraphs(reader, &props, &mut current));
+        before.push(Block::Paragraph(Paragraph {
+            id: reader.paragraph_id(),
+            props: reader.shared_paragraph_properties(props),
+            runs: std::mem::take(&mut current),
+            source: SourceSpan::of(doc, node),
+        }));
+    }
+    *runs = current;
+    before
 }
 
 /// A run that holds the start of a named bookmark (`w:bookmarkStart`).
@@ -677,7 +734,15 @@ fn collect_slot_child(
         return;
     }
     match local {
-        "r" => slots.extend_runs(read_run(reader, child)),
+        "r" => {
+            let runs = read_run(reader, child);
+            let comments = reader.open_comments();
+            slots.extend_runs(runs.into_iter().map(|mut run| {
+                run.comments = comments.to_vec();
+                run
+            }));
+        }
+        _ if super::is_comment_range_mark(doc, child) => reader.comment_range_mark(child),
         // A break outside a run still breaks the line.
         "br" => slots.push_run(Run {
             content: vec![read_break(reader, child)],
@@ -702,10 +767,9 @@ fn collect_slot_child(
         // The elements that draw nothing are left out: the properties of a paragraph and of
         // the containers above (`w:pPr`, `w:sdtPr`, `w:sdtEndPr`, `w:customXmlPr`,
         // `w:smartTagPr`, `w:fldData`), the marks of proofing (`w:proofErr`) and of
-        // permissions (`w:permStart`, `w:permEnd`), and the starts and ends of ranges
-        // (`w:bookmarkEnd`, `w:commentRangeStart`, `w:commentRangeEnd` and the ranges of
-        // moves and of custom XML). Any other element, such as one of another namespace, is
-        // left out without a warning too.
+        // permissions (`w:permStart`, `w:permEnd`), and the starts and ends of the other
+        // ranges (`w:bookmarkEnd` and the ranges of moves and of custom XML). Any other
+        // element, such as one of another namespace, is left out without a warning too.
         _ => {}
     }
 }
@@ -985,24 +1049,30 @@ fn read_run_inner(reader: &mut PartReader, node: NodeId) -> Vec<Run> {
     }
     run.buffer_only.characters = buffered(doc, node).unwrap_or(0);
     for child in doc.child_elements(node) {
-        if doc.is(child, W, "sym") {
-            let Some(symbol) = read_symbol(reader, child, &run) else {
-                continue;
-            };
-            let rest = run.part(run.props.clone(), Vec::new());
-            let before = std::mem::replace(&mut run, rest);
-            if !before.content.is_empty() {
-                runs.push(before);
-            }
-            runs.push(symbol);
-        } else {
-            read_run_child(reader, child, &mut runs, &mut run);
-        }
+        read_run_content(reader, child, &mut runs, &mut run);
     }
     if !run.content.is_empty() || runs.is_empty() {
         runs.push(run);
     }
     runs
+}
+
+/// Reads the run child `child` into `run`, or, for a symbol character (`w:sym`), into a run of
+/// its own after the runs of `run`'s content so far, which go to `runs`.
+fn read_run_content(reader: &mut PartReader, child: NodeId, runs: &mut Vec<Run>, run: &mut Run) {
+    if !reader.doc.is(child, W, "sym") {
+        read_run_child(reader, child, runs, run);
+        return;
+    }
+    let Some(symbol) = read_symbol(reader, child, run) else {
+        return;
+    };
+    let rest = run.part(run.props.clone(), Vec::new());
+    let before = std::mem::replace(run, rest);
+    if !before.content.is_empty() {
+        runs.push(before);
+    }
+    runs.push(symbol);
 }
 
 /// Reads the character and optional font family of a `w:sym` element.
@@ -1081,7 +1151,7 @@ fn read_run_child(reader: &mut PartReader, child: NodeId, runs: &mut Vec<Run>, r
                 });
             }
             "rPr" => read_run_props(reader, child, runs, run),
-            local if is_run_text(local) => read_text(reader, child, run),
+            local if is_run_text(local) => read_text(reader, child, runs, run),
             "noBreakHyphen" => push_text(run, &crate::text::NON_BREAKING_HYPHEN.to_string()),
             "softHyphen" => push_text(run, &crate::text::SOFT_HYPHEN.to_string()),
             "tab" => run.content.push(Content::Tab),
@@ -1373,7 +1443,7 @@ pub(crate) fn read_text_element(
     let trimmed = if preserve {
         raw
     } else {
-        raw.trim_matches([' ', '\t', '\n', '\r']).to_owned()
+        raw.trim_matches(XML_WHITESPACE).to_owned()
     };
     let (text, boundaries) = compose_marks(&trimmed, preserve);
     ElementText {
@@ -1391,10 +1461,117 @@ pub(crate) fn read_text_element(
 /// Without `xml:space="preserve"`, leading and trailing XML whitespace (`' '`, `'\t'`, `'\n'`,
 /// `'\r'`) are trimmed and remaining tabs and line ends become ASCII spaces without collapsing
 /// runs of whitespace.
-fn read_text(reader: &PartReader, child: NodeId, run: &mut Run) {
-    let elem = read_text_element(reader.doc, child, reader.preserve_space());
-    if elem.preserve && elem.text.contains('\t') {
-        for (index, part) in elem.text.split('\t').enumerate() {
+///
+/// An element that the text element holds gives the run what the part's reading of such
+/// elements says ([`crate::reader::settings::TextChildren`]): its text, the run content that it
+/// names in its place, or nothing. Run content splits the text into pieces, and without
+/// `xml:space="preserve"` only the start of the first piece and the end of the last are trimmed.
+fn read_text(reader: &mut PartReader, child: NodeId, runs: &mut Vec<Run>, run: &mut Run) {
+    let doc = reader.doc;
+    if doc.child_elements(child).next().is_none() {
+        let elem = read_text_element(doc, child, reader.preserve_space());
+        push_text_with_tabs(run, elem.preserve, &elem.text);
+        return;
+    }
+    let preserve = doc
+        .attribute(child, Some(XML), "space")
+        .map_or(reader.preserve_space(), |space| space == "preserve");
+    let children = reader.text_children();
+    let mut piece = TextPiece::new(preserve);
+    for &node in doc.children(child) {
+        match doc.kind(node) {
+            Some(NodeKind::Text(text)) => piece.raw.push_str(text),
+            Some(NodeKind::Element(element)) => {
+                let local = element.name.local;
+                match children.child(local, doc.is(node, W, local)) {
+                    TextChild::Text => piece.raw.push_str(&doc.text_content(node)),
+                    TextChild::RunContent => {
+                        piece.push(run, false);
+                        read_run_content(reader, node, runs, run);
+                    }
+                    TextChild::Paragraph => {
+                        piece.push(run, false);
+                        mark_nested_paragraph(node, runs, run);
+                    }
+                    TextChild::LeftOut => {}
+                }
+            }
+            Some(NodeKind::Other(_)) | None => {}
+        }
+    }
+    piece.push(run, true);
+}
+
+/// Ends `run`'s content so far at the paragraph `node` inside one of its text elements: the
+/// content goes to `runs`, then a run that marks the paragraph ([`Run::nested_paragraph`]), and
+/// `run` goes on after it with the same properties.
+fn mark_nested_paragraph(node: NodeId, runs: &mut Vec<Run>, run: &mut Run) {
+    let rest = run.part(run.props.clone(), Vec::new());
+    let before = std::mem::replace(run, rest);
+    if !before.content.is_empty() {
+        runs.push(before);
+    }
+    runs.push(Run {
+        nested_paragraph: Some(node),
+        ..Run::default()
+    });
+}
+
+/// The text of a text element between two pieces of run content that the element holds, or
+/// between one and an end of the element.
+struct TextPiece {
+    /// Whether `xml:space="preserve"` is in effect on the element.
+    preserve: bool,
+    /// Whether the piece starts the element, before any run content.
+    first: bool,
+    /// The piece's text as the XML holds it.
+    raw: String,
+}
+
+impl TextPiece {
+    /// The first piece of an element with `xml:space="preserve"` in effect when `preserve`.
+    const fn new(preserve: bool) -> Self {
+        Self {
+            preserve,
+            first: true,
+            raw: String::new(),
+        }
+    }
+
+    /// Adds the piece's text to `run`, the last piece of the element when `last`, and starts
+    /// the next piece. Without `xml:space="preserve"`, the first piece loses the whitespace at
+    /// its start and the last at its end. A piece that is the whole element adds its text
+    /// even when it is empty, as the element without pieces does.
+    fn push(&mut self, run: &mut Run, last: bool) {
+        let raw = std::mem::take(&mut self.raw);
+        let whole = self.first && last;
+        let mut text = raw.as_str();
+        if !self.preserve {
+            if self.first {
+                text = text.trim_start_matches(XML_WHITESPACE);
+            }
+            if last {
+                text = text.trim_end_matches(XML_WHITESPACE);
+            }
+        }
+        self.first = false;
+        if text.is_empty() && !whole {
+            return;
+        }
+        let (text, _) = compose_marks(text, self.preserve);
+        push_text_with_tabs(run, self.preserve, &text);
+    }
+}
+
+/// The characters that XML counts as whitespace, which a text element without
+/// `xml:space="preserve"` loses at its ends.
+const XML_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
+/// Adds the displayed text `text` of a text element to `run`: with `xml:space="preserve"`
+/// (`preserve`), each tab character becomes a tab item.
+fn push_text_with_tabs(run: &mut Run, preserve: bool, text: &str) {
+    if preserve && text.contains('\t') {
+        for (index, part) in text.split('\t').enumerate() {
             if index > 0 {
                 run.content.push(Content::Tab);
             }
@@ -1403,7 +1580,7 @@ fn read_text(reader: &PartReader, child: NodeId, run: &mut Run) {
             }
         }
     } else {
-        push_text(run, &elem.text);
+        push_text(run, text);
     }
 }
 
@@ -1495,6 +1672,15 @@ mod tests {
     use crate::props::{Alignment, ListLevel, ListRef};
     use crate::reader::PartReader;
 
+    /// The paragraph that the `w:p` element at the root of `doc` gives as its own block.
+    fn paragraph_of(doc: &Document) -> crate::body::Paragraph {
+        let read = read_paragraph(&mut PartReader::new(doc), doc.root().unwrap());
+        let crate::body::Block::Paragraph(paragraph) = read.own else {
+            panic!("a paragraph gives a paragraph");
+        };
+        paragraph
+    }
+
     #[test]
     fn merges_multiple_ppr_siblings_with_later_overriding_earlier() {
         let xml = format!(
@@ -1507,7 +1693,7 @@ mod tests {
             w = W
         );
         let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
-        let paragraph = read_paragraph(&mut PartReader::new(&doc), doc.root().unwrap());
+        let paragraph = paragraph_of(&doc);
         assert_eq!(
             paragraph.props.numbering,
             Some(ListRef::Id(std::num::NonZeroU32::new(2).unwrap()))
@@ -1536,7 +1722,7 @@ mod tests {
             w = W
         );
         let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
-        let paragraph = read_paragraph(&mut PartReader::new(&doc), doc.root().unwrap());
+        let paragraph = paragraph_of(&doc);
         let got: Vec<_> = paragraph
             .runs
             .iter()
@@ -1570,7 +1756,7 @@ mod tests {
             w = W
         );
         let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
-        let paragraph = read_paragraph(&mut PartReader::new(&doc), doc.root().unwrap());
+        let paragraph = paragraph_of(&doc);
         assert_eq!(
             paragraph.runs[0].content,
             vec![
@@ -1603,7 +1789,7 @@ mod tests {
             w = W
         );
         let doc = Document::parse(xml.as_bytes(), &Limits::default()).unwrap();
-        let paragraph = read_paragraph(&mut PartReader::new(&doc), doc.root().unwrap());
+        let paragraph = paragraph_of(&doc);
         assert_eq!(
             paragraph.runs[0].content,
             vec![

@@ -400,7 +400,6 @@ impl Layout<'_> {
         (kind, side, lines): (Keys, Length, LabelLines),
     ) -> Option<Vec<Item>> {
         let lead = kind.lead(side);
-        let default_down = lines.value_baseline()?;
         let has_entry_styles = !chart.legend_text.entries.is_empty();
         let mut items = Vec::with_capacity(keys.len() * 2);
         for ((entry, name), &(left, middle)) in
@@ -414,12 +413,18 @@ impl Layout<'_> {
                 &mut items,
             )?;
             if !name.is_empty() {
-                let down = if has_entry_styles {
+                let entry_lines = if has_entry_styles {
                     self.lines_of(&legend_entry_props(chart, entry.style))?
-                        .value_baseline()?
                 } else {
-                    default_down
+                    lines
                 };
+                // A name of Arabic or Hebrew letters stands its own top below the top of its
+                // row: lower than a name in the legend's face by the amount by which the top of
+                // the faces that draw it passes the face's top.
+                let lower = name
+                    .heights
+                    .map_or(Length::ZERO, |heights| heights.top - entry_lines.top);
+                let down = entry_lines.value_baseline()? + lower;
                 let color = self.label_color(
                     entry
                         .style

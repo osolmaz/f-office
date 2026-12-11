@@ -5,10 +5,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use f_office_paint::{
-    AlphaMix, DEFAULT_IMAGE_BYTES_CACHE, DisplayList, GroupPlaces, ImageColor, ImageData,
-    ImageFormat, ImageId, ImageItem, ImageLoader, ImageRef, InkConversion, Item, JpegQuality,
-    JpegSample, JpegShare, LruBytesCache, MAX_DECODED_BYTES, MAX_DECODED_BYTES_TO_WRITE_AGAIN,
-    PaletteClass, PictureCrop, Resampler, Turn, next_store_id,
+    AlphaMix, ColorEffectsOrder, DEFAULT_IMAGE_BYTES_CACHE, DisplayList, GroupPlaces, ImageColor,
+    ImageData, ImageFormat, ImageId, ImageItem, ImageLoader, ImageRef, InkConversion, Item,
+    JpegQuality, JpegSample, JpegShare, LruBytesCache, MAX_DECODED_BYTES,
+    MAX_DECODED_BYTES_TO_WRITE_AGAIN, PaletteClass, PictureCrop, Resampler, Turn, next_store_id,
 };
 use f_office_units::{Length, div_round_i128};
 
@@ -52,6 +52,7 @@ type Key = (
     Option<Resampled>,
     InkConversion,
     bool,
+    ImageColor,
 );
 
 /// The picture files of a display list. Each file gets a number for its bytes, so that two
@@ -294,6 +295,9 @@ struct LazyRewriteSpec {
     crop: PictureCrop,
     alpha_mix: AlphaMix,
     inks: InkConversion,
+    /// The color effects that the rewrite applies to the file's own pixels before it
+    /// resamples them, or [`ImageColor::Original`] for none.
+    color: ImageColor,
 }
 
 /// Deduplication key for lazy image rewrites.
@@ -304,6 +308,7 @@ type LazyKey = (
     Option<Resampled>,
     InkConversion,
     bool,
+    ImageColor,
 );
 
 /// Lazily performs target picture rewriting (`jpeg_again`, `png_or_jpeg`, `png_again`) on demand
@@ -393,6 +398,7 @@ impl ImageLoader for LazyRewritingLoader {
                     jpeg_sample,
                     crop: spec.crop,
                     alpha_mix: spec.alpha_mix,
+                    color_effects: ColorEffectsOrder::AfterResampling,
                     resampling: &dummy_resampling,
                 };
                 png_or_jpeg(
@@ -409,7 +415,7 @@ impl ImageLoader for LazyRewritingLoader {
                 (spec.part, None, spec.size),
                 spec.alpha_mix,
                 spec.crop,
-                InkConversion::default(),
+                (InkConversion::default(), &ImageColor::Original),
             )
             .map(|bytes| (bytes, ImageFormat::Png)),
             LazyRewriteKind::LosslessPng => lossless_png_again(
@@ -418,7 +424,7 @@ impl ImageLoader for LazyRewritingLoader {
                 (spec.part, spec.fractional, spec.size),
                 spec.alpha_mix,
                 spec.crop,
-                spec.inks,
+                (spec.inks, &spec.color),
             )
             .map(|bytes| (bytes, ImageFormat::Png)),
         };
@@ -474,6 +480,8 @@ pub struct Rewriting<'a> {
     pub crop: PictureCrop,
     /// How it mixes the colors of a picture with an alpha when it resamples it.
     pub alpha_mix: AlphaMix,
+    /// When it applies a picture's color effects to a picture that it resamples.
+    pub color_effects: ColorEffectsOrder,
     /// The pixel size to which it resamples a picture.
     pub resampling: Resampling<'a>,
 }
@@ -660,6 +668,22 @@ fn exceeds_png_rewrite_limit(own: Option<(usize, usize)>) -> bool {
     rgba_bytes > MAX_DECODED_BYTES_TO_WRITE_AGAIN
 }
 
+/// The color effects of `image` that the writer applies to the file's own pixels before it
+/// resamples the picture to `size`, as `rewriting` says ([`ColorEffectsOrder`]): the picture's
+/// effects when the writer applies them first and resamples the picture, else
+/// [`ImageColor::Original`], and the effects apply as the picture is drawn.
+fn effects_before_resampling(
+    image: &ImageItem,
+    size: Option<Resampled>,
+    rewriting: Rewriting,
+) -> ImageColor {
+    if rewriting.color_effects == ColorEffectsOrder::BeforeResampling && size.is_some() {
+        image.image.color.clone()
+    } else {
+        ImageColor::Original
+    }
+}
+
 /// Attaches a deferred [`LazyRewritingLoader`] handle to a lazy [`ImageItem`] using only its
 /// header, without decoding or re-encoding pixels during `Document::open`.
 fn rewrite_lazy_image(
@@ -702,6 +726,7 @@ fn rewrite_lazy_image(
         *image = geom.drawn;
     }
     let inks = image.image.inks;
+    let color = effects_before_resampling(image, geom.size, rewriting);
     let new_handle = lazy_loader.intern(
         (
             handle.id(),
@@ -710,6 +735,7 @@ fn rewrite_lazy_image(
             geom.size,
             inks,
             has_color_effect,
+            color.clone(),
         ),
         LazyRewriteSpec {
             source: handle,
@@ -721,8 +747,12 @@ fn rewrite_lazy_image(
             crop: rewriting.crop,
             alpha_mix: rewriting.alpha_mix,
             inks,
+            color: color.clone(),
         },
     );
+    if color != ImageColor::Original {
+        image.image.color = ImageColor::Original;
+    }
     image.image.data = ImageData::Lazy(new_handle);
     if matches!(kind, LazyRewriteKind::LosslessPng | LazyRewriteKind::Png) {
         image.image.format = ImageFormat::Png;
@@ -743,6 +773,7 @@ fn rewrite_inline_image(
     let has_color_effect = image.image.color != ImageColor::Original;
     let geom = rewrite_geometry(image, header, rewriting);
     let inks = image.image.inks;
+    let color = effects_before_resampling(image, geom.size, rewriting);
     let key = (
         file,
         geom.part,
@@ -750,6 +781,7 @@ fn rewrite_inline_image(
         geom.size,
         inks,
         has_color_effect,
+        color.clone(),
     );
     let again = if has_color_effect {
         if !matches!(
@@ -770,7 +802,7 @@ fn rewrite_inline_image(
                 (geom.part, geom.fractional, geom.size),
                 rewriting.alpha_mix,
                 rewriting.crop,
-                inks,
+                (inks, &color),
             )
             .map(|file| (file, ImageFormat::Png))
         })
@@ -805,7 +837,7 @@ fn rewrite_inline_image(
                         (geom.part, None, geom.size),
                         rewriting.alpha_mix,
                         rewriting.crop,
-                        InkConversion::default(),
+                        (InkConversion::default(), &ImageColor::Original),
                     )
                     .map(|file| (file, ImageFormat::Png))
                 })
@@ -820,6 +852,9 @@ fn rewrite_inline_image(
     let (rewritten, out_format) = (Arc::clone(rewritten), *out_format);
     if geom.part.is_some() {
         *image = geom.drawn;
+    }
+    if color != ImageColor::Original {
+        image.image.color = ImageColor::Original;
     }
     image.image.data = ImageData::Inline(rewritten);
     image.image.format = out_format;
@@ -1240,7 +1275,7 @@ fn png_or_jpeg(
             (part, None, size),
             rewriting.alpha_mix,
             rewriting.crop,
-            InkConversion::default(),
+            (InkConversion::default(), &ImageColor::Original),
         )
         .map(|file| (file, ImageFormat::Png))
     };
@@ -1315,11 +1350,12 @@ fn png_again(
         (part, None, size),
         alpha_mix,
         crop,
-        InkConversion::default(),
+        (InkConversion::default(), &ImageColor::Original),
     )
 }
 
-/// Decodes a JPEG or PNG `data` within [`MAX_DECODED_BYTES_TO_WRITE_AGAIN`], applies either
+/// Decodes a JPEG or PNG `data` within [`MAX_DECODED_BYTES_TO_WRITE_AGAIN`] with the conversion
+/// of `inks`, applies the color effects of `effects` to the file's own pixels, applies either
 /// fractional sub-pixel cropping (`fractional`) or [`part_resampled`], and writes lossless PNG.
 fn lossless_png_again(
     data: &[u8],
@@ -1327,28 +1363,16 @@ fn lossless_png_again(
     (part, fractional, size): (Option<Part>, Option<FractionalBounds>, Option<Resampled>),
     alpha_mix: AlphaMix,
     crop: PictureCrop,
-    inks: InkConversion,
+    (inks, effects): (InkConversion, &ImageColor),
 ) -> Option<Arc<[u8]>> {
     let picture =
         f_office_paint::decode_file_with_inks(data, format, MAX_DECODED_BYTES_TO_WRITE_AGAIN, inks)
             .ok()?;
-    let (pixels, channels, color) = if picture.color().has_alpha() {
-        (
-            picture.to_rgba8().into_raw(),
-            4,
-            image::ExtendedColorType::Rgba8,
-        )
-    } else {
-        (
-            picture.to_rgb8().into_raw(),
-            3,
-            image::ExtendedColorType::Rgb8,
-        )
-    };
     let own = (
         usize::try_from(picture.width()).ok()?,
         usize::try_from(picture.height()).ok()?,
     );
+    let (pixels, channels, color) = own_samples(picture, effects);
     let (out_size, small) = if let (Some(part), Some(bounds)) = (part, fractional) {
         let out_size = (
             part[2].saturating_sub(part[0]),
@@ -1371,6 +1395,45 @@ fn lossless_png_again(
         }
     }
     encode_png(&small, out_size, color)
+}
+
+/// The interleaved samples of a decoded `picture`, with the color effects of `effects` applied,
+/// their count of channels and their color type: RGBA when the picture or its effects have an
+/// alpha, else RGB.
+fn own_samples(
+    picture: image::DynamicImage,
+    effects: &ImageColor,
+) -> (Vec<u8>, usize, image::ExtendedColorType) {
+    let rgba = |samples: Vec<u8>| (samples, 4, image::ExtendedColorType::Rgba8);
+    if *effects == ImageColor::Original {
+        if picture.color().has_alpha() {
+            return rgba(picture.into_rgba8().into_raw());
+        }
+        return (
+            picture.into_rgb8().into_raw(),
+            3,
+            image::ExtendedColorType::Rgb8,
+        );
+    }
+    let alpha = picture.color().has_alpha();
+    let mut samples = picture.into_rgba8().into_raw();
+    effects.apply(&mut samples);
+    if alpha
+        || samples
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&[_, _, _, a]| a < 255)
+    {
+        return rgba(samples);
+    }
+    let rgb = samples
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[red, green, blue, _]| [red, green, blue])
+        .collect();
+    (rgb, 3, image::ExtendedColorType::Rgb8)
 }
 
 /// The pixel size and the samples of `part` of a picture of `own` pixels with `channels`

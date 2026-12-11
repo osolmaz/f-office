@@ -60,6 +60,29 @@ fn opens_a_document_with_its_page_count_and_outline() {
 }
 
 #[test]
+fn says_whether_the_open_document_draws_nothing() {
+    let mut session = Session::new();
+    session.add_font(CARLITO).unwrap();
+    assert_eq!(json(&session.open(&docx(), None).unwrap())["empty"], false);
+    let blank = f_office_docx::testing::docx("<w:p/><w:p/>").zip().unwrap();
+    let empty = json(&session.open(&blank, None).unwrap());
+    assert_eq!(
+        (empty["empty"].clone(), empty["pageCount"].clone()),
+        (true.into(), 1.into())
+    );
+    assert_eq!(json(&session.finish_layout().unwrap())["empty"], true);
+    let bordered = f_office_docx::testing::docx(
+        r#"<w:p><w:pPr><w:pBdr><w:top w:val="single" w:sz="8" w:space="1" w:color="000000"/></w:pBdr></w:pPr></w:p>"#,
+    )
+    .zip()
+    .unwrap();
+    assert_eq!(
+        json(&session.open(&bordered, None).unwrap())["empty"],
+        false
+    );
+}
+
+#[test]
 fn needs_an_open_document_for_the_viewer_calls() {
     let mut session = Session::new();
     assert!(matches!(session.frame(), Err(Error::NotOpen)));

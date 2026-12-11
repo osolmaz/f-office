@@ -104,8 +104,8 @@ pub(crate) fn execute(
     request: &CheckRequest,
     context: &Context,
 ) -> Result<Done<CheckReply>, Failure> {
-    context.check_allowed(&request.file)?;
-    let bytes = document::read(&request.file)?;
+    context.files().check_allowed(&request.file)?;
+    let bytes = document::read(&request.file, context)?;
     let target = context.layered()?.configuration.target.unwrap_or_default();
     let findings: Vec<FindingLine> = package_check::check(&bytes, target, &context.limits.package)
         .map_err(|error| Failure::of_package(&request.file, &error))?

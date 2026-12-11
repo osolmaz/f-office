@@ -1,11 +1,10 @@
-//! The output files of `foffice convert` and `foffice diff`: PNG images, and the rule that no
-//! file is written when one of them exists, unless `--overwrite`. Also the file writes and reads
-//! of the whole command: the atomic write through a temporary file, and the read of a source up
-//! to a limit.
+//! The output files of the base tools: PNG images, and the rule that no file is written when one
+//! of them exists, unless `--overwrite`, all through the file store. Also the local file writes
+//! and reads of the whole command: the atomic write through a temporary file, and the read of a
+//! source up to a limit.
 
-use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,6 +12,7 @@ use f_office::{FontDatabase, Page};
 use f_office_raster::{PixelRegion, Rasterizer};
 
 use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
+use crate::store::{FileStore, Stage, stage_bytes};
 
 /// Pixel threshold above which PNG export renders in horizontal bands (~16 MiB RGBA) rather than
 /// allocating a full-page pixmap at once.
@@ -46,12 +46,13 @@ pub(crate) fn png(image: &f_office_raster::Pixmap, page: usize) -> Result<Vec<u8
     Ok(bytes)
 }
 
-/// Checks that none of `paths` exists unless `overwrite` is set, and creates `outdir`.
+/// Checks that none of `paths` exists in `files` unless `overwrite` is set, and creates `outdir`.
 ///
 /// # Errors
 ///
 /// When a file exists without `overwrite`, or `outdir` cannot be created.
 pub(crate) fn prepare_outputs(
+    files: &dyn FileStore,
     paths: &[PathBuf],
     outdir: &Path,
     overwrite: bool,
@@ -59,7 +60,7 @@ pub(crate) fn prepare_outputs(
     if paths.is_empty() {
         return Ok(());
     }
-    if let Some(existing) = paths.iter().find(|path| !overwrite && path.exists()) {
+    if let Some(existing) = paths.iter().find(|path| !overwrite && files.exists(path)) {
         return Err(Failure::of(
             ErrorKind::OutputExists,
             vec![
@@ -70,17 +71,18 @@ pub(crate) fn prepare_outputs(
             ],
         ));
     }
-    std::fs::create_dir_all(outdir).map_err(|error| unwritable(outdir, &error))
+    (files.create_folder(outdir)).map_err(|error| unwritable(outdir, &error))
 }
 
-/// Renders `page` and streams its RGBA PNG directly to `path`, using horizontal bands when the
-/// full page exceeds [`BAND_PIXEL_BUDGET`] pixels so high-DPI exports stay bounded in memory.
+/// Renders `page` and streams its RGBA PNG directly to the new file `path` of `stage`, using
+/// horizontal bands when the full page exceeds [`BAND_PIXEL_BUDGET`] pixels so high-DPI exports
+/// stay bounded in memory.
 ///
 /// # Errors
 ///
 /// When rendering, PNG encoding, or writing `path` fails.
 pub(crate) fn write_page_png(
-    path: &Path,
+    (stage, path): (&mut dyn Stage, &Path),
     page: &Page,
     fonts: &FontDatabase,
     dpi: u32,
@@ -98,31 +100,62 @@ pub(crate) fn write_page_png(
             f_office_raster::RasterError::TooManyPixels { width, height },
         ));
     }
-    if total_pixels <= BAND_PIXEL_BUDGET || width == 0 || height == 0 {
+    let mut writer = stage
+        .create(path)
+        .map_err(|error| unwritable(path, &error))?;
+    let warnings = if total_pixels <= BAND_PIXEL_BUDGET || width == 0 || height == 0 {
         let drawn = rasterizer
             .render_page(page, fonts, dpi)
             .map_err(|error| render_failure(input, page_number, dpi, error))?;
-        write_pixmap_png(path, &drawn.value, page_number)?;
-        return Ok(drawn.warnings);
-    }
-    write_banded_png(
-        path,
-        (width, height),
-        page,
-        fonts,
-        dpi,
-        (input, page_number),
-        rasterizer,
-    )
+        write_pixmap_png(&mut *writer, &drawn.value, page_number)?;
+        drawn.warnings
+    } else {
+        write_banded_png(
+            (&mut *writer, path),
+            (width, height),
+            page,
+            fonts,
+            dpi,
+            (input, page_number),
+            rasterizer,
+        )?
+    };
+    writer.flush().map_err(|error| unwritable(path, &error))?;
+    Ok(warnings)
 }
 
+/// Draws the pixels `region` of `page` at `dpi` and writes their RGBA PNG to the new file `path`
+/// of `stage`.
+///
+/// # Errors
+///
+/// When the region cannot be drawn, or the file cannot be made or written.
+pub(crate) fn write_region_png(
+    (stage, path): (&mut dyn Stage, &Path),
+    page: &Page,
+    fonts: &FontDatabase,
+    (dpi, region): (u32, PixelRegion),
+    (input, page_number): (&Path, usize),
+    rasterizer: &mut Rasterizer,
+) -> Result<f_office_raster::Warnings, Failure> {
+    let drawn = rasterizer
+        .render_region(page, fonts, region, dpi)
+        .map_err(|error| render_failure(input, page_number, dpi, error))?;
+    let mut writer = stage
+        .create(path)
+        .map_err(|error| unwritable(path, &error))?;
+    write_pixmap_png(&mut *writer, &drawn.value, page_number)?;
+    writer.flush().map_err(|error| unwritable(path, &error))?;
+    Ok(drawn.warnings)
+}
+
+/// Writes `image`, the image of the page `page_number`, as a PNG file to `writer`.
 fn write_pixmap_png(
-    path: &Path,
+    writer: &mut dyn Write,
     image: &f_office_raster::Pixmap,
     page_number: usize,
 ) -> Result<(), Failure> {
-    let file = File::create(path).map_err(|error| unwritable(path, &error))?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), image.width(), image.height());
+    let mut encoder = png::Encoder::new(writer, image.width(), image.height());
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder
@@ -136,8 +169,10 @@ fn write_pixmap_png(
         .map_err(|error| png_failure(page_number, &error))
 }
 
+/// Draws `page` in horizontal bands and writes its image as a PNG file to `writer`, the writer
+/// of the file `path`.
 fn write_banded_png(
-    path: &Path,
+    (writer, path): (&mut dyn Write, &Path),
     (width, height): (u32, u32),
     page: &Page,
     fonts: &FontDatabase,
@@ -145,8 +180,7 @@ fn write_banded_png(
     (input, page_number): (&Path, usize),
     rasterizer: &mut Rasterizer,
 ) -> Result<f_office_raster::Warnings, Failure> {
-    let file = File::create(path).map_err(|error| unwritable(path, &error))?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    let mut encoder = png::Encoder::new(writer, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder
@@ -225,29 +259,53 @@ fn unwritable(path: &Path, error: &std::io::Error) -> Failure {
     )
 }
 
-/// Writes `files` into `outdir`, which is made when it does not exist and a file goes into it.
-/// When a file exists and `overwrite` is not set, nothing is written.
+/// Makes each file of `stage` appear at its path.
+///
+/// # Errors
+///
+/// When a file cannot appear; the files not yet committed then leave nothing.
+pub(crate) fn commit(stage: Box<dyn Stage + '_>) -> Result<(), Failure> {
+    stage
+        .commit()
+        .map_err(|(path, error)| unwritable(&path, &error))
+}
+
+/// Writes `written` into `outdir` of `files`, which is made when it does not exist and a file goes
+/// into it. When a file exists and `overwrite` is not set, nothing is written, and the files
+/// appear together or not at all.
 ///
 /// # Errors
 ///
 /// When a file exists without `overwrite`, or a file or the folder cannot be written.
-pub(crate) fn write_all(files: &[Written], outdir: &Path, overwrite: bool) -> Result<(), Failure> {
-    let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
-    prepare_outputs(&paths, outdir, overwrite)?;
-    for file in files {
-        std::fs::write(&file.path, &file.bytes).map_err(|error| unwritable(&file.path, &error))?;
+pub(crate) fn write_all(
+    files: &dyn FileStore,
+    written: &[Written],
+    outdir: &Path,
+    overwrite: bool,
+) -> Result<(), Failure> {
+    let paths: Vec<PathBuf> = written.iter().map(|file| file.path.clone()).collect();
+    prepare_outputs(files, &paths, outdir, overwrite)?;
+    let mut stage = files.stage();
+    for file in written {
+        stage_bytes(&mut *stage, &file.path, &file.bytes)
+            .map_err(|error| unwritable(&file.path, &error))?;
     }
-    Ok(())
+    commit(stage)
 }
 
-/// Refuses the output file `path` when it exists and `overwrite` is not set, with a fix that
-/// names `overwrite` or another `choice`, the option that named the file.
+/// Refuses the output file `path` of `files` when it exists and `overwrite` is not set, with a fix
+/// that names `overwrite` or another `choice`, the option that named the file.
 ///
 /// # Errors
 ///
 /// When `path` exists without `overwrite`.
-pub(crate) fn check_new(path: &Path, overwrite: bool, choice: Choice) -> Result<(), Failure> {
-    if overwrite || !path.exists() {
+pub(crate) fn check_new(
+    files: &dyn FileStore,
+    path: &Path,
+    overwrite: bool,
+    choice: Choice,
+) -> Result<(), Failure> {
+    if overwrite || !files.exists(path) {
         return Ok(());
     }
     Err(Failure::of(
@@ -261,16 +319,21 @@ pub(crate) fn check_new(path: &Path, overwrite: bool, choice: Choice) -> Result<
     ))
 }
 
-/// Writes `bytes` to the file `path` through a temporary file in its folder and a rename, so
-/// that `path` holds the old bytes or the new bytes and never a part of them. The folder is made
-/// when it does not exist, as `convert` makes its output folder, so that a caller without a shell,
-/// such as an agent with the MCP server only, can write into a new folder.
+/// Writes `bytes` to the file `path` of `files` through a stage, so that `path` holds the old
+/// bytes or the new bytes and never a part of them. The folder is made when it does not exist, as
+/// `convert` makes its output folder, so that a caller without a shell, such as an agent with the
+/// MCP server only, can write into a new folder.
 ///
 /// # Errors
 ///
 /// When the folder or the file cannot be written, with a fix that names `choice`, the option
 /// that named the file.
-pub(crate) fn write_new(path: &Path, bytes: &[u8], choice: Choice) -> Result<(), Failure> {
+pub(crate) fn write_new(
+    files: &dyn FileStore,
+    path: &Path,
+    bytes: &[u8],
+    choice: Choice,
+) -> Result<(), Failure> {
     let unwritable = |error: std::io::Error| {
         Failure::of(
             ErrorKind::OutputUnwritable,
@@ -288,9 +351,11 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8], choice: Choice) -> Result<(),
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
     {
-        std::fs::create_dir_all(folder).map_err(&unwritable)?;
+        files.create_folder(folder).map_err(&unwritable)?;
     }
-    write_atomic(path, bytes, FileAccess::Default).map_err(unwritable)
+    let mut stage = files.stage();
+    stage_bytes(&mut *stage, path, bytes).map_err(&unwritable)?;
+    stage.commit().map_err(|(_, error)| unwritable(error))
 }
 
 /// Who may read a file that [`write_atomic`] writes.
@@ -392,50 +457,6 @@ pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     ))
 }
 
-/// The files of a call, written under temporary names in their folders and renamed to their names
-/// only when the call commits them, so that a call that fails or is cancelled leaves no file of
-/// its own: the temporary files that it does not commit are removed.
-#[derive(Debug, Default)]
-pub(crate) struct Staged {
-    /// Each temporary file with the name that the commit gives it.
-    files: VecDeque<(PathBuf, PathBuf)>,
-}
-
-impl Staged {
-    /// The temporary path of the file `path`, which the commit renames to `path`.
-    pub(crate) fn stage(&mut self, path: &Path) -> PathBuf {
-        let temporary = temporary_path(path);
-        self.files
-            .push_back((temporary.clone(), path.to_path_buf()));
-        temporary
-    }
-
-    /// Renames each temporary file to its name.
-    ///
-    /// # Errors
-    ///
-    /// When a file cannot be renamed; the temporary files not yet renamed are then removed.
-    pub(crate) fn commit(mut self) -> Result<(), Failure> {
-        while let Some((temporary, path)) = self.files.pop_front() {
-            if let Err(error) = std::fs::rename(&temporary, &path) {
-                // The rename failed, so the temporary file may still exist.
-                let _ = std::fs::remove_file(&temporary);
-                return Err(unwritable(&path, &error));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        for (temporary, _) in self.files.drain(..) {
-            // A temporary file that was never made has nothing to remove.
-            let _ = std::fs::remove_file(&temporary);
-        }
-    }
-}
-
 /// The name of the output files of `file`: its name without its extension.
 pub(crate) fn stem(file: &Path) -> String {
     file.file_stem().map_or_else(
@@ -446,8 +467,6 @@ pub(crate) fn stem(file: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-
     use f_office::{Document, FontDatabase, Options};
     use f_office_docx::testing::WordParts as _;
     use f_office_raster::Rasterizer;
@@ -457,8 +476,8 @@ mod tests {
         write_pixmap_png,
     };
 
-    fn decode_rgba(path: &std::path::Path) -> Vec<u8> {
-        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(path).unwrap()));
+    fn decode_rgba(bytes: &[u8]) -> Vec<u8> {
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         let mut reader = decoder.read_info().unwrap();
         let mut buf = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
@@ -468,7 +487,6 @@ mod tests {
 
     #[test]
     fn banded_png_matches_single_pass_png_pixels() {
-        let dir = tempfile::tempdir().unwrap();
         let body = r#"<w:p><w:r><w:t>Banded render check</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="2880" w:h="4320"/></w:sectPr>"#;
         let docx = f_office_docx::testing::docx(body)
             .plain_styles()
@@ -484,11 +502,10 @@ mod tests {
         let page = doc.page(0).unwrap();
         let mut rasterizer = Rasterizer::new();
         let full = rasterizer.render_page(page, &fonts, 96).unwrap().value;
-        let single_path = dir.path().join("single.png");
-        let banded_path = dir.path().join("banded.png");
-        write_pixmap_png(&single_path, &full, 1).unwrap();
+        let (mut single, mut banded) = (Vec::new(), Vec::new());
+        write_pixmap_png(&mut single, &full, 1).unwrap();
         write_banded_png(
-            &banded_path,
+            (&mut banded, std::path::Path::new("banded.png")),
             (full.width(), full.height()),
             page,
             &fonts,
@@ -497,7 +514,7 @@ mod tests {
             &mut rasterizer,
         )
         .unwrap();
-        assert_eq!(decode_rgba(&banded_path), decode_rgba(&single_path));
+        assert_eq!(decode_rgba(&banded), decode_rgba(&single));
     }
 
     /// The names of the entries of `folder`, sorted.

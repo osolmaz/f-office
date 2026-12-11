@@ -27,6 +27,12 @@ number_separators = ".,"
 [configuration.printer]
 dots_per_inch = 600
 
+# The screen of Word's machine has 2,560 by 1,600 pixels over 344 by 215 mm, pixels of 0.380906
+# pt, on which Word draws the WMF file of a picture (`quirks.WmfForm`).
+[configuration.screen]
+pixels = [2560, 1600]
+millimeters = [344, 215]
+
 [quirks.BodyFieldResults]
 value = "ComputesFieldsAndReferences"
 
@@ -161,6 +167,12 @@ value = "visible_part_at_scale"
 # and a clear pixel's color adds nothing. F-Office writes that divided color itself.
 [writer.alpha_mix]
 value = "weighted"
+
+# The writer applies a picture's color effects, such as gray or black and white, to the file's
+# own pixels and then resamples the result, so a black and white picture keeps the filter's gray
+# levels at its edges.
+[writer.color_effects]
+value = "before_resampling"
 
 # The writer's filter resamples a picture by the linear interpolation when neither side of its
 # file is larger than 419 pixels, and by the mean of the covered area when one side has 420 or
@@ -352,6 +364,13 @@ value = "ByFontTable"
 [quirks.MissingComplexOthers]
 value = "LatinFallback"
 
+# Where the line's fit measures characters in faces that do not draw them (the other characters
+# of such a run that keep the letters' face, and a direction mark in the face that its run gives
+# it), the room by which those faces make a line's box taller comes below the paragraph's last
+# line, and no line of the paragraph moves.
+[quirks.FitRoomPlace]
+value = "BelowParagraph"
+
 # A character that the face of its slot lacks takes the face of the target's table, by its
 # block and the face's family or PANOSE class; a character of the East Asian slot of a face
 # without an East Asian code page, other than Times New Roman, takes MS Mincho.
@@ -410,9 +429,11 @@ value = "PartsRounded"
 # spacing goes below the text, each rounded on its own, and the baseline sits the rounded
 # descent above the text's bottom, no higher than the rounded ascent below the line's top, as
 # in Word for the web. A first line's box holds its paragraph's space before, and the box of a
-# last line holds the space after that follows it, below the extra, at single spacing too.
+# last line holds the space after that follows it, below the extra, at single spacing too. The
+# baseline lies at most one dot below the rounded ascent part, also where the box's rounded
+# height leaves the descent part two dots below it.
 [quirks.MultipleBaseline]
-value = "DescentAboveExtra"
+value = "DescentAboveExtraOneDot"
 
 # In that box, the first line's space before and its ascent round each on their own in the
 # ascent part, as below the space before of a first line whose box does not hold it.
@@ -674,6 +695,11 @@ value = "Whole4096ths"
 [quirks.TwipLengthUnit]
 value = "Nearest4096ths"
 
+# A line grid's pitch enters down the page as whole 1/4096 pt rounded down, and a line of whole
+# steps of it adds that shortfall once for each step to the twips rest below it.
+[quirks.GridPitchUnit]
+value = "RoundedDown4096ths"
+
 # Whether the box of an exact line rounds down is decided on its lengths as the twip length
 # unit enters them: a box on half a dot whose entered length lies below the half rounds down.
 # Below space before, a box that rounds down takes its shorter dot, and the baseline sits the
@@ -775,10 +801,33 @@ value = "TakesStrokeRoom"
 [quirks.GridSingleLine]
 value = "PartsRounded"
 
+# A line of other than single spacing on a line grid that its paragraph's space after does not
+# follow lies in its steps as a single line does: its top's dot, its ascent and descent each in
+# whole dots, and its baseline that rounded ascent plus half of what its rounded steps add below
+# their top.
+[quirks.GridMultipleLine]
+value = "PartsRounded"
+
+# The top of a line's box on a line grid, above its paragraph's space before, takes the dot
+# nearest to the sum that the device adds down the page in whole 1/4096 pt (the top margin, each
+# length of whole twips and each line of whole steps above, in a table cell with the move of its
+# alignment), a half down the page. A single line's baseline lies the nearest dot of the space
+# and its exact place in its steps below that dot, a half down the page; another line's steps
+# start the space below it in whole dots, a half up the page. Without such a sum, as the pitch
+# says.
+[quirks.GridStepsTop]
+value = "FixedPointSum"
+
 # The part above the baseline of an object of a run that is not raised (its height, less the
 # lowering of a lowered run) counts against the ascent of the line's text.
 [quirks.ObjectAscent]
 value = "Ascent"
+
+# The baseline of a line of automatic spacing whose tallest item is a lowered inline picture lies
+# the picture's height rounded up to whole dots, less the lowering rounded to the nearest dot, a
+# half to the deeper one, below the dot of the line's top.
+[quirks.LoweredPictureAscent]
+value = "WholeDots"
 
 # An underlined object alone on its line and taller than its font line keeps the object run's
 # font descent below the baseline for its underline.
@@ -852,6 +901,11 @@ value = "RoomBelow"
 [quirks.AreaShare]
 value = "WholeTenths"
 
+# In compatibility modes below 15, every floating drawing aligned across and placed down by an
+# offset lies the top of its effect extent below the offset's place.
+[quirks.AlignedEffectTop]
+value = "AllDrawings"
+
 [quirks.ShareSize]
 value = "NearestTwip"
 
@@ -879,6 +933,11 @@ value = "DefaultSides"
 
 [quirks.RowBelowHeaders]
 value = "LastHeader"
+
+# The part of a split row below repeated header rows keeps the room of the line that a row that
+# starts a page takes: its cells' own top line, else the table's top line.
+[quirks.SplitPartBelowHeaders]
+value = "PageTop"
 
 [quirks.RowLineRoom]
 value = "CellsAbove"
@@ -989,6 +1048,26 @@ value = "RowTopFirst"
 # the top or bottom line's color, and the side lines between the top and bottom lines, so that
 # the top and bottom lines' color shows at the corners.
 [quirks.SpacedBoxPieces]
+value = "CornerSquares"
+
+# A table with cell spacing, of zero too, draws an inset or outset line in two shades: its own
+# outline lit as the style says, the light shade on the top and left sides of an outset line and
+# the dark one, each channel halved, on the bottom and right; each cell's own box the reverse.
+[quirks.DepthShades]
+value = "SpacedTables"
+
+# A cell of a table with cell spacing draws each side of its own box that it does not set with
+# the table's inside line of that side's direction, at the table's edges too, and none where
+# the table has none; the side keeps the room of the table's line there.
+[quirks.SpacedBoxSides]
+value = "InsideLines"
+
+# A table with cell spacing paints its own lines in pieces: each side line's head from the row's
+# top, or from the line above's bottom where the two differ in thickness, the line above up to
+# the right line and a square in its color after the right line's head, the side lines' rests
+# down to the line below, and that line's corners as a cell's box paints them, so that the line
+# above's or below's color shows at every corner.
+[quirks.SpacedOutlinePieces]
 value = "CornerSquares"
 
 # A merged cell whose content is centered or at the bottom lays its content out from its exact
@@ -1582,6 +1661,11 @@ value = "Kept"
 [quirks.CheckBoxSide]
 value = "ThreeStrokesAndDot"
 
+# A line of a right-to-left paragraph draws a check box's square from the right end of its room
+# rightward, one room right of it.
+[quirks.RightToLeftCheckBoxPlace]
+value = "PastRoom"
+
 # A paragraph's list level reads as its value modulo 256 through a table: 0 to 8 that level,
 # 9 to 12 no number, 13 and 14 level 8, 15 level 0 and 16 to 255 level 8.
 [quirks.ListLevelReading]
@@ -1730,6 +1814,45 @@ value = "AsText"
 [quirks.CellBreak]
 value = "Ignored"
 
+# A page or column break in a header or footer starts no page or column: it ends its line as a
+# text-wrapping break of its run does.
+[quirks.HeaderFooterBreak]
+value = "EndsLine"
+
+# An inline drawing that is not a picture stands on its line's exact baseline, as an inline
+# picture does.
+[quirks.InlineShapeBaseline]
+value = "Exact"
+
+# The text of a line of single spacing whose height a taller inline object sets lies where the
+# rules of a single line's box put a line whose ascent is the object's height and whose descent is
+# the text's.
+[quirks.TallObjectBaseline]
+value = "SingleBox"
+
+# A missing font whose font table entry names the Hangul, GB 2312 or Big5 set and the font class
+# roman gives way to the set's serif font, Batang, SimSun or PMingLiU; Shift JIS and the other
+# classes keep the one font of the set.
+[quirks.CharsetClassFaces]
+value = "RomanSerif"
+
+# A missing font takes an East Asian set from its font table entry's character set, or else from
+# the first code page of its signature of Shift JIS, Wansung, Big5 and GB 2312, or else from its
+# Unicode range of Bopomofo (Big5); without a set, its East Asian text starts from the Latin
+# fallback and takes the fonts that Word tries for missing glyphs.
+[quirks.MissingFontSets]
+value = "CharsetOrSignature"
+
+# An element inside a run's text element acts as the run content that it names, in its place
+# between the pieces of text; a tab is left out, and a nested text element gives its text.
+[quirks.ElementsInText]
+value = "RunContent"
+
+# A paragraph inside a run's text element ends a paragraph in its place, with the outer content
+# before it, and its properties apply over the outer paragraph's.
+[quirks.ParagraphsInText]
+value = "EndsParagraph"
+
 # A STYLEREF field in a header or footer shows a no-break space of the text that it takes from
 # the page as a plain space, where a line may break.
 [quirks.StyleRefNoBreakSpace]
@@ -1794,10 +1917,35 @@ value = "Shown"
 [quirks.BalloonShape]
 value = "Round"
 
+# A print with all markup fills a comment's range on each of its lines over the box of the line's
+# text, from its tallest run's ascent to its deepest run's descent, or over the whole box of a
+# line of exact spacing, and not over the spaces at the line's end; the connectors meet the line at
+# the fill's bottom.
+[quirks.CommentFill]
+value = "TextBox"
+
+# The label of a balloon is in Segoe UI Bold where the document has no "Balloon Text" style,
+# and a label of the comment's first paragraph as a list label is: its ascent sizes its line and
+# its descent does not.
+[quirks.CommentLabel]
+value = "SegoeLabel"
+
+# The brackets of a comment's range are bars outside the fill's edges, between the line's heights
+# in whole pixels of the layout device a little inside them, with a short slanted serif at each
+# end; the bar and the serifs are as wide as a line of the paper.
+[quirks.CommentBracket]
+value = "PixelBar"
+
 # The line along a run's glyphs whose solid fill names a color of the theme takes that color of
 # the document's theme, with its modifiers, as a text fill of the same color does.
 [quirks.TextOutlineColor]
 value = "Theme"
+
+# A highlight fills its run with the table's color of its name, but in compatibility mode 14
+# and later darkBlue, darkCyan, darkGreen, darkRed, darkGray and lightGray take the web's color
+# of the same name.
+[quirks.HighlightColors]
+value = "SixWebColors"
 
 # A tab leader of a face of the target's own steps by its character's device width at the size
 # in whole dots per em, as a glyph of text of a run without kerning.
@@ -1818,6 +1966,12 @@ value = "AfterBreak"
 # with that of its em dash, in the layout and in the device's steps.
 [quirks.FixedSpaceWidths]
 value = "DashWidths"
+
+# Word for Windows draws a white space character that its face lacks, such as an en space of a
+# text form field's blank, with the face's space glyph: no ink, at the width that its own rules
+# give it.
+[quirks.MissingWhiteSpaceGlyph]
+value = "SpaceGlyph"
 
 # With the compatibility option `w:wpJustification` and a mode that does not shrink the spaces
 # of justified lines, a justified line takes a word while it runs past its width by at most
@@ -1915,6 +2069,14 @@ value = "PixelRoom"
 # and the preview of an embedded object, keep their CSS size.
 [quirks.VmlPictureRoom]
 value = "NaturalScale"
+
+# The WMF file of a picture is drawn on whole pixels of the screen: the window of a VML picture's
+# file fills its own size held in hundredths of a millimeter rounded to a whole pixel, and that of
+# a DrawingML picture's file its exact own size rounded, while the size fills the picture's box; a
+# file without a placeable header, one that carries an EMF file and a VML picture's file whose
+# only drawing is one bitmap over its window fill the box.
+[quirks.WmfForm]
+value = "ScreenForm"
 
 # An upright, uncropped preview of an embedded object whose object gives its original size
 # (w:dxaOrig, w:dyaOrig) is drawn at, and takes as its room, that size times a scale in whole

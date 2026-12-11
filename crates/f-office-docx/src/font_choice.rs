@@ -266,6 +266,9 @@ impl Fonts for FontChoice<'_> {
                 self.db
                     .kerning_from(font, left, right, KerningSource::KernTable)
             }
+            KerningTable::KernFeature => {
+                self.db.kerning_from(font, left, right, KerningSource::Gpos)
+            }
         }
     }
 

@@ -3,14 +3,19 @@
 //! When an EMF file carries an `EmfPlusHeader` and at least one EMF+ vector drawing record, and
 //! every EMF+ object and record in the stream is supported here, [`try_play`] plays the EMF+
 //! stream onto the inclusive `+1` reference-device-pixel canvas that Word for Windows uses for
-//! EMF+. If any unsupported EMF+ record or object appears (including `EmfPlusGetDC`,
-//! `DrawImage`, `DrawImagePoints`, text, or non-solid brushes), or if the file contains no EMF+
-//! drawing records (such as state-only dual files), [`try_play`] returns `None` so
-//! `emf::play_with_span` falls back cleanly to GDI.
+//! EMF+. An image that holds an EMF file plays its EMF+ stream in the same way, as a picture of
+//! its own, whose page keeps the pixel as its unit. If any unsupported EMF+ record or object
+//! appears (including `EmfPlusGetDC`, `DrawImage`, a WMF image, an EMF image without EMF+
+//! records, text other than a string at a point in a plain format, or non-solid brushes), or if
+//! the file contains no EMF+ drawing records (such as state-only dual files), [`try_play`]
+//! returns `None` so `emf::play_with_span` falls back cleanly to GDI.
 
 mod draw;
+mod image;
+mod nested;
 mod objects;
 mod read;
+mod string;
 
 use std::collections::HashMap;
 
@@ -27,7 +32,7 @@ use draw::{
     EpFigure, UNIT_PIXEL, closed_commands, ellipse_figure, fill_figures, hairline_units,
     path_to_figures, rect_figure, stroke_figures, unit_to_device,
 };
-use objects::{EpBrush, EpObject, EpRegion, parse_object};
+use objects::{EpBrush, EpObject, EpRegion, EpStringFormat, parse_object};
 use read::{Argb, ContinuationBuf, Cursor, EpRecord, EpRect, parse_comment_records};
 
 /// Maximum number of stacked clip outlines kept in EMF+ graphics state.
@@ -50,6 +55,12 @@ const REC_FILL_ELLIPSE: u16 = 0x400E;
 const REC_DRAW_ELLIPSE: u16 = 0x400F;
 const REC_FILL_PATH: u16 = 0x4014;
 const REC_DRAW_PATH: u16 = 0x4015;
+const REC_DRAW_IMAGE_POINTS: u16 = 0x401B;
+const REC_DRAW_STRING: u16 = 0x401C;
+const REC_DRAW_DRIVER_STRING: u16 = 0x4036;
+/// `DrawDriverString`'s option of the character map lookup (MS-EMFPLUS 2.1.2.3): the record
+/// holds characters, which the font's character map turns into glyphs, and not glyph indices.
+const DRIVER_CMAP_LOOKUP: u32 = 0x0000_0001;
 const REC_SET_TEXT_RENDERING_HINT: u16 = 0x401D;
 const REC_SET_ANTI_ALIAS_MODE: u16 = 0x401E;
 const REC_SET_TEXT_CONTRAST: u16 = 0x401F;
@@ -73,6 +84,9 @@ const REC_SET_CLIP_PATH: u16 = 0x4033;
 const REC_SET_CLIP_REGION: u16 = 0x4034;
 const REC_OFFSET_CLIP: u16 = 0x4035;
 
+/// The flag of a drawing record that applies an effect object to the image (MS-EMFPLUS 2.3.4.9).
+const FLAG_EFFECT: u16 = 0x2000;
+
 /// EMF+ clip combine modes (MS-EMFPLUS 2.1.1.4 `CombineMode`).
 const COMBINE_REPLACE: u16 = 0;
 const COMBINE_INTERSECT: u16 = 1;
@@ -83,15 +97,24 @@ const COMBINE_UNION: u16 = 2;
 /// Returns `None` if the file has no EMF+ header, no EMF+ drawing records, or any unsupported
 /// EMF+ record or object, allowing the caller to fall back to plain GDI playback.
 pub(crate) fn try_play(file: &[u8], frame: Frame) -> Option<Warned<Vec<Drawing>>> {
-    let mut list = records(file);
-    let first = list.next()?;
-    let mut ep_header = crate::emf::header(&first)?;
-    // Word maps EMF+ onto an inclusive +1 reference-device-pixel canvas.
-    ep_header.frame.right += 1.0;
-    ep_header.frame.bottom += 1.0;
+    play_canvas(file, frame, 0)
+}
 
-    let mut ep = EpPlayer::new(ep_header, frame);
-    for record in list {
+/// The header of an EMF file with the frame of its EMF+ canvas: Word maps EMF+ onto an
+/// inclusive +1 reference-device-pixel canvas.
+fn canvas_header(file: &[u8]) -> Option<Header> {
+    let first = records(file).next()?;
+    let mut header = crate::emf::header(&first)?;
+    header.frame.right += 1.0;
+    header.frame.bottom += 1.0;
+    Some(header)
+}
+
+/// Plays an EMF file's EMF+ stream with its canvas in `frame`, inside `depth` files that draw it
+/// as an image.
+fn play_canvas(file: &[u8], frame: Frame, depth: usize) -> Option<Warned<Vec<Drawing>>> {
+    let mut ep = EpPlayer::new(canvas_header(file)?, frame, depth);
+    for record in records(file).skip(1) {
         if !ep.step_outer(&record)? {
             break;
         }
@@ -125,6 +148,8 @@ impl Default for EpState {
 struct EpPlayer {
     header: Header,
     frame: Frame,
+    /// The files around this one that draw it as an image.
+    depth: usize,
     dpi: (f64, f64),
     state: EpState,
     saved: Vec<(u32, EpState)>,
@@ -138,11 +163,12 @@ struct EpPlayer {
 }
 
 impl EpPlayer {
-    fn new(header: Header, frame: Frame) -> Self {
+    fn new(header: Header, frame: Frame, depth: usize) -> Self {
         let dpi = (header.pixels_per_mm.0 * 25.4, header.pixels_per_mm.1 * 25.4);
         Self {
             header,
             frame,
+            depth,
             dpi,
             state: EpState::default(),
             saved: Vec::new(),
@@ -218,10 +244,18 @@ impl EpPlayer {
             | REC_SET_PAGE_TRANSFORM => self.play_transform(rec),
             REC_RESET_CLIP | REC_SET_CLIP_RECT | REC_SET_CLIP_PATH | REC_SET_CLIP_REGION
             | REC_OFFSET_CLIP => self.play_clip(rec),
-            REC_CLEAR | REC_FILL_RECTS | REC_DRAW_RECTS | REC_FILL_POLYGON | REC_DRAW_LINES
-            | REC_FILL_ELLIPSE | REC_DRAW_ELLIPSE | REC_FILL_PATH | REC_DRAW_PATH => {
-                self.play_draw(rec)
-            }
+            REC_CLEAR
+            | REC_FILL_RECTS
+            | REC_DRAW_RECTS
+            | REC_FILL_POLYGON
+            | REC_DRAW_LINES
+            | REC_FILL_ELLIPSE
+            | REC_DRAW_ELLIPSE
+            | REC_FILL_PATH
+            | REC_DRAW_PATH
+            | REC_DRAW_IMAGE_POINTS
+            | REC_DRAW_STRING
+            | REC_DRAW_DRIVER_STRING => self.play_draw(rec),
             _ => None,
         }
     }
@@ -312,7 +346,11 @@ impl EpPlayer {
                 if scale <= 0.0 || unit_to_device(unit, self.dpi).is_none() {
                     return None;
                 }
-                self.state.page_unit = unit;
+                // A file that an image holds keeps the pixel as its page's unit, at the scale
+                // that the record gives.
+                if self.depth == 0 {
+                    self.state.page_unit = unit;
+                }
                 self.state.page_scale = scale;
             }
             _ => return None,
@@ -441,6 +479,9 @@ impl EpPlayer {
             REC_DRAW_ELLIPSE => self.rec_draw_ellipse(rec.flags, rec.data),
             REC_FILL_PATH => self.rec_fill_path(rec.flags, rec.data),
             REC_DRAW_PATH => self.rec_draw_path(rec.flags, rec.data),
+            REC_DRAW_IMAGE_POINTS => self.rec_draw_image_points(rec.flags, rec.data),
+            REC_DRAW_STRING => self.rec_draw_string(rec.flags, rec.data),
+            REC_DRAW_DRIVER_STRING => self.rec_draw_driver_string(rec.flags, rec.data),
             _ => None,
         }
     }
@@ -605,6 +646,109 @@ impl EpPlayer {
         let figs = path_to_figures(&path, transform)?;
         let drawings = self.stroke_with_pen(&figs, &pen, transform)?;
         self.push_clipped(drawings);
+        Some(())
+    }
+
+    /// `DrawImagePoints` (MS-EMFPLUS 2.3.4.9) of a bitmap or an EMF file: its source rectangle in
+    /// pixels lands on the parallelogram of three points, the top-left, top-right and
+    /// bottom-left corners. Fails closed for another image, a source in other units, another
+    /// count of points and an effect, and for an EMF file as [`nested::metafile_drawings`] says.
+    fn rec_draw_image_points(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        if flags & FLAG_EFFECT != 0 {
+            return None;
+        }
+        let image_id = u8::try_from(flags & 0x00FF).ok()?;
+        let image = self.objects.get(&image_id)?.clone();
+        let mut cursor = Cursor::new(data);
+        let _attributes = cursor.u32()?;
+        if cursor.u32()? != UNIT_PIXEL {
+            return None;
+        }
+        let source = cursor.rect_f()?;
+        if cursor.u32()? != 3 {
+            return None;
+        }
+        let transform = self.world_to_page()?;
+        let points = cursor.points(3, flags)?;
+        let [top_left, top_right, bottom_left] = <[Point; 3]>::try_from(points).ok()?;
+        let corners = [top_left, top_right, bottom_left].map(|p| transform.apply(p));
+        let drawings = self.image_drawings(&image, source, corners)?;
+        self.push_clipped(drawings);
+        Some(())
+    }
+
+    /// The drawings of a bitmap or an EMF file whose source rectangle lands on the parallelogram
+    /// of `corners` on the page; `None` for another object.
+    fn image_drawings(
+        &self,
+        image: &EpObject,
+        source: EpRect,
+        corners: [Point; 3],
+    ) -> Option<Vec<Drawing>> {
+        match image {
+            EpObject::Image(bitmap) => image::image_drawings(bitmap, source, corners),
+            EpObject::Metafile(metafile) => {
+                nested::metafile_drawings(metafile, source, corners, self.depth)
+            }
+            _ => None,
+        }
+    }
+
+    /// `DrawString` (MS-EMFPLUS 2.3.4.14) in a plain string format at a point, a layout
+    /// rectangle of no size, in an opaque or clear color. Fails closed for a layout box,
+    /// another format, a color between opaque and clear and a font that the line cannot take.
+    fn rec_draw_string(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let font_id = u8::try_from(flags & 0x00FF).ok()?;
+        let EpObject::Font(font) = self.objects.get(&font_id)?.clone() else {
+            return None;
+        };
+        let mut cursor = Cursor::new(data);
+        let color = self.resolve_brush(flags, cursor.u32()?)?;
+        let format_id = u8::try_from(cursor.u32()?).ok()?;
+        let Some(EpObject::StringFormat(EpStringFormat::Plain)) = self.objects.get(&format_id)
+        else {
+            return None;
+        };
+        let length = usize::try_from(cursor.u32()?).ok()?;
+        let rect = cursor.rect_f()?;
+        if rect.w != 0.0 || rect.h != 0.0 || !(color.is_opaque() || color.is_clear()) {
+            return None;
+        }
+        let text = cursor.utf16(length)?;
+        if text.is_empty() || color.is_clear() {
+            return Some(());
+        }
+        let at = Point {
+            x: rect.x,
+            y: rect.y,
+        };
+        let place = (self.world_to_page()?, self.state.page_unit, self.dpi);
+        let line = string::string_line(&font, text, color, at, place)?;
+        self.push_clipped(vec![Drawing::Text(line)]);
+        Some(())
+    }
+
+    /// `DrawDriverString` (MS-EMFPLUS 2.3.4.6) of characters that the font's character map
+    /// turns into glyphs, each glyph at its own position, in an opaque or clear color. Fails
+    /// closed for glyph indices and the record's other options, for a character of two code
+    /// units, for a color between opaque and clear and for a font that the glyphs cannot take.
+    fn rec_draw_driver_string(&mut self, flags: u16, data: &[u8]) -> Option<()> {
+        let font_id = u8::try_from(flags & 0x00FF).ok()?;
+        let EpObject::Font(font) = self.objects.get(&font_id)?.clone() else {
+            return None;
+        };
+        let mut cursor = Cursor::new(data);
+        let color = self.resolve_brush(flags, cursor.u32()?)?;
+        if cursor.u32()? != DRIVER_CMAP_LOOKUP || !(color.is_opaque() || color.is_clear()) {
+            return None;
+        }
+        let (glyphs, matrix) = string::driver_glyphs(&mut cursor)?;
+        if color.is_clear() {
+            return Some(());
+        }
+        let place = (self.world_to_page()?, self.state.page_unit, self.dpi);
+        let lines = string::driver_lines(&font, &glyphs, (color, matrix), place)?;
+        self.push_clipped(lines.into_iter().map(Drawing::Text).collect());
         Some(())
     }
 

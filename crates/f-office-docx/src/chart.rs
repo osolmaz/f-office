@@ -20,8 +20,8 @@ use crate::params::{
     CHART_DATA_LABEL_INSETS, CHART_EXPONENT_LIMIT, CHART_GAP_WIDTH, CHART_OVERLAP,
     CHART_QUOTIENT_DIGITS, CHART_STYLE_C14_OFFSET, CHART_STYLE_COLUMNS, CHART_STYLE_DARK_TINTS,
     CHART_STYLE_FLAT_ROWS, CHART_STYLE_LINE_TINT, CHART_STYLE_MAX, CHART_STYLE_MINOR_GRID_TINT,
-    CHART_STYLE_SHADE_FLOOR, CHART_STYLED_TITLE_SIZE, CHART_TEXT_SIZE, CHART_TITLE_TEXT_SCALE,
-    MAX_CHART_POINTS,
+    CHART_STYLE_SHADE_FLOOR, CHART_STYLED_TITLE_SIZE, CHART_TEXT_SIZE, CHART_TITLE_KERN,
+    CHART_TITLE_TEXT_SCALE, MAX_CHART_POINTS,
 };
 use crate::props::FontRef;
 use crate::reader::settings::PlotRules;
@@ -161,12 +161,20 @@ pub struct Columns {
     /// The size of the value axis' labels, in half-points: the size that their own text sets,
     /// else the chart text's; [`Self::label_size`] when the value axis is deleted.
     pub value_label_size: i64,
+    /// The size of the chart text ([`ChartText`], `c:txPr` of `c:chartSpace`), in half-points:
+    /// the size that it sets, else 10 pt.
+    pub text_size: i64,
+    /// The font of the chart text: the face that it names, else the theme's body font.
+    pub text_font: FontRef,
     /// The font of the value axis' labels (`a:latin` of their `a:defRPr`), the theme's body font
     /// when they name none (or the category axis' font when the value axis is deleted).
     pub font: FontRef,
     /// The font of the category axis' (or scatter x-axis') labels when it differs from
     /// [`Self::font`], or `None` when both axes share [`Self::font`].
     pub category_font: Option<FontRef>,
+    /// The face of the complex script text of the category axis' labels (`a:cs` of their
+    /// `a:defRPr`, else of the chart text's), or `None` when neither names one.
+    pub(crate) category_complex_font: Option<FontRef>,
     /// Bold and italic emphasis of the category axis' and value axis' labels.
     pub axis_styles: AxisStyles,
     /// The line of the value axis' major gridlines (`c:majorGridlines/c:spPr`), or `None`
@@ -215,6 +223,9 @@ pub struct Columns {
     /// The font of the legend's names (`a:latin` of the legend's `a:defRPr`), the theme's
     /// body font when it names none.
     pub legend_font: FontRef,
+    /// The face of the complex script text of the legend's names (`a:cs` of the legend's
+    /// `a:defRPr`, else of the chart text's), or `None` when neither names one.
+    pub(crate) legend_complex_font: Option<FontRef>,
     /// The fill of the legend's names, as for [`Columns::value_label_fill`].
     pub legend_fill: Option<DrawColor>,
     /// What else the legend's text sets.
@@ -473,11 +484,8 @@ pub enum CategoryOrder {
 /// each on a target that draws it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AxisForms {
-    /// Whether the value axis draws no labels (`c:delete val="1"` or `c:tickLblPos val="none"`
-    /// on `c:valAx`), on a target that draws it (`PlotRules::draws_deleted_axis`): the plot area
-    /// takes the room of its labels. When `c:delete val="1"` is set, its line and tick marks are
-    /// omitted too.
-    pub value_deleted: bool,
+    /// What the value axis shows of its labels ([`ValueLabels`]).
+    pub value_labels: ValueLabels,
     /// Whether the category (or scatter x) axis draws no labels (`c:delete val="1"` or
     /// `c:tickLblPos val="none"`), on a target that draws it (`PlotRules::draws_deleted_axis`):
     /// the plot area takes the room of its labels. When `c:delete val="1"` is set, its line and
@@ -495,6 +503,30 @@ pub struct AxisForms {
     pub category_rotation: CategoryRotation,
     /// Category axis ordering (`Normal` for `minMax`, `Reversed` for `maxMin`).
     pub category_order: CategoryOrder,
+}
+
+/// What a drawn chart's value axis shows of its labels, on a target that draws a value axis
+/// without them (`PlotRules::draws_deleted_axis`): where it draws none, the plot area takes the
+/// room of the labels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ValueLabels {
+    /// The labels stand next to the axis.
+    #[default]
+    Shown,
+    /// The labels are none (`c:tickLblPos val="none"` on `c:valAx`), and the axis keeps its
+    /// line and tick marks.
+    Hidden,
+    /// The axis is deleted (`c:delete val="1"` on `c:valAx`): no labels, no line and no tick
+    /// marks.
+    Deleted,
+}
+
+impl ValueLabels {
+    /// Whether the value axis draws no labels, hidden or deleted.
+    #[must_use]
+    pub const fn absent(self) -> bool {
+        !matches!(self, Self::Shown)
+    }
 }
 
 impl AxisForms {
@@ -616,6 +648,18 @@ pub struct PieExplosion {
     pub slices: Vec<u32>,
 }
 
+/// The leader lines of a pie's data labels (`c:showLeaderLines` on, ECMA-376 Part 1, 21.2.2.189),
+/// which join each label that a manual layout moves to its slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaderLines {
+    /// The look of the lines (`c:leaderLines/c:spPr`, read as a line's), or `None` when the part
+    /// writes no line (`a:ln`) for them, so that they take the target's own look.
+    pub look: Option<ShapeLook>,
+    /// The preset dash of the lines (`a:prstDash`), or `None` for a solid line, a dash of their
+    /// own (`a:custDash`) or a preset that does not read.
+    pub dash: Option<LineDash>,
+}
+
 /// The outline of a pie's slice: the line (`a:ln`) of the shape properties (`c:spPr`) of its
 /// point (`c:dPt`), or of its series' when the point writes none, which a target may stroke
 /// along the slice's edge.
@@ -734,6 +778,8 @@ pub enum ChartGroup {
         labels: PieLabelPlace,
         /// How far the series and each point's slice are pulled out (`c:explosion`).
         explosion: PieExplosion,
+        /// The leader lines of the first series' data labels, or `None` when they show none.
+        leaders: Option<Box<LeaderLines>>,
     },
     /// Clustered, stacked, or 100%-stacked columns or horizontal bars of box shape in 3-D
     /// (`c:bar3DChart` with `c:barDir` `col` or `bar`), seen with right-angle axes, on a target
@@ -2063,8 +2109,8 @@ fn drawn_point_parts(
 }
 
 /// Resolves how `c:showPercent` formats slice shares: `PercentMode::Hidden` when off,
-/// `PercentMode::Integer` when Word uses integer `0%` with largest-remainder rounding (omitted,
-/// source-linked, `"0%"`, or a non-percentage format), `PercentMode::Format(fmt)` for an explicit
+/// `PercentMode::Integer` when Word shows whole percents that it moves toward a sum of 100
+/// (omitted, source-linked, `"0%"`, or a non-percentage format), `PercentMode::Format(fmt)` for an explicit
 /// decimal percentage format such as `"0.0%"`, or `None` when an explicit percentage format is
 /// unsupported by `rules`.
 fn resolved_percent_mode(
@@ -2711,9 +2757,25 @@ pub struct TitleText {
     pub italic: bool,
     /// Its default fill, or `None` when it sets none.
     pub fill: Option<DrawColor>,
+    /// The smallest size at which its characters are kerned, in half-points: the `kern` of the
+    /// first of its places that writes one, else of the chart's text, else 12 pt; 0 kerns no
+    /// size.
+    pub kern: i64,
     /// Per-line styled runs when runs differ in size, bold, italic, font, or fill (`None` when
     /// all runs share the uniform properties above and the title's `size`).
     pub(crate) styled_lines: Option<Vec<TitleParagraph>>,
+    /// What its first place that says so writes of its complex script text.
+    pub(crate) complex: ComplexText,
+}
+
+/// What the text properties of a chart element's text write of its complex script text: the
+/// face that they name for it (`a:cs`) and the language of the run (`lang` of `a:rPr`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ComplexText {
+    /// The face that the properties name for complex script text, or `None`.
+    pub(crate) font: Option<FontRef>,
+    /// The language of the run, or `None` for text without a run, such as a cached text.
+    pub(crate) lang: Option<String>,
 }
 
 /// One paragraph (or newline-split line) of a mixed-format chart or axis title.
@@ -2738,12 +2800,17 @@ pub(crate) struct TitleRun {
     pub(crate) exact_size: Option<Length>,
     /// The run's resolved font.
     pub(crate) font: FontRef,
+    /// What the run writes of its complex script text, its own or else its paragraph's.
+    pub(crate) complex: ComplexText,
     /// Whether the run is bold.
     pub(crate) bold: bool,
     /// Whether the run is italic.
     pub(crate) italic: bool,
     /// The run's fill, or `None` when it sets none.
     pub(crate) fill: Option<DrawColor>,
+    /// The smallest size at which the run's characters are kerned, in half-points; 0 kerns no
+    /// size.
+    pub(crate) kern: i64,
 }
 
 /// A series of a column or line chart (`c:ser`).
@@ -2994,7 +3061,7 @@ pub enum PercentMode {
     /// Percentage is not displayed.
     #[default]
     Hidden,
-    /// Integer `0%` with largest-remainder (Hamilton) rounding so non-blank slices sum to 100%.
+    /// Integer `0%`: whole percents that Word moves toward a sum of 100 in double precision.
     Integer,
     /// Explicit decimal percentage format (such as `0.0%`), rounded independently per slice.
     Format(LabelFormat),
@@ -3484,8 +3551,13 @@ struct ChartText {
     size_hundredths: Option<i64>,
     /// The font, as [`text_font`] reads it.
     font: Option<FontRef>,
+    /// The face of its complex script text, as [`text_complex_font`] reads it.
+    complex_font: Option<FontRef>,
     /// Whether it is bold (`b` of its `a:defRPr`), when it says so.
     bold: Option<bool>,
+    /// The smallest kerned size of its `a:defRPr`, in half-points, as
+    /// [`PartReader::kerned_size`] reads it.
+    kern: Option<i64>,
     /// Whether the part names its chart style in Word's form: `c14:style` in its
     /// `mc:AlternateContent`, whatever the number.
     styled: bool,
@@ -3523,10 +3595,32 @@ impl ChartText {
         (self.title_size(), None)
     }
 
+    /// The smallest kerned size of a title whose places write `own`, in half-points: its own,
+    /// else the chart text's, else [`CHART_TITLE_KERN`] when neither writes one. 0 kerns no
+    /// size.
+    fn title_kern(&self, own: Option<i64>) -> i64 {
+        own.or(self.kern).unwrap_or(CHART_TITLE_KERN)
+    }
+
     /// The font of an element whose own text names `own`.
     fn font(&self, own: Option<FontRef>) -> FontRef {
         own.or_else(|| self.font.clone())
             .unwrap_or(FontRef::MinorLatin)
+    }
+
+    /// The face of the complex script text of an element whose own text names `own`, or `None`
+    /// when neither names one.
+    fn complex_font(&self, own: Option<FontRef>) -> Option<FontRef> {
+        own.or_else(|| self.complex_font.clone())
+    }
+
+    /// What a title whose places are `places` writes of its complex script text: the face and
+    /// the language of the first of its places that names one, the face else the chart text's.
+    fn complex_text(&self, places: &[TitleProps]) -> ComplexText {
+        ComplexText {
+            font: self.complex_font(places.iter().find_map(|place| place.complex_font.clone())),
+            lang: places.iter().find_map(|place| place.lang.clone()),
+        }
     }
 }
 
@@ -3727,9 +3821,14 @@ fn resolve_styled_lines(
                 size,
                 exact_size,
                 font: text.font(run.props.font),
+                complex: ComplexText {
+                    font: text.complex_font(run.props.complex_font),
+                    lang: run.props.lang,
+                },
                 bold: run.props.bold.unwrap_or(default_bold),
                 italic: run.props.italic.unwrap_or(false),
                 fill: run.props.fill,
+                kern: text.title_kern(run.props.kern),
             });
         }
         plain.push(joined);
@@ -3762,8 +3861,15 @@ struct TitleProps {
     italic: Option<bool>,
     /// The font (`a:latin`).
     font: Option<FontRef>,
+    /// The face of complex script text (`a:cs`).
+    complex_font: Option<FontRef>,
+    /// The language of the run (`lang`).
+    lang: Option<String>,
     /// The fill (`a:solidFill`).
     fill: Option<DrawColor>,
+    /// The smallest kerned size (`kern`), in half-points, as [`PartReader::kerned_size`] reads
+    /// it.
+    kern: Option<i64>,
 }
 
 impl TitleProps {
@@ -3788,9 +3894,15 @@ impl TitleProps {
                 .child(props, A, "latin")
                 .and_then(|latin| doc.attribute(latin, None, "typeface"))
                 .map(FontRef::of_typeface),
+            complex_font: doc
+                .child(props, A, "cs")
+                .and_then(|complex| doc.attribute(complex, None, "typeface"))
+                .map(FontRef::of_typeface),
+            lang: doc.attribute(props, None, "lang").map(str::to_owned),
             fill: doc
                 .child(props, A, "solidFill")
                 .and_then(|solid| DrawColor::read(doc, solid, warnings)),
+            kern: reader.kerned_size(props),
         }
     }
 
@@ -3801,7 +3913,10 @@ impl TitleProps {
             bold: self.bold.or(fallback.bold),
             italic: self.italic.or(fallback.italic),
             font: self.font.or_else(|| fallback.font.clone()),
+            complex_font: self.complex_font.or_else(|| fallback.complex_font.clone()),
+            lang: self.lang.or_else(|| fallback.lang.clone()),
             fill: self.fill.or_else(|| fallback.fill.clone()),
+            kern: self.kern.or(fallback.kern),
         }
     }
 }
@@ -3865,7 +3980,9 @@ impl OwnTitle {
                 bold,
                 italic: italic.unwrap_or(false),
                 fill,
+                kern: text.title_kern(places.iter().find_map(|place| place.kern)),
                 styled_lines,
+                complex: text.complex_text(&places),
             }),
             corner,
             overlay,
@@ -3924,7 +4041,9 @@ impl OwnTitle {
                     .find_map(|place| place.italic)
                     .unwrap_or(false),
                 fill: places.iter().find_map(|place| place.fill.clone()),
+                kern: text.title_kern(places.iter().find_map(|place| place.kern)),
                 styled_lines,
+                complex: text.complex_text(&places),
             },
             corner,
             along: TitleAlong::Middle,
@@ -4529,6 +4648,8 @@ struct Axis {
     label_size: Option<i64>,
     /// The font of its labels, as [`text_font`] reads it.
     label_font: Option<FontRef>,
+    /// The face of the complex script text of its labels, as [`text_complex_font`] reads it.
+    label_complex_font: Option<FontRef>,
     /// Bold and italic attributes of its labels (`c:txPr/a:p/a:pPr/a:defRPr`).
     label_emphasis: Emphasis,
     /// The fill of its labels, as [`text_fill`] reads it.
@@ -4971,6 +5092,8 @@ struct Legend {
     label_size: Option<i64>,
     /// The font of its entries, as [`text_font`] reads it.
     font: Option<FontRef>,
+    /// The face of the complex script text of its entries, as [`text_complex_font`] reads it.
+    complex_font: Option<FontRef>,
     /// The fill of its entries, as [`text_fill`] reads it.
     fill: Look<Option<DrawColor>>,
     /// What else its text sets.
@@ -5097,9 +5220,11 @@ impl ChartModel {
                 size: space_size_hundredths.map(|h| h * HALF_POINTS_PER_POINT / PERCENT),
                 size_hundredths: space_size_hundredths.filter(|&h| h > 0),
                 font: text_font(doc, space),
+                complex_font: text_complex_font(doc, space),
                 bold: default_run(doc, space)
                     .and_then(|run| doc.attribute(run, None, "b"))
                     .map(f_office_drawingml::boolean),
+                kern: default_run(doc, space).and_then(|run| reader.kerned_size(run)),
                 styled: style_nodes(doc, space).any(|node| !doc.is(node, C, "style")),
             },
             groups,
@@ -5135,6 +5260,7 @@ fn read_legend_markup(reader: &mut PartReader, legend: NodeId) -> Legend {
             .unwrap_or(LegendPosition::Right),
         label_size: text_size(reader, legend),
         font: text_font(doc, legend),
+        complex_font: text_complex_font(doc, legend),
         fill: text_fill(doc, legend),
         text: LegendText::read(reader, legend),
         layout: doc
@@ -5957,6 +6083,7 @@ impl Axis {
             label_rotation: text_rotation(doc, node),
             label_size: text_size(reader, node),
             label_font: text_font(doc, node),
+            label_complex_font: text_complex_font(doc, node),
             label_emphasis: Emphasis::read(doc, node),
             label_fill: text_fill(doc, node),
             gridlines: doc
@@ -6192,8 +6319,11 @@ impl Part {
                 label_size: axis_text.size,
                 legend_size: legend.size,
                 value_label_size: axis_text.value_size,
+                text_size: axis_text.text_size,
+                text_font: axis_text.text_font,
                 font: axis_text.font,
                 category_font: axis_text.category_font,
+                category_complex_font: axis_text.category_complex_font,
                 axis_styles: axis_text.styles,
                 gridlines: lines.gridlines,
                 minor_gridlines: lines.minor_gridlines,
@@ -6212,6 +6342,7 @@ impl Part {
                 value_label_fill,
                 category_label_fill,
                 legend_font: legend.font,
+                legend_complex_font: legend.complex_font,
                 legend_fill: legend.fill.value,
                 legend_text: legend.text,
                 axis_forms,
@@ -6522,17 +6653,17 @@ fn drawn_title(
 /// on a target that draws them, [`PlotRules::draws_axis_titles`]), each title in a form that
 /// F-Office draws ([`OwnTitle::axis_title`]) is drawn: the value axis' turned upward and the
 /// category axis' upright. Any other title gives [`AxisTitles::Other`], and so does a title of
-/// a value axis that is deleted (`value_deleted`).
+/// a value axis that draws no labels (`no_value_labels`).
 fn axis_titles(
     (category, value): (Option<OwnTitle>, Option<OwnTitle>),
-    (titled_group, swapped, value_deleted): (bool, bool, bool),
+    (titled_group, swapped, no_value_labels): (bool, bool, bool),
     text: &ChartText,
     warnings: &mut Warnings<DrawingMlWarning>,
 ) -> AxisTitles {
     if category.is_none() && value.is_none() {
         return AxisTitles::NONE;
     }
-    if !titled_group || (value_deleted && value.is_some()) {
+    if !titled_group || (no_value_labels && value.is_some()) {
         return AxisTitles::Other;
     }
     let mut drawn = |title: Option<OwnTitle>, turn| match title {
@@ -6603,6 +6734,8 @@ struct DrawnLegend {
     size: i64,
     /// The font of its names.
     font: FontRef,
+    /// The face of the complex script text of its names.
+    complex_font: Option<FontRef>,
     /// The fill of its names.
     fill: Look<Option<DrawColor>>,
     /// What else its text sets.
@@ -7260,6 +7393,7 @@ fn drawn_legend(legend: Option<Legend>, text: &ChartText) -> DrawnLegend {
             place: None,
             size: text.size(None),
             font: text.font(None),
+            complex_font: text.complex_font(None),
             fill: Warned::new(None, Warnings::new()),
             text: LegendText::default(),
             layout: LegendBox::Automatic,
@@ -7271,6 +7405,7 @@ fn drawn_legend(legend: Option<Legend>, text: &ChartText) -> DrawnLegend {
         place: Some(legend.drawn_place()),
         size: text.size(legend.label_size),
         font: text.font(legend.font),
+        complex_font: text.complex_font(legend.complex_font),
         fill: legend.fill,
         text: legend.text,
         layout: legend
@@ -7293,6 +7428,12 @@ struct AxisText {
     font: FontRef,
     /// The font of the category axis' labels when it differs from [`Self::font`].
     category_font: Option<FontRef>,
+    /// The face of the complex script text of the category axis' labels.
+    category_complex_font: Option<FontRef>,
+    /// The size of the chart text, in half-points ([`ChartText::size`]).
+    text_size: i64,
+    /// The font of the chart text ([`ChartText::font`]).
+    text_font: FontRef,
     /// Bold and italic emphasis of the category and value axes' labels.
     styles: AxisStyles,
     /// The forms of the axes.
@@ -7363,8 +7504,9 @@ fn drawn_axes(
         bold: cat_bold,
         italic: cat_italic,
     };
-    // A deleted value axis draws no labels, so that its text sets nothing.
-    let (value_size, font, value_style) = if forms.value_deleted {
+    // A deleted value axis draws no labels, so that its text sets nothing. Labels set to none
+    // keep their text, whose line counts the axis' units.
+    let (value_size, font, value_style) = if forms.value_labels == ValueLabels::Deleted {
         (size, cat_font.clone(), category_style)
     } else {
         let (val_bold, val_italic) = value_axis.label_emphasis.drawn(text.bold);
@@ -7378,6 +7520,7 @@ fn drawn_axes(
         )
     };
     let category_font = (cat_font != font).then_some(cat_font);
+    let category_complex_font = text.complex_font(category_axis.label_complex_font.clone());
     let titled_group = rules.draws_axis_titles()
         && matches!(
             group,
@@ -7392,13 +7535,13 @@ fn drawn_axes(
     let mut warnings = Warnings::new();
     let titles = axis_titles(
         (category_axis.title.take(), value_axis.title.take()),
-        (titled_group, swapped, forms.value_deleted),
+        (titled_group, swapped, forms.value_labels.absent()),
         text,
         &mut warnings,
     );
     let unit_label = drawn_unit_label(
         &mut value_axis,
-        titled_group && !forms.value_deleted,
+        titled_group && !forms.value_labels.absent(),
         text,
         &mut warnings,
     );
@@ -7407,6 +7550,9 @@ fn drawn_axes(
         value_size,
         font,
         category_font,
+        category_complex_font,
+        text_size: text.size(None),
+        text_font: text.font(None),
         styles: AxisStyles {
             category: category_style,
             value: value_style,
@@ -7589,9 +7735,12 @@ fn axis_forms(
 ) -> Result<AxisForms, ChartReason> {
     let allow_hidden = rules.draws_deleted_axis();
     let forms = AxisForms {
-        value_deleted: (value.deleted || value.labels == LabelPosition::None)
-            && !matches!(group, ChartGroup::Scatter { .. })
-            && allow_hidden,
+        value_labels: match (value.deleted, value.labels) {
+            _ if matches!(group, ChartGroup::Scatter { .. }) || !allow_hidden => ValueLabels::Shown,
+            (true, _) => ValueLabels::Deleted,
+            (false, LabelPosition::None) => ValueLabels::Hidden,
+            (false, _) => ValueLabels::Shown,
+        },
         category_hidden: (category.deleted || category.labels == LabelPosition::None)
             && allow_hidden,
         low_labels: !category.deleted
@@ -7622,7 +7771,7 @@ fn axis_forms(
     let category_shown = forms.category_hidden
         || (!category.deleted && (category.labels == LabelPosition::NextTo || forms.low_labels));
     let value_shown =
-        forms.value_deleted || (!value.deleted && value.labels == LabelPosition::NextTo);
+        forms.value_labels.absent() || (!value.deleted && value.labels == LabelPosition::NextTo);
     meets([(category_shown && value_shown, ChartReason::AxisNotShown)])?;
     Ok(forms)
 }
@@ -8230,6 +8379,13 @@ fn text_font(doc: &Document, node: NodeId) -> Option<FontRef> {
         .map(FontRef::of_typeface)
 }
 
+/// The face of the complex script text of a chart element (`a:cs` of its `a:defRPr`).
+fn text_complex_font(doc: &Document, node: NodeId) -> Option<FontRef> {
+    let complex = default_run(doc, node).and_then(|run| doc.child(run, A, "cs"))?;
+    doc.attribute(complex, None, "typeface")
+        .map(FontRef::of_typeface)
+}
+
 /// Reads an optional boolean attribute `name` on a default run properties element `run`.
 fn run_flag(doc: &Document, run: Option<NodeId>, name: &str) -> Option<bool> {
     run.and_then(|r| doc.attribute(r, None, name))
@@ -8515,8 +8671,11 @@ impl Columns {
             label_size: 18,
             legend_size: 18,
             value_label_size: 18,
+            text_size: CHART_TEXT_SIZE,
+            text_font: FontRef::MinorLatin,
             font: FontRef::MinorLatin,
             category_font: None,
+            category_complex_font: None,
             axis_styles: AxisStyles::default(),
             gridlines: None,
             minor_gridlines: None,
@@ -8535,6 +8694,7 @@ impl Columns {
             value_label_fill: None,
             category_label_fill: None,
             legend_font: FontRef::MinorLatin,
+            legend_complex_font: None,
             legend_fill: None,
             legend_text: LegendText::default(),
             other_labels: false,

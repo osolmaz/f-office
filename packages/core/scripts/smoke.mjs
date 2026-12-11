@@ -20,7 +20,7 @@ assert.ok(
   "worker entrypoint must not reference node:fs",
 );
 
-const { init, Renderer, createMemorySource, wasmMemoryBytes } = await import(
+const { init, Renderer, callTool, createMemorySource, toolNeeds, wasmMemoryBytes } = await import(
   path.join(pkgDir, "dist", "node.js")
 );
 
@@ -248,5 +248,114 @@ try {
 } finally {
   woff2Renderer.free();
 }
+
+const toolList = JSON.parse(readFileSync(path.join(pkgDir, "dist", "foffice-mcp.json"), "utf8"));
+assert.ok(
+  toolList.tools.some((tool) => tool.name === "convert"),
+  "expected the tool list of foffice mcp",
+);
+assert.deepEqual(toolNeeds("read", { file: "/Drafts/a.docx" }), {
+  layout: false,
+  reads: ["Drafts/a.docx"],
+  folderReads: [],
+  folderExtensions: [],
+  folders: [],
+});
+assert.deepEqual(toolNeeds("convert", { file: "Drafts", to: "pdf", outdir: "PDF" }), {
+  layout: true,
+  reads: ["Drafts"],
+  folderReads: ["Drafts"],
+  folderExtensions: ["docx", "dotx", "docm"],
+  folders: ["PDF"],
+});
+const made = await callTool("new", { file: "Drafts/blank.docx" });
+assert.equal(made.failed, false, made.text);
+assert.deepEqual(made.written.map((file) => file.path), ["Drafts/blank.docx"]);
+const unlaid = await callTool(
+  "convert",
+  { file: "Drafts/blank.docx", to: "png" },
+  { files: made.written },
+);
+assert.ok(unlaid.text.startsWith("error[no-fonts]: "), unlaid.text);
+const toolRenderer = new Renderer();
+try {
+  toolRenderer.addFont(
+    new Uint8Array(readFileSync(path.join(repoDir, "tests", "fonts", "Carlito-Regular.ttf"))),
+  );
+  const drawn = await toolRenderer.callTool(
+    "convert",
+    { file: "Drafts/blank.docx", to: "png", pages: { first: 1, last: 1 }, dpi: 72 },
+    { files: made.written },
+  );
+  assert.equal(drawn.failed, false, drawn.text);
+  assert.deepEqual(drawn.blocks.map((block) => block.kind), ["image"]);
+
+  // A folder of the host: its Word files at any depth, by their paths under it.
+  const folder = await toolRenderer.callTool(
+    "convert",
+    { file: "Drafts", to: "pdf", outdir: "PDF" },
+    {
+      folders: ["Drafts"],
+      files: [
+        { path: "Drafts/blank.docx", bytes: made.written[0].bytes },
+        { path: "Drafts/Old/blank.docx", bytes: made.written[0].bytes },
+      ],
+    },
+  );
+  assert.equal(folder.failed, false, folder.text);
+  assert.deepEqual(
+    folder.blocks.map((block) => block.path),
+    ["PDF/Old/blank.pdf", "PDF/blank.pdf"],
+  );
+} finally {
+  toolRenderer.free();
+}
+
+// The host sends the requests of report; the engine keeps the form, the replies and the polls.
+const sent = [];
+const reported = await callTool(
+  "report",
+  { file: "Drafts/blank.docx", wait: true, endpoint: "https://checks.example" },
+  { files: made.written },
+  {
+    fetch: async (request) => {
+      sent.push({
+        method: request.method,
+        url: request.url,
+        token: request.headers.get("X-Manage-Token"),
+        type: request.headers.get("Content-Type"),
+        size: (await request.arrayBuffer()).byteLength,
+      });
+      const reply =
+        request.method === "POST"
+          ? { id: "c1", manage_token: "t1", access_mode: "private" }
+          : { reference: { status: "ready" }, runs: [{ status: "ready", overall_ink_similarity: 0.99 }] };
+      return new Response(JSON.stringify(reply), { status: request.method === "POST" ? 201 : 200 });
+    },
+  },
+);
+assert.equal(reported.failed, false, reported.text);
+assert.equal(JSON.parse(reported.text).status, "ready");
+assert.deepEqual(
+  sent.map(({ method, url, token }) => [method, url, token]),
+  [
+    ["POST", "https://checks.example/api/checks", null],
+    ["GET", "https://checks.example/api/checks/c1", "t1"],
+  ],
+);
+assert.ok(sent[0].type.startsWith("multipart/form-data; boundary="), sent[0].type);
+assert.ok(sent[0].size > made.written[0].bytes.length);
+assert.equal(sent[1].size, 0);
+const refused = await callTool(
+  "report",
+  { file: "Drafts/blank.docx" },
+  { files: made.written },
+  {
+    fetch: async () => {
+      throw new Error("this host sends no request to that origin");
+    },
+  },
+);
+assert.ok(refused.text.startsWith("error[network]: POST https://f-office.org/api/checks: "), refused.text);
 
 console.log(`@f-office/core Node smoke test passed (wasmMemoryBytes=${wasmMemoryBytes()}).`);

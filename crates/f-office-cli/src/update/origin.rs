@@ -114,18 +114,16 @@ pub(crate) fn is_dir_writable(dir: &Path) -> bool {
         std::process::id(),
         super::swap::unique_tag()
     ));
-    let opened = std::fs::OpenOptions::new()
+    // The probe file closes at the end of the statement, before it is removed.
+    let writable = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
-        .open(&probe);
-    match opened {
-        Ok(file) => {
-            drop(file);
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+        .open(&probe)
+        .is_ok();
+    if writable {
+        let _ = std::fs::remove_file(&probe);
     }
+    writable
 }
 
 pub(crate) fn classify_path(

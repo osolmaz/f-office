@@ -243,7 +243,8 @@ async fn mcp_redline_review_and_markup_match_cli() {
 
     use crate::Environment;
     use crate::context::{Context, GlobalOptions};
-    use crate::mcp::{DocumentTool, Server, ToolAccess};
+    use crate::mcp::Server;
+    use crate::tools::{DocumentTool, ToolAccess};
 
     let dir = tempfile::tempdir().unwrap();
     let v1 = write_checked_docx(dir.path(), "v1.docx", &paragraph("", "Term is 30 days."));

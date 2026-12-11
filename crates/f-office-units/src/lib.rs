@@ -10,7 +10,7 @@
 use std::iter::Sum;
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
-pub mod binary32;
+pub mod binary;
 mod edges;
 pub mod fixed;
 pub mod measure;

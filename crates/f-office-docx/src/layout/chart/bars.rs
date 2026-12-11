@@ -571,7 +571,7 @@ impl Layout<'_> {
             };
             let (left_title, _) = self.axis_title_rooms(chart)?;
             let half = (frame.right - frame.left - side_legend - left_title).div_toward_zero(2);
-            let inset = if chart.axis_forms.value_deleted {
+            let inset = if chart.axis_forms.value_labels.absent() {
                 CHART_PLOT_RIGHT
             } else {
                 CHART_LINES_LABEL_START + gap
@@ -608,12 +608,12 @@ impl Layout<'_> {
     /// Additional top room for a horizontal bar chart's value labels when `<c:catAx>` reverses
     /// order (`maxMin`), moving the value-label band from the bottom edge to the top edge.
     fn top_value_label_room(&mut self, chart: &Columns) -> Option<Length> {
-        if chart.axis_forms.value_deleted || !chart.axis_forms.is_reversed() {
+        if chart.axis_forms.value_labels.absent() || !chart.axis_forms.is_reversed() {
             return Some(Length::ZERO);
         }
         let lines = self.label_lines(chart)?;
         let sides = self.plot_side_lines(chart, lines)?;
-        Some(self.below_base(chart)? - (lines.legend_room()? + sides.left.untitled_edge()))
+        Some(self.below_base(chart)? - (lines.legend_room()? + sides.untitled_edge()))
     }
 
     /// Trims `plot.left`/`plot.right` so the first and last horizontal value labels stay inside
@@ -626,7 +626,7 @@ impl Layout<'_> {
         labels_at_left: bool,
         mut plot: Edges<Length>,
     ) -> Option<Edges<Length>> {
-        if chart.axis_forms.value_deleted {
+        if chart.axis_forms.value_labels.absent() {
             return Some(plot);
         }
         let format = chart.value_format.as_ref()?;
@@ -649,7 +649,7 @@ impl Layout<'_> {
         (widest, labels_at_left): (Length, bool),
         frame: Edges<Length>,
     ) -> Option<(Edges<Length>, Edges<Length>)> {
-        let deleted = chart.axis_forms.value_deleted;
+        let deleted = chart.axis_forms.value_labels.absent();
         let multi_extra = if labels_at_left {
             let lines = self.label_lines(chart)?;
             bar_multilevel_left_extra(chart, lines)?
@@ -659,7 +659,10 @@ impl Layout<'_> {
         let mut twin = self.label_plot(
             chart,
             (labels_at_left.then_some(widest + multi_extra), None),
-            !deleted && !chart.axis_forms.is_reversed(),
+            (
+                !deleted && !chart.axis_forms.is_reversed(),
+                super::BelowLines::Drawn,
+            ),
             frame,
         )?;
         twin.top += self.top_value_label_room(chart)?;
@@ -712,7 +715,7 @@ impl Layout<'_> {
             return false;
         };
         // A deleted value axis draws no labels.
-        let values = if chart.axis_forms.value_deleted {
+        let values = if chart.axis_forms.value_labels.absent() {
             Some(Vec::new())
         } else {
             chart.value_format.as_ref().and_then(|format| {

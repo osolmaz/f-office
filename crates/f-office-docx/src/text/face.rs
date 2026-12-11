@@ -442,6 +442,23 @@ impl Face {
         self.scale(i64::from(self.metrics.script_top) + i64::from(self.metrics.descent))
     }
 
+    /// The face's taller line at its size: the taller of its `hhea` line with its line gap and
+    /// its win line ([`FaceMetrics::line_top`](crate::FaceMetrics::line_top) and its descent),
+    /// without the room that a font made for East Asian text gets above and below its text.
+    #[must_use]
+    pub(crate) fn taller_line(&self) -> Length {
+        self.scale(i64::from(self.metrics.line_top) + i64::from(self.metrics.descent))
+    }
+
+    /// The top of the face's taller line at its size: its taller line ([`Self::taller_line`])
+    /// less its win descent, which is `usWinAscent` and the part of the `hhea` line with its
+    /// line gap that is taller than the win line, for a font that does not set
+    /// `USE_TYPO_METRICS`.
+    #[must_use]
+    pub(crate) fn line_top(&self) -> Length {
+        self.scale(i64::from(self.metrics.line_top))
+    }
+
     /// The top of the face without a line gap at its size
     /// ([`FaceMetrics::script_top`](crate::FaceMetrics::script_top)), `usWinAscent` for a
     /// font that does not set `USE_TYPO_METRICS`.
@@ -666,6 +683,7 @@ impl Glyph {
             grid_pitch: Length::ZERO,
             counted: Length::ZERO,
             fit_difference: Length::ZERO,
+            fit_face: None,
             written: None,
             part: false,
             label: false,
@@ -889,6 +907,17 @@ pub struct Glyph {
     ///
     /// quirk: `MissingComplexOthers::LatinFallback` (src/quirks.rs)
     pub fit_difference: Length,
+    /// The face that the line's fit measures the glyph's line with, beside the faces that draw
+    /// the line: for an other character of a missing complex script font that keeps the
+    /// letters' face, the face of the missing font's Latin text; on the glyph after a direction
+    /// mark (U+200E, U+200F), which draws nothing, or before it at the end of its run, the face
+    /// that the mark's run gives the mark as a character, the face of the missing font's Latin
+    /// text where the run's other characters keep the letters' face; else `None`. A line whose
+    /// fit faces make it taller than its own faces adds the room by which they do below its
+    /// paragraph, without moving a line of it (its fit room).
+    ///
+    /// quirk: `MissingComplexOthers::LatinFallback` (src/quirks.rs)
+    pub fit_face: Option<FaceIndex>,
     /// The width in whole thousandths of an em that the target's PDF writer writes for the
     /// glyph, where the writer does not round its placed advance: the target's rule of written
     /// widths from the glyph's advance in font units where it differs from that rounding of

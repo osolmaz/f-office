@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use f_office_opc::{
-    CONTENT_TYPES_NAMESPACE, CONTENT_TYPES_PART, Package, PartChange, RELATIONSHIPS_NAMESPACE,
-    Relationship, relationships_part, write_package,
+    CONTENT_TYPES_PART, ContentTypes, Package, PartChange, RELATIONSHIPS_NAMESPACE, Relationship,
+    relationships_part, write_package,
 };
 use f_office_xml::{Document as XmlDoc, empty_element, qualified};
 
@@ -61,7 +61,10 @@ pub(super) fn relationships(
 ) -> Result<Option<Vec<u8>>, EditError> {
     let named: Vec<Vec<Named>> = ops
         .iter()
-        .map(|op| xml_payload(op).map_or_default(|xml| named_relationships(xml, namespaces)))
+        .map(|op| {
+            xml_payload(op)
+                .map_or_default(|xml| named_relationships(xml, namespaces, &limits.package.xml))
+        })
         .collect();
     if named.iter().all(Vec::is_empty) {
         return Ok(None);
@@ -71,7 +74,7 @@ pub(super) fn relationships(
         .relationships(packages.revised_main)
         .map_err(package_error)?
         .relationships;
-    let mut import = Import::new(packages);
+    let mut import = Import::new(packages)?;
     let mut new_ids = HashMap::new();
     for one in named.iter().flatten() {
         if new_ids.contains_key(&one.id) {
@@ -130,9 +133,13 @@ fn xml_payload(op: &Operation) -> Option<&str> {
 }
 
 /// The attributes of the XML fragment `xml` that name a relationship; none when the fragment
-/// does not read with the declarations `namespaces`.
-fn named_relationships(xml: &str, namespaces: &[(String, String)]) -> Vec<Named> {
-    fragment_attributes(xml, namespaces)
+/// does not read with the declarations `namespaces` within `limits`.
+fn named_relationships(
+    xml: &str,
+    namespaces: &[(String, String)],
+    limits: &f_office_xml::Limits,
+) -> Vec<Named> {
+    fragment_attributes(xml, namespaces, limits)
         .into_iter()
         .filter(|attribute| {
             (attribute.namespace.as_deref()).is_some_and(|ns| RELATIONSHIP_ATTRIBUTES.contains(&ns))
@@ -251,16 +258,26 @@ impl Change {
 }
 
 impl<'a> Import<'a> {
-    pub(super) fn new(packages: &'a Packages<'a>) -> Self {
-        let original_types = ContentTypes::of(packages.original);
+    /// The import into the original package of `packages`, which reads the content types of
+    /// both packages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EditError`] when the content types part of either package does not read
+    /// within the package's limits.
+    pub(super) fn new(packages: &'a Packages<'a>) -> Result<Self, EditError> {
+        let types = |package: &Package| {
+            (package.content_types())
+                .map(Option::unwrap_or_default)
+                .map_err(package_error)
+        };
+        let original_types = types(packages.original)?;
+        let revised_types = types(packages.revised)?;
         let taken = (packages.original.part_names())
             .map(str::to_ascii_lowercase)
-            .chain(
-                (original_types.overrides.keys())
-                    .map(|name| name.trim_start_matches('/').to_owned()),
-            )
+            .chain(original_types.overridden().map(str::to_owned))
             .collect();
-        Self {
+        Ok(Self {
             packages,
             relations: BTreeMap::new(),
             copied: HashMap::new(),
@@ -269,8 +286,8 @@ impl<'a> Import<'a> {
             defaults: Vec::new(),
             overrides: Vec::new(),
             original_types,
-            revised_types: ContentTypes::of(packages.revised),
-        }
+            revised_types,
+        })
     }
 
     /// Whether the import adds no relationship to the original package.
@@ -428,15 +445,21 @@ impl<'a> Import<'a> {
     /// the default of its extension when the original package has that default, or when the
     /// revised package gives it by a default that the original lacks; else by an override.
     fn give_type(&mut self, name: &str, new_name: &str) {
-        let Some((content_type, by_default)) = self.revised_types.of_part(name) else {
+        let revised = &self.revised_types;
+        let by_override = (revised.of_override(name)).map(|content_type| (content_type, false));
+        let Some((content_type, by_default)) = by_override.or_else(|| {
+            let content_type = revised.of_extension(&extension(name)?)?;
+            Some((content_type, true))
+        }) else {
             return;
         };
+        let content_type = content_type.to_owned();
         let extension = extension(new_name);
         let held = extension.as_ref().and_then(|extension| {
-            (self.original_types.defaults.get(extension)).or_else(|| {
+            (self.original_types.of_extension(extension)).or_else(|| {
                 (self.defaults.iter())
                     .find(|(added, _)| added == extension)
-                    .map(|(_, content_type)| content_type)
+                    .map(|(_, content_type)| content_type.as_str())
             })
         });
         match (held, extension) {
@@ -506,55 +529,6 @@ impl<'a> Import<'a> {
             changes.push(Change::Add(part.name, part.data));
         }
         Ok(changes)
-    }
-}
-
-/// The content types of a package: the defaults by extension and the overrides by part name
-/// with its leading `/`, both in lower case.
-#[derive(Default)]
-struct ContentTypes {
-    defaults: HashMap<String, String>,
-    overrides: HashMap<String, String>,
-}
-
-impl ContentTypes {
-    fn of(package: &Package) -> Self {
-        let mut types = Self::default();
-        let Some(bytes) = package.part(CONTENT_TYPES_PART) else {
-            return types;
-        };
-        let Ok(doc) = XmlDoc::parse(bytes, &f_office_xml::Limits::default()) else {
-            return types;
-        };
-        let Ok(root) = doc.root() else {
-            return types;
-        };
-        for node in doc.child_elements(root) {
-            let Some(content_type) = doc.attribute(node, None, "ContentType") else {
-                continue;
-            };
-            if doc.is(node, CONTENT_TYPES_NAMESPACE, "Default")
-                && let Some(extension) = doc.attribute(node, None, "Extension")
-            {
-                (types.defaults).insert(extension.to_ascii_lowercase(), content_type.to_owned());
-            } else if doc.is(node, CONTENT_TYPES_NAMESPACE, "Override")
-                && let Some(name) = doc.attribute(node, None, "PartName")
-            {
-                (types.overrides).insert(name.to_ascii_lowercase(), content_type.to_owned());
-            }
-        }
-        types
-    }
-
-    /// The content type of the part `name`, and whether it comes from the default of its
-    /// extension.
-    fn of_part(&self, name: &str) -> Option<(String, bool)> {
-        let by_name = format!("/{}", name.to_ascii_lowercase());
-        if let Some(content_type) = self.overrides.get(&by_name) {
-            return Some((content_type.clone(), false));
-        }
-        let content_type = self.defaults.get(&extension(name)?)?;
-        Some((content_type.clone(), true))
     }
 }
 

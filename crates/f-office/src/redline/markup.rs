@@ -148,15 +148,14 @@ pub(super) fn placed_attributes(doc: &XmlDoc, node: NodeId) -> Vec<PlacedAttribu
 }
 
 /// The attributes of the elements of the XML fragment `xml`, read with the declarations
-/// `namespaces` in scope, each value's place counted from the start of `xml`; none when the
-/// fragment does not read.
+/// `namespaces` in scope within `limits`, each value's place counted from the start of `xml`;
+/// none when the fragment does not read.
 pub(super) fn fragment_attributes(
     xml: &str,
     namespaces: &[(String, String)],
+    limits: &f_office_xml::Limits,
 ) -> Vec<PlacedAttribute> {
-    let Ok(fragment) =
-        XmlDoc::parse_fragment(xml.as_bytes(), namespaces, &f_office_xml::Limits::default())
-    else {
+    let Ok(fragment) = XmlDoc::parse_fragment(xml.as_bytes(), namespaces, limits) else {
         return Vec::new();
     };
     (fragment.nodes().iter())

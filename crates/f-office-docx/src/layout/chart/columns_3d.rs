@@ -134,7 +134,7 @@ impl Layout<'_> {
         else {
             return false;
         };
-        let values = if chart.axis_forms.value_deleted {
+        let values = if chart.axis_forms.value_labels.absent() {
             Some(Vec::new())
         } else {
             chart.value_format.as_ref().and_then(|format| {

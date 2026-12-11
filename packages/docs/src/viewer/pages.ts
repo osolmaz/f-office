@@ -39,6 +39,11 @@ function makePreview(canvas: HTMLCanvasElement): HTMLCanvasElement | null {
  * area clips, so that a stretch never changes what the scroll area can scroll to. A screen
  * reader skips the boxes and reads the reading layer instead. The print sheets hold the pages
  * for the browser's own Print.
+ *
+ * While the document is empty, the layer also shows the element's slot `empty-document` over
+ * the first page, such as a hint that says what to do with a new document. The slot's box is
+ * the page's box, and its CSS variable `--f-office-pt` is one point of the page at the zoom,
+ * so that its content scales with the page.
  */
 export class PageLayer {
   /** The sheets of the browser's own Print. */
@@ -46,6 +51,8 @@ export class PageLayer {
   readonly #area: HTMLElement;
   readonly #layer = document.createElement("div");
   readonly #marks = document.createElement("div");
+  readonly #empty = emptySlot();
+  #isEmpty = false;
   readonly #pages = new Map<number, HTMLElement>();
   readonly #drawings = new Map<number, HTMLCanvasElement>();
   readonly #previews = new Map<number, HTMLCanvasElement>();
@@ -55,8 +62,16 @@ export class PageLayer {
     this.#area = area;
     this.#layer.className = "layer";
     this.#marks.className = "marks";
-    this.#layer.append(this.#marks);
+    this.#layer.append(this.#marks, this.#empty);
     area.append(this.#layer);
+  }
+
+  /** Shows the slot `empty-document` over the first page from the next frame while `empty`. */
+  setEmpty(empty: boolean): void {
+    this.#isEmpty = empty;
+    if (!empty) {
+      this.#empty.hidden = true;
+    }
   }
 
   /** The pages that have a box now. */
@@ -87,7 +102,18 @@ export class PageLayer {
         box.replaceChildren(visual);
       }
     }
+    this.#placeEmpty(frame);
     this.#mark(frame);
+  }
+
+  #placeEmpty(frame: Frame): void {
+    const first = frame.pages.find((page) => page.index === 0);
+    this.#empty.hidden = !this.#isEmpty || first === undefined;
+    if (this.#empty.hidden || first === undefined) {
+      return;
+    }
+    place(this.#empty, first);
+    this.#empty.style.setProperty("--f-office-pt", px((96 / 72) * frame.zoom));
   }
 
   /** Places the marks of the frame's selection, matches, and custom highlights when they changed. */
@@ -138,7 +164,11 @@ export class PageLayer {
         context.drawImage(bitmap, 0, 0);
         bitmap.close();
       } else if (pixels) {
-        const image = new ImageData(new Uint8ClampedArray(pixels), width, height);
+        const image = new ImageData(
+          new Uint8ClampedArray(pixels),
+          width,
+          height,
+        );
         context.putImageData(image, 0, 0);
       }
     } else {
@@ -162,7 +192,9 @@ export class PageLayer {
     this.sheets.clear(pageCount);
     this.#marks.replaceChildren();
     this.#marked = "";
-    this.#layer.replaceChildren(this.#marks);
+    this.#isEmpty = false;
+    this.#empty.hidden = true;
+    this.#layer.replaceChildren(this.#marks, this.#empty);
     this.#pages.clear();
     this.#drawings.clear();
     this.#previews.clear();
@@ -202,6 +234,17 @@ export class PageLayer {
     }
     return box;
   }
+}
+
+/** The box of the slot `empty-document`, hidden until the layer places it. */
+function emptySlot(): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "empty-document";
+  box.hidden = true;
+  const slot = document.createElement("slot");
+  slot.name = "empty-document";
+  box.append(slot);
+  return box;
 }
 
 /** A mark of the class `kind` over the box `rect`. */

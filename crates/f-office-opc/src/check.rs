@@ -3,14 +3,10 @@
 //! element. It reads the content types part and every relationships part, and of the parts that
 //! the relationships name only whether the package holds them and their content types.
 
-use std::collections::{BTreeMap, HashSet, btree_map};
+use std::collections::HashSet;
 
-use f_office_xml::Document;
-
-use crate::{
-    CONTENT_TYPES_NAMESPACE, CONTENT_TYPES_PART, Error, Package, Relationship, RelationshipsPart,
-    XmlLimits, key,
-};
+use crate::content_types::{ContentTypeEntry, ContentTypes, Repeat};
+use crate::{CONTENT_TYPES_PART, Error, Package, Relationship, RelationshipsPart, key};
 
 /// The name of the package's relationships part, which names the main document.
 const PACKAGE_RELATIONSHIPS: &str = "_rels/.rels";
@@ -221,7 +217,7 @@ impl Package {
     /// Returns an error when a part that the check reads does not decompress or breaks a limit.
     pub fn check(&self) -> Result<Vec<PackageFinding>, Error> {
         let mut findings = Vec::new();
-        let types = self.content_types(&mut findings)?;
+        let types = self.checked_content_types(&mut findings)?;
         if let Some(types) = &types {
             self.check_content_types(types, &mut findings);
         }
@@ -238,7 +234,7 @@ impl Package {
 
     /// The content types of the package, with a finding when it has no content types part or
     /// the part does not read: none then.
-    fn content_types(
+    fn checked_content_types(
         &self,
         findings: &mut Vec<PackageFinding>,
     ) -> Result<Option<ContentTypes>, Error> {
@@ -256,7 +252,7 @@ impl Package {
             ));
             return Ok(None);
         };
-        match ContentTypes::read(&bytes, &self.limits.xml) {
+        match crate::content_types::read(&bytes, &self.limits.xml) {
             Ok((types, repeats)) => {
                 findings.extend(repeats.into_iter().map(|repeat| repeat.finding(name)));
                 Ok(Some(types))
@@ -422,32 +418,6 @@ fn relationship_path(index: usize, count: usize) -> String {
     }
 }
 
-/// The content types of a package: those of the `Default` elements by extension, in lower
-/// case, and those of the `Override` elements by the key of their part.
-#[derive(Debug, Default)]
-struct ContentTypes {
-    /// The content type of each extension.
-    defaults: BTreeMap<String, String>,
-    /// The content type of each part.
-    overrides: BTreeMap<String, String>,
-}
-
-/// One element of the content types part.
-enum ContentTypeEntry {
-    /// A `Default`: an extension in lower case and its content type.
-    Default(String, String),
-    /// An `Override`: the key of a part and its content type.
-    Override(String, String),
-}
-
-/// An entry of the content types part whose extension or part an earlier entry has.
-struct Repeat {
-    /// The path of the entry's element, such as `Types/Default[4]`.
-    path: String,
-    /// The entry: its extension or the key of its part.
-    entry: ContentTypeEntry,
-}
-
 impl Repeat {
     /// The finding of the repeat in the content types part `part`.
     fn finding(self, part: &str) -> PackageFinding {
@@ -468,79 +438,6 @@ impl Repeat {
             message,
         )
     }
-}
-
-impl ContentTypes {
-    /// The content types of the content types part `bytes`, parsed within `limits`, and each
-    /// entry whose extension or part an earlier entry has. Of two such entries, the first
-    /// counts.
-    fn read(bytes: &[u8], limits: &XmlLimits) -> Result<(Self, Vec<Repeat>), f_office_xml::Error> {
-        let doc = Document::parse(bytes, limits)?;
-        let root = doc.root()?;
-        let mut types = Self::default();
-        let mut repeats = Vec::new();
-        let (mut defaults, mut overrides) = (0_usize, 0_usize);
-        for id in doc.child_elements(root) {
-            let (element, number) = if doc.is(id, CONTENT_TYPES_NAMESPACE, "Default") {
-                ("Default", &mut defaults)
-            } else if doc.is(id, CONTENT_TYPES_NAMESPACE, "Override") {
-                ("Override", &mut overrides)
-            } else {
-                continue;
-            };
-            *number = number.saturating_add(1);
-            let Some(entry) = entry(&doc, id) else {
-                continue;
-            };
-            let (map, name, content_type) = match &entry {
-                ContentTypeEntry::Default(name, kind) => (&mut types.defaults, name, kind),
-                ContentTypeEntry::Override(name, kind) => (&mut types.overrides, name, kind),
-            };
-            match map.entry(name.clone()) {
-                btree_map::Entry::Vacant(vacant) => {
-                    vacant.insert(content_type.clone());
-                }
-                btree_map::Entry::Occupied(_) => repeats.push(Repeat {
-                    path: format!("Types/{element}[{number}]"),
-                    entry,
-                }),
-            }
-        }
-        Ok((types, repeats))
-    }
-
-    /// The content type of the part `name`: its override, else the default of its extension.
-    fn of(&self, name: &str) -> Option<&str> {
-        (self.overrides.get(&key(name)))
-            .or_else(|| self.defaults.get(&extension(name)))
-            .map(String::as_str)
-    }
-}
-
-/// The entry of the element `id` of a content types part, if it is a `Default` or an
-/// `Override` with its attributes.
-fn entry(doc: &Document, id: f_office_xml::NodeId) -> Option<ContentTypeEntry> {
-    let content_type = doc.attribute(id, None, "ContentType")?.to_owned();
-    if doc.is(id, CONTENT_TYPES_NAMESPACE, "Default") {
-        let extension = doc.attribute(id, None, "Extension")?;
-        return Some(ContentTypeEntry::Default(
-            extension.to_ascii_lowercase(),
-            content_type,
-        ));
-    }
-    if doc.is(id, CONTENT_TYPES_NAMESPACE, "Override") {
-        let part = doc.attribute(id, None, "PartName")?;
-        return Some(ContentTypeEntry::Override(key(part), content_type));
-    }
-    None
-}
-
-/// The extension of the part `name` in lower case, after the last `.` of its last segment:
-/// `rels` for `_rels/.rels`.
-fn extension(name: &str) -> String {
-    let file = name.rsplit('/').next().unwrap_or(name);
-    file.rsplit_once('.')
-        .map_or_else(String::new, |(_, extension)| extension.to_ascii_lowercase())
 }
 
 /// The last segment of the relationship type that a part of `content_type` takes, when the

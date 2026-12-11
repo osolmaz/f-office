@@ -71,8 +71,25 @@ defineFOfficeDocsElement();
 
 `<f-office-docs>` opens as soon as Page 1 is laid out and continues streaming remaining pages in the background:
 
-- `open`: fires when Page 1 is ready (`detail: { pageCount, zoomSteps, headings, complete }`).
-- `pageschange`: fires as more pages arrive (`detail: { pageCount, headings, complete }`).
+- `open`: fires when Page 1 is ready (`detail: { pageCount, zoomSteps, headings, complete, empty }`).
+- `pageschange`: fires as more pages arrive (`detail: { pageCount, headings, complete, empty }`).
+
+`empty` is `true` once the layout is complete and no page draws anything, as in a new document
+with one empty paragraph.
+
+### A hint over an empty document
+
+While the open document is empty, the element shows its child with `slot="empty-document"` over
+the first page, and hides it as soon as the document has content. The hint is not part of the
+document: it never reaches the file, its text or its PDF. Its box is the first page, with a
+padding of one inch and grey 11-point text by default, and the CSS variable `--f-office-pt` is
+one point of the page at the current zoom, so that a style can scale with the page:
+
+```html
+<f-office-docs src="/new.docx">
+  <p slot="empty-document">This is a new document. Your agent writes in it.</p>
+</f-office-docs>
+```
 - `progress`: fires across `engine`, `scan`, `fonts`, `layout`, and `render` stages (`detail: OpenProgress` with `stage`, `loaded`, `total`, `fraction`, `pagesReady`, and `complete`).
 - `fidelitychange`: fires when layout finishes with a typed `FidelityReport` (`exact` | `approximate` | `degraded`, per-font match status, missing-glyph groups, and render omissions) or `null` when closed (also readable via `el.fidelity` / `docs.fidelity`).
 

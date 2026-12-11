@@ -11,6 +11,12 @@
 //! [`Renderer::fonts_needed`] says which fonts a DOCX file asks for before it opens, so that a
 //! caller fetches only those. For a viewer, a [`Document`] also gives the sizes of its pages in
 //! points, the text runs of a page and the outline of its headings.
+//!
+//! The base tools of `foffice` run here too, on a host without a file system: `toolNeeds` says
+//! what a call needs, `callTool` runs one without fonts, as a server does, and
+//! `Renderer.callTool` runs one with the renderer's fonts and hyphenation patterns, as a page
+//! does ([`Renderer::tool_layout`]). A call gives the host the HTTP requests that it needs, such
+//! as the upload of `report`, and the host gives it their responses.
 
 mod bindings;
 mod content;
@@ -20,6 +26,7 @@ mod review;
 mod search;
 mod session;
 mod source;
+mod tool_bindings;
 
 pub use crate::bindings::{
     JsDocument, JsEditResult, JsFontNeed, JsOutlineEntry, JsRenderer, JsSearchMatch, JsTextRun,
@@ -32,6 +39,10 @@ pub use crate::review::{EditedDocx, comments_json, parse_markup_mode, revisions_
 pub use crate::search::{PageRect, SearchMatch, SearchOptions, SearchRange};
 pub use crate::session::{
     Drawing, Session, SessionError, down, fidelity_json, frame_json, handled_json,
+};
+pub use crate::tool_bindings::{
+    JsHttpRequest, JsToolBlock, JsToolCall, JsToolFile, JsToolFiles, JsToolNeeds, JsToolResult,
+    call_tool, tool_needs,
 };
 /// Random-access byte source trait for opening DOCX archives without copying them into memory.
 pub use f_office::RandomAccessRead;

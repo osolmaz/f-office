@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use f_office_drawingml::color::SchemeColors;
 use f_office_drawingml::theme::ShapeTheme;
 use f_office_fonts::FamilyName;
 use f_office_units::Length;
@@ -780,14 +781,18 @@ pub struct Theme {
 
 impl Theme {
     /// The theme of a document without a theme part, on a target whose default template has
-    /// the minor (body) Latin font `minor` and the major (heading) Latin font `major`.
+    /// the minor (body) Latin font `minor`, the major (heading) Latin font `major` and the color
+    /// scheme `colors`.
     #[must_use]
-    pub fn of_template(minor: &'static str, major: &'static str) -> Self {
+    pub fn of_template(minor: &'static str, major: &'static str, colors: SchemeColors) -> Self {
+        let mut shapes = ShapeTheme::default();
+        shapes.colors = colors;
         Self {
             template: MinorMajor {
                 minor: Some(minor),
                 major: Some(major),
             },
+            shapes,
             ..Self::default()
         }
     }
@@ -993,6 +998,9 @@ pub struct FontTable {
     latin_scripts: HashMap<FamilyName, EntryScript>,
     /// The code pages of each entry's font signature (`w:csb0`), for the entries that have one.
     signatures: HashMap<FamilyName, i64>,
+    /// The Unicode ranges 32 to 63 of each entry's font signature (`w:usb1`), for the entries
+    /// that have them.
+    ranges: HashMap<FamilyName, i64>,
     /// Embedded font parts declared in `word/fontTable.xml`, in document order.
     embedded: Vec<EmbeddedFontRef>,
 }
@@ -1039,6 +1047,24 @@ impl FontClass {
             _ => None,
         }
     }
+}
+
+/// The East Asian set of a font table entry, with what names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EntrySet {
+    /// The set.
+    pub(crate) set: EastAsianCharset,
+    /// What names it.
+    pub(crate) source: SetSource,
+}
+
+/// What names the East Asian set of a font table entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetSource {
+    /// The entry's character set (`w:charset`), or a code page of its font signature (`w:csb0`).
+    CodePage,
+    /// The Unicode range of Bopomofo of its font signature (`w:usb1`), which names Big5.
+    BopomofoRange,
 }
 
 /// An East Asian character set that a font table entry names in `w:charset` (ECMA-376
@@ -1251,18 +1277,7 @@ impl FontTable {
             if let Some(set) = charset.and_then(EntryCharset::of) {
                 table.charsets.insert(name.clone(), set);
             }
-            let code_pages = doc
-                .child(node, W, "sig")
-                .and_then(|sig| doc.attribute(sig, Some(W), "csb0"));
-            if let Some(script) = EntryScript::of(charset, code_pages) {
-                table.scripts.insert(name.clone(), script);
-            }
-            if let Some(script) = EntryScript::of_latin(charset, code_pages) {
-                table.latin_scripts.insert(name.clone(), script);
-            }
-            if let Some(pages) = code_pages.and_then(numbers::hex) {
-                table.signatures.insert(name.clone(), pages);
-            }
+            table.record_signature(doc, node, &name, charset);
             let class = doc
                 .child(node, W, "family")
                 .and_then(|family| doc.attribute(family, Some(W), "val"))
@@ -1280,6 +1295,34 @@ impl FontTable {
             read_embedded_refs(doc, node, &mut table.embedded);
         }
         table
+    }
+
+    /// Records what an entry's character set and font signature (`w:sig`) say of its scripts,
+    /// its code pages (`w:csb0`) and its Unicode ranges 32 to 63 (`w:usb1`).
+    fn record_signature(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        name: &FamilyName,
+        charset: Option<&str>,
+    ) {
+        let signature = doc.child(node, W, "sig");
+        let code_pages = signature.and_then(|sig| doc.attribute(sig, Some(W), "csb0"));
+        if let Some(script) = EntryScript::of(charset, code_pages) {
+            self.scripts.insert(name.clone(), script);
+        }
+        if let Some(script) = EntryScript::of_latin(charset, code_pages) {
+            self.latin_scripts.insert(name.clone(), script);
+        }
+        if let Some(pages) = code_pages.and_then(numbers::hex) {
+            self.signatures.insert(name.clone(), pages);
+        }
+        if let Some(ranges) = signature
+            .and_then(|sig| doc.attribute(sig, Some(W), "usb1"))
+            .and_then(numbers::hex)
+        {
+            self.ranges.insert(name.clone(), ranges);
+        }
     }
 
     /// Embedded font face references declared in `word/fontTable.xml`.
@@ -1413,6 +1456,39 @@ impl FontTable {
     /// (`w:csb0`) have the bit `bit` set; `None` for an entry without a signature.
     fn signature_names(&self, name: &FamilyName, bit: u32) -> Option<bool> {
         self.signatures.get(name).map(|pages| pages >> bit & 1 == 1)
+    }
+
+    /// The East Asian set that the font signature of the font table's entry for a font names:
+    /// the first of the code pages of Shift JIS, Wansung, Big5 and GB 2312 that its `w:csb0`
+    /// names, in that order, or else Big5 where its `w:usb1` names the Unicode range of
+    /// Bopomofo. Johab and the other ranges name none.
+    #[must_use]
+    pub(crate) fn signature_set(&self, name: &FamilyName) -> Option<EntrySet> {
+        use crate::params::{
+            BIG5_CODE_PAGE_BIT, BOPOMOFO_RANGE_BIT, GB2312_CODE_PAGE_BIT, SHIFT_JIS_CODE_PAGE_BIT,
+            WANSUNG_CODE_PAGE_BIT,
+        };
+        [
+            (SHIFT_JIS_CODE_PAGE_BIT, EastAsianCharset::ShiftJis),
+            (WANSUNG_CODE_PAGE_BIT, EastAsianCharset::Hangul),
+            (BIG5_CODE_PAGE_BIT, EastAsianCharset::Big5),
+            (GB2312_CODE_PAGE_BIT, EastAsianCharset::Gb2312),
+        ]
+        .into_iter()
+        .find(|&(bit, _)| self.names_code_page(name, bit))
+        .map(|(_, set)| EntrySet {
+            set,
+            source: SetSource::CodePage,
+        })
+        .or_else(|| {
+            self.ranges
+                .get(name)
+                .is_some_and(|ranges| ranges >> BOPOMOFO_RANGE_BIT & 1 == 1)
+                .then_some(EntrySet {
+                    set: EastAsianCharset::Big5,
+                    source: SetSource::BopomofoRange,
+                })
+        })
     }
 
     /// What the font table's entry for a font says of its font class.
@@ -2147,10 +2223,12 @@ mod tests {
     use crate::numbering::Format;
     use crate::params;
     use crate::props::{Alignment, EastAsianScript, FontRef, LineSpacing, ParaProps};
-    use crate::quirks::TemplateFonts;
+    use crate::quirks::TemplateTheme;
     use crate::reader::PartReader;
     use crate::table::{Region, VerticalAlign};
+    use f_office_drawingml::color::SchemeSlot;
     use f_office_fonts::FamilyName;
+    use f_office_paint::Rgb;
     use f_office_units::Length;
     use f_office_xml::{Document, Limits};
 
@@ -2328,19 +2406,47 @@ mod tests {
         assert_eq!(para.after, Length::from_twips(params::DEFAULT_SPACE_AFTER));
     }
 
+    /// The theme of a document without a theme part on a target whose template has `theme`.
+    fn of_template(theme: TemplateTheme) -> Theme {
+        Theme::of_template(theme.minor(), theme.major(), theme.colors())
+    }
+
+    /// The hyperlink color of `theme`'s color scheme.
+    fn hyperlink(theme: &Theme) -> Option<Rgb> {
+        theme.shapes.colors.get(SchemeSlot::Hyperlink)
+    }
+
     #[test]
-    fn gives_theme_references_the_template_fonts_without_a_theme_part() {
-        let aptos = Theme::of_template(TemplateFonts::Aptos.minor(), TemplateFonts::Aptos.major());
-        assert_eq!(aptos.family(&FontRef::MinorLatin), Some("Aptos"));
-        assert_eq!(aptos.family(&FontRef::MajorLatin), Some("Aptos Display"));
-        assert_eq!(aptos.latin.minor, None);
-        let calibri = Theme::of_template(
-            TemplateFonts::Calibri.minor(),
-            TemplateFonts::Calibri.major(),
-        );
-        assert_eq!(calibri.family(&FontRef::MinorLatin), Some("Calibri"));
-        assert_eq!(calibri.family(&FontRef::MajorLatin), Some("Calibri Light"));
+    fn gives_a_document_without_a_theme_part_the_office_2023_theme() {
+        let theme = of_template(TemplateTheme::Office2023);
+        assert_eq!(theme.family(&FontRef::MinorLatin), Some("Aptos"));
+        assert_eq!(theme.family(&FontRef::MajorLatin), Some("Aptos Display"));
+        assert_eq!(theme.latin.minor, None);
+        let color = Rgb {
+            r: 0x46,
+            g: 0x78,
+            b: 0x86,
+        };
+        assert_eq!(hyperlink(&theme), Some(color));
+    }
+
+    #[test]
+    fn gives_a_document_without_a_theme_part_the_office_2013_theme() {
+        let theme = of_template(TemplateTheme::Office2013);
+        assert_eq!(theme.family(&FontRef::MinorLatin), Some("Calibri"));
+        assert_eq!(theme.family(&FontRef::MajorLatin), Some("Calibri Light"));
+        let color = Rgb {
+            r: 0x05,
+            g: 0x63,
+            b: 0xC1,
+        };
+        assert_eq!(hyperlink(&theme), Some(color));
+    }
+
+    #[test]
+    fn gives_a_theme_without_a_template_no_fonts_and_no_colors() {
         assert_eq!(Theme::default().family(&FontRef::MinorLatin), None);
+        assert_eq!(hyperlink(&Theme::default()), None);
     }
 
     #[test]

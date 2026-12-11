@@ -8,8 +8,8 @@ use super::Device;
 use crate::props::LineSpacing;
 use crate::quirks::{
     AtLeastSpaceAfter, CellSpaceAfter, DroppedSpaceBox, ExactBaseline, ExactBoxLength,
-    ExactFifthHalves, ExactSpacedBottom, LineHeightUnit, LowMultipleBaseline, MultipleBaseline,
-    SpaceBeforeAscent, TwipLengthUnit,
+    ExactFifthHalves, ExactSpacedBottom, GridPitchUnit, LineHeightUnit, LowMultipleBaseline,
+    MultipleBaseline, SpaceBeforeAscent, TwipLengthUnit,
 };
 
 /// Where the baseline of a line below single spacing goes, from a dot of its box
@@ -147,7 +147,7 @@ impl Device {
     /// holds as space after), that the box of a line of the spacing `rule` holds, when that space
     /// follows the line (`spaced`) and no taller object or document grid sizes the line: all of
     /// it at automatic spacing at or above single spacing under
-    /// `MultipleBaseline::DescentAboveExtra`, and at at-least spacing under
+    /// `MultipleBaseline::DescentAboveExtra` or `DescentAboveExtraOneDot`, and at at-least spacing under
     /// `AtLeastSpaceAfter::Held`, whether the minimum sets the line's height or, at most the
     /// single line, leaves the line the box of single spacing; none otherwise. A line in a table
     /// cell (`in_cell`) holds it only under `CellSpaceAfter::Held`.
@@ -162,8 +162,12 @@ impl Device {
         // quirk: CellSpaceAfter::Held (src/quirks.rs)
         let spaced = spaced && (!in_cell || self.quirks.cell_space_after == CellSpaceAfter::Held);
         // quirk: MultipleBaseline::DescentAboveExtra (src/quirks.rs)
+        // quirk: MultipleBaseline::DescentAboveExtraOneDot (src/quirks.rs)
         let auto = matches!(rule, LineSpacing::Auto(n) if n >= LINE)
-            && self.quirks.multiple_baseline == MultipleBaseline::DescentAboveExtra;
+            && matches!(
+                self.quirks.multiple_baseline,
+                MultipleBaseline::DescentAboveExtra | MultipleBaseline::DescentAboveExtraOneDot
+            );
         // quirk: AtLeastSpaceAfter::Held (src/quirks.rs)
         let at_least = matches!(rule, LineSpacing::AtLeast(_))
             && self.quirks.at_least_space_after == AtLeastSpaceAfter::Held;
@@ -188,6 +192,27 @@ impl Device {
                 twips_per_point,
             )
         })
+    }
+
+    /// The length of a line of `steps` whole steps of a line grid's pitch of `pitch` whole twips
+    /// in whole parts of `params::HEIGHT_PARTS_PER_POINT` of a point, as the device enters it
+    /// down the page: the line's whole height as any length of whole twips
+    /// ([`Self::twip_parts`]) under `GridPitchUnit::AsTwips`, and the pitch in whole parts
+    /// rounded down, once for each step, under `GridPitchUnit::RoundedDown4096ths`. `None` where
+    /// the device adds the half-EMUs.
+    #[must_use]
+    pub fn grid_line_parts(self, pitch: i64, steps: i64) -> Option<i64> {
+        match self.quirks.grid_pitch_unit {
+            GridPitchUnit::AsTwips => self.twip_parts(pitch * steps),
+            // quirk: GridPitchUnit::RoundedDown4096ths (src/quirks.rs)
+            GridPitchUnit::RoundedDown4096ths => {
+                let twips_per_point = Length::UNITS_PER_POINT / Length::UNITS_PER_TWIP;
+                self.in_twip_parts(pitch).map(|pitch| {
+                    (pitch * crate::params::HEIGHT_PARTS_PER_POINT).div_euclid(twips_per_point)
+                        * steps
+                })
+            }
+        }
     }
 
     /// The value `value` of a length of whole twips, or of a place that such lengths reach,
@@ -245,7 +270,27 @@ impl Device {
         match self.quirks.multiple_baseline {
             MultipleBaseline::RoundedAscent => None,
             // quirk: MultipleBaseline::DescentAboveExtra (src/quirks.rs)
-            MultipleBaseline::DescentAboveExtra => Some(above()),
+            // quirk: MultipleBaseline::DescentAboveExtraOneDot (src/quirks.rs)
+            MultipleBaseline::DescentAboveExtra | MultipleBaseline::DescentAboveExtraOneDot => {
+                Some(above())
+            }
+        }
+    }
+
+    /// The offset of the baseline below the rounded top of a line whose descent the device puts
+    /// above the extra spacing, from its `ascent` part and its `descent` part: the larger of the
+    /// two, and under `MultipleBaseline::DescentAboveExtraOneDot` at most one dot below the
+    /// ascent part.
+    #[must_use]
+    pub fn held_baseline(self, ascent: Length, descent: Length) -> Length {
+        match self.quirks.multiple_baseline {
+            MultipleBaseline::RoundedAscent | MultipleBaseline::DescentAboveExtra => {
+                ascent.max(descent)
+            }
+            // quirk: MultipleBaseline::DescentAboveExtraOneDot (src/quirks.rs)
+            MultipleBaseline::DescentAboveExtraOneDot => {
+                ascent.max(descent.min(ascent + self.dots(1)))
+            }
         }
     }
 }

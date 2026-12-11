@@ -242,6 +242,49 @@ fn adds_pictures_with_their_parts_and_one_content_type() {
     assert_eq!(types.matches(r#"Extension="png""#).count(), 1, "{types}");
 }
 
+/// The content types of the test files with the `Default` elements `defaults` before their
+/// own.
+fn types_with(defaults: &str) -> String {
+    super::CONTENT_TYPES.replacen("<Default ", &format!("{defaults}<Default "), 1)
+}
+
+#[test]
+fn reads_the_first_of_two_defaults_of_the_extension_of_a_picture() {
+    let first_png = types_with(concat!(
+        r#"<Default Extension="png" ContentType="image/png"/>"#,
+        r#"<Default Extension="png" ContentType="image/other"/>"#,
+    ));
+    let (bytes, _) = File::with_types(&p("one"), &first_png, |builder| builder)
+        .edited_file(&[inline("p1", (2, 1), (None, None))]);
+    let types = part_text(&bytes, "[Content_Types].xml");
+    assert!(!types.contains("/word/media/image1.png"), "{types}");
+    let other_first = types_with(concat!(
+        r#"<Default Extension="png" ContentType="image/other"/>"#,
+        r#"<Default Extension="png" ContentType="image/png"/>"#,
+    ));
+    let (bytes, _) = File::with_types(&p("one"), &other_first, |builder| builder)
+        .edited_file(&[inline("p1", (2, 1), (None, None))]);
+    let types = part_text(&bytes, "[Content_Types].xml");
+    assert!(
+        types.contains(r#"<Override PartName="/word/media/image1.png" ContentType="image/png"/>"#),
+        "{types}"
+    );
+}
+
+#[test]
+fn refuses_a_picture_when_the_content_types_part_does_not_read() {
+    let file = File::with_types(&p("one"), "<Types", |builder| builder);
+    let (_, fault) = file.fault(&[inline("p1", (2, 1), (None, None))]);
+    let PatchFault::Part { part, why } = fault else {
+        panic!("{fault:?}");
+    };
+    assert_eq!(part, "[Content_Types].xml");
+    assert!(
+        why.starts_with("bad content types part: malformed XML"),
+        "{why}"
+    );
+}
+
 #[test]
 fn adds_a_picture_inside_a_paragraph_at_its_start_or_its_end() {
     let file = File::new(&p("text"));

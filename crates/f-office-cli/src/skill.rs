@@ -13,6 +13,7 @@ use crate::failure::{ErrorKind, Failure};
 use crate::files::{self, Written};
 use crate::output::{Format, Out, escaped};
 use crate::paths::Folders;
+use crate::store::LocalFiles;
 
 /// The skill's name: the first field of its front matter, and its folder in a folder of skills.
 const NAME: &str = "foffice";
@@ -108,7 +109,8 @@ fn write_skill(outdir: &Path, bytes: Vec<u8>, overwrite: bool) -> Result<PathBuf
         path: folder.join(FILE),
         bytes,
     };
-    files::write_all(std::slice::from_ref(&file), &folder, overwrite)?;
+    let local = LocalFiles::new(&[])?;
+    files::write_all(&local, std::slice::from_ref(&file), &folder, overwrite)?;
     Ok(file.path)
 }
 

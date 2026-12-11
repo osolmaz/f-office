@@ -12,9 +12,10 @@ use f_office_paint::{Glyph, GlyphRun, Item, Rgb, Turn};
 use f_office_units::{Edges, Length};
 
 use super::labels::ChartText;
+use super::order;
 use super::wrap::{
-    Overwide, SpacedWrap, WrapOutcome, WrapRules, WrappedLines, trailing_space_shift,
-    truncate_with_ellipsis, wrap_spaced_paragraphs, wrap_text,
+    Overwide, SpacedWrap, WrapOutcome, WrapRules, WrappedLines, cut_with_ellipsis,
+    trailing_space_shift, truncate_with_ellipsis, wrap_spaced_paragraphs, wrap_text,
 };
 use super::{LabelLines, category_props, layout_edges};
 use crate::chart::{CategoryLevels, CategoryRotation, ChartGroup, Columns, PlotPlace};
@@ -32,6 +33,9 @@ pub(super) struct CategoryLayout {
     pub(super) widest_upright: Length,
     /// Per-category leftward centering shift for upright labels ending in trailing ASCII spaces.
     pub(super) upright_shifts: Vec<Length>,
+    /// Per-category text of a label turned 45 degrees that Word cuts short, its kept start and
+    /// `'\u{2026}'`, or `None` for a label drawn whole; empty when no label is cut.
+    pub(super) turned_cuts: Vec<Option<String>>,
 }
 
 impl CategoryLayout {
@@ -229,10 +233,13 @@ impl Layout<'_> {
     /// The form and skip interval of the category labels of `chart` below a plot area `span` wide
     /// in `frame` ([`Self::category_form`] in the category width, the span over the number of
     /// categories). `None` for horizontal bars and scatter charts, whose labels below are
-    /// values, for a chart without cached category names, and for turned labels whose room
-    /// below the plot area ([`Layout::below_base`], [`CategoryForm::room`] and
-    /// [`Layout::legend_bottom`]) is more than [`CHART_TURNED_LABEL_CUT_SHARE`] of the frame's
-    /// height, which Word cuts short.
+    /// values, for a chart without cached category names, and for labels turned 90 degrees that
+    /// do not fit ([`Self::fit_vertical_layout`]). Below an automatic plot area, labels turned 45
+    /// degrees whose turned line box (the label's width and its win line together over the
+    /// square root of two) is taller than half of [`Layout::diagonal_label_height`] are cut short
+    /// to the width whose box is that tall ([`Self::cut_diagonal_labels`]). Beside a manual plot
+    /// area, where that limit is not known, labels turned 45 degrees whose room below the plot
+    /// area is more than [`CHART_TURNED_LABEL_CUT_SHARE`] of the frame's height give `None`.
     pub(super) fn below_form(
         &mut self,
         chart: &Columns,
@@ -281,12 +288,70 @@ impl Layout<'_> {
                 (frame, anchor),
             );
         }
+        self.fit_diagonal_layout(chart, layout, lines, frame)
+    }
+
+    /// The labels turned 45 degrees of `layout` below `chart`'s plot area in `frame`. Below an
+    /// automatic plot area, they are cut short ([`Self::cut_diagonal_labels`]) to the width whose
+    /// turned line box is half of [`Layout::diagonal_label_height`]. Beside a manual plot area,
+    /// where that limit is not known, they stay whole while their room below the plot area is at
+    /// most [`CHART_TURNED_LABEL_CUT_SHARE`] of the frame's height, and give `None` beyond it.
+    fn fit_diagonal_layout(
+        &mut self,
+        chart: &Columns,
+        layout: CategoryLayout,
+        lines: LabelLines,
+        frame: Edges<Length>,
+    ) -> Option<CategoryLayout> {
+        if matches!(chart.plot_place, PlotPlace::Automatic) {
+            let half = self.diagonal_label_height(chart, frame)?.div_toward_zero(2);
+            let limit = square_diagonal(half)? - lines.line;
+            return self.cut_diagonal_labels(chart, layout, limit);
+        }
         let room = self.below_base(chart)?
             + layout.room(lines)?
             + self.legend_bottom(chart, lines, frame)?;
         let (part, whole) = CHART_TURNED_LABEL_CUT_SHARE;
         let limit = (frame.bottom - frame.top).checked_mul(part)?;
         (room.checked_mul(whole)? <= limit).then_some(layout)
+    }
+
+    /// The labels turned 45 degrees of `layout` cut short to the width `limit`: each drawn label
+    /// wider than `limit` keeps the longest start whose width with `'\u{2026}'` is at most
+    /// `limit` ([`cut_with_ellipsis`]). The form keeps the width of each kept start without the
+    /// ellipsis, which places the label and takes its room, and the layout the text with it.
+    fn cut_diagonal_labels(
+        &mut self,
+        chart: &Columns,
+        mut layout: CategoryLayout,
+        limit: Length,
+    ) -> Option<CategoryLayout> {
+        let CategoryForm::Diagonal(widths) = &mut layout.form else {
+            return Some(layout);
+        };
+        if widths.iter().all(|width| *width <= limit) {
+            return Some(layout);
+        }
+        let props = category_props(chart, chart.label_size);
+        let names = chart.category_names.as_ref()?;
+        let mut cuts = vec![None; widths.len()];
+        for ((width, cut), name) in widths.iter_mut().zip(&mut cuts).zip(names) {
+            if *width <= limit {
+                continue;
+            }
+            let text = cut_with_ellipsis(name, limit, |text| {
+                self.chart_text(&props, text).map(|shaped| shaped.width())
+            })?;
+            let kept = text.strip_suffix('\u{2026}').unwrap_or(&text);
+            *width = if kept.is_empty() {
+                Length::ZERO
+            } else {
+                self.chart_text(&props, kept)?.width()
+            };
+            *cut = Some(text);
+        }
+        layout.turned_cuts = cuts;
+        Some(layout)
     }
 
     /// Keeps single-line vertical category labels when they fit their vertical cap, or wraps them
@@ -380,7 +445,7 @@ impl Layout<'_> {
         frame: Edges<Length>,
     ) -> Option<Length> {
         let sides = self.plot_side_lines(chart, lines)?;
-        let mut plot_top = frame.top + self.title_room(chart, sides.left, frame)?;
+        let mut plot_top = frame.top + self.title_room(chart, sides, frame)?;
         if !chart.legend_overlay && chart.legend == Some(crate::chart::LegendPlace::Top) {
             let legend = self.legend_lines(chart)?;
             plot_top += self.horizontal_legend_room(chart, legend, frame)?;
@@ -488,6 +553,7 @@ impl Layout<'_> {
             skip,
             widest_upright: Length::ZERO,
             upright_shifts: Vec::new(),
+            turned_cuts: Vec::new(),
         })
     }
 
@@ -550,6 +616,7 @@ impl Layout<'_> {
             skip,
             widest_upright,
             upright_shifts: shifts,
+            turned_cuts: Vec::new(),
         }))
     }
 
@@ -581,6 +648,7 @@ impl Layout<'_> {
             skip,
             widest_upright: Length::ZERO,
             upright_shifts: Vec::new(),
+            turned_cuts: Vec::new(),
         })
     }
 
@@ -662,6 +730,11 @@ impl Layout<'_> {
                 .copied()
                 .unwrap_or(Length::ZERO);
             let place = (middle - shift, anchor, lines);
+            let name = layout
+                .turned_cuts
+                .get(idx)
+                .and_then(Option::as_deref)
+                .unwrap_or(name);
             items.extend(self.category_items(chart, (&layout.form, index, name), color, place)?);
         }
         self.paint_outer_category_levels(
@@ -872,8 +945,9 @@ impl Layout<'_> {
                 let baseline = bottom + lines.category_baseline()?;
                 self.upright_category(chart, rows, color, (middle, baseline, lines))
             }
-            CategoryForm::Diagonal(_) => {
-                self.turned_category(chart, name, color, (middle, bottom, lines))
+            CategoryForm::Diagonal(widths) => {
+                let width = *widths.get(usize::try_from(index).ok()?)?;
+                self.turned_category(chart, (name, width), color, (middle, bottom, lines))
             }
             CategoryForm::Vertical(_) => {
                 self.vertical_category(chart, name, color, (middle, bottom, lines))
@@ -883,6 +957,46 @@ impl Layout<'_> {
                 self.vertical_category_stack(chart, rows, color, (middle, bottom, lines))
             }
         }
+    }
+
+    /// The lines of the row of category labels below the plot area: `lines`, the lines of the
+    /// category axis' face, with a line as tall as the largest top and the largest descent of
+    /// the labels. A label of Arabic or Hebrew letters gives the top and the descent of the
+    /// faces that draw it ([`ChartText::heights`]), and every other label those of `lines`. The
+    /// top of `lines`, from which the gaps around the row come, stays. Without such a label the
+    /// row has the lines of the face.
+    pub(super) fn category_row(
+        &mut self,
+        chart: &Columns,
+        lines: LabelLines,
+    ) -> Option<LabelLines> {
+        let Some(names) = chart.category_names.as_ref() else {
+            return Some(lines);
+        };
+        let texts: Vec<&str> = names
+            .iter()
+            .flat_map(|name| name.split('\n'))
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        if !texts.iter().any(|text| order::holds_right_to_left(text)) {
+            return Some(lines);
+        }
+        let props = category_props(chart, chart.label_size);
+        let mut row: Option<(Length, Length)> = None;
+        for text in texts {
+            let (top, descent) = match self.chart_text(&props, text).and_then(|t| t.heights) {
+                Some(heights) => (heights.top, heights.descent),
+                None => (lines.top, lines.line - lines.top),
+            };
+            row = Some(row.map_or((top, descent), |(most_top, most_descent)| {
+                (most_top.max(top), most_descent.max(descent))
+            }));
+        }
+        let (top, descent) = row?;
+        Some(LabelLines {
+            line: top + descent,
+            ..lines
+        })
     }
 
     /// The lines `rows` of an upright category label in `color`, each centered by its width at
@@ -898,22 +1012,25 @@ impl Layout<'_> {
         let mut items = Vec::with_capacity(rows.len());
         for (row, text) in (0_i64..).zip(rows) {
             let down = baseline + lines.line.checked_mul(row)?;
-            items.extend(self.chart_label(chart, text, color, |width| {
-                Some((middle - width.div_toward_zero(2), down))
-            })?);
+            items.extend(
+                self.category_label(chart, (text, lines.top), color, |width| {
+                    Some((middle - width.div_toward_zero(2), down))
+                })?,
+            );
         }
         Some(items)
     }
 
     /// The category label `name` turned 45 degrees counterclockwise, in `color`: its line box,
-    /// its width at the label size by a win line of `lines`, turns about the middle of its end,
-    /// which lies on the category's `middle` across, and the box's top corner lies where an
+    /// `width` wide at the label size by a win line of `lines`, turns about the middle of its
+    /// end, which lies on the category's `middle` across, and the box's top corner lies where an
     /// upright label's line box starts, [`LabelLines::category_baseline`] less the top below
-    /// the plot area's `bottom`.
+    /// the plot area's `bottom`. `width` is the text's own width, or for a label cut short the
+    /// width of its kept start, whose `'\u{2026}'` then reaches past the end.
     fn turned_category(
         &mut self,
         chart: &Columns,
-        name: &str,
+        (name, width): (&str, Length),
         color: Rgb,
         (middle, bottom, lines): (Length, Length, LabelLines),
     ) -> Option<Vec<Item>> {
@@ -922,7 +1039,7 @@ impl Layout<'_> {
         let end_middle = bottom + lines.category_baseline()? - lines.top + diagonal(half)?;
         // From the end's middle down the glyphs to the baseline, then back along the text.
         let to_baseline = diagonal(lines.top - half)?;
-        let along = diagonal(shaped.width())?;
+        let along = diagonal(width)?;
         let start = (
             middle + to_baseline - along,
             end_middle + to_baseline + along,
@@ -1092,6 +1209,18 @@ fn diagonal_part() -> Option<i32> {
         side
     };
     i32::try_from(nearest).ok()
+}
+
+/// The diagonal of the square whose side is `side`: `side` times the square root of two, toward
+/// zero.
+fn square_diagonal(side: Length) -> Option<Length> {
+    let units = i128::from(side.units());
+    let diagonal = i64::try_from(units.checked_mul(units)?.checked_mul(2)?.isqrt()).ok()?;
+    Some(Length::from_units(if units < 0 {
+        -diagonal
+    } else {
+        diagonal
+    }))
 }
 
 /// `units` over the square root of two, toward zero.

@@ -11,10 +11,11 @@ use f_office_units::{Length, div_round, div_round_i128};
 
 use super::Layout;
 
+mod fills;
 mod formats;
 mod round;
 mod words;
-use super::decisions::MarkupFit;
+use super::decisions::{BracketBar, MarkupFit};
 use crate::body::{Block, Content, ParagraphId, Run, RunRecord};
 use crate::comments::Comments;
 use crate::grid::{DOT, Device};
@@ -29,9 +30,6 @@ use crate::params::{
 
 /// The style whose size balloon text has.
 const BALLOON_STYLE: &str = "BalloonText";
-/// The family of a comment's label and of a deleted cell's, where the document has no balloon
-/// text style.
-const COMMENT_LABEL_FONT: &str = "Times New Roman";
 /// The color of the markup area.
 const GRAY: Rgb = rgb(crate::params::MARKUP_GRAY);
 
@@ -62,6 +60,11 @@ pub(super) struct CommentMarkup<'a> {
     /// The lines of the changes of formatting, the first line of each in the last layout of
     /// its paragraph.
     format_anchors: Vec<formats::FormatAnchor>,
+    /// The runs that comments' ranges hold, of each body paragraph that has some.
+    ranges: HashMap<ParagraphId, fills::RangeRuns>,
+    /// The fills of the comments' ranges on the body's lines, in the order of the lines, the
+    /// last place that the body gave each one.
+    fills: Vec<fills::LineFill>,
 }
 
 /// What the comments' record holds at a mark ([`super::columns::RowMark`]), which a rewind
@@ -73,6 +76,7 @@ pub(super) struct MarkupMark {
     anchors: Vec<Anchor>,
     cells: Vec<CellAnchor>,
     format_anchors: Vec<formats::FormatAnchor>,
+    fills: Vec<fills::LineFill>,
 }
 
 /// Owned, lifetime-free comment markup state preserved across incremental layout steps.
@@ -84,6 +88,8 @@ pub(super) struct CommentMarkupState {
     cells: Vec<CellAnchor>,
     formats: HashMap<ParagraphId, Rc<[formats::FormatBalloon]>>,
     format_anchors: Vec<formats::FormatAnchor>,
+    ranges: HashMap<ParagraphId, fills::RangeRuns>,
+    fills: Vec<fills::LineFill>,
 }
 
 impl<'a> CommentMarkup<'a> {
@@ -96,6 +102,8 @@ impl<'a> CommentMarkup<'a> {
             cells: self.cells,
             formats: self.formats,
             format_anchors: self.format_anchors,
+            ranges: self.ranges,
+            fills: self.fills,
         }
     }
 
@@ -109,11 +117,18 @@ impl<'a> CommentMarkup<'a> {
             cells: state.cells,
             formats: state.formats,
             format_anchors: state.format_anchors,
+            ranges: state.ranges,
+            fills: state.fills,
         }
     }
 }
 
 impl CommentMarkup<'_> {
+    /// Whether the paragraph `paragraph` holds a part of a comment's range.
+    pub(super) fn holds_ranges(&self, paragraph: ParagraphId) -> bool {
+        self.ranges.contains_key(&paragraph)
+    }
+
     /// Notes what the record holds now.
     pub(super) fn mark(&self) -> MarkupMark {
         MarkupMark {
@@ -121,6 +136,7 @@ impl CommentMarkup<'_> {
             anchors: self.anchors.clone(),
             cells: self.cells.clone(),
             format_anchors: self.format_anchors.clone(),
+            fills: self.fills.clone(),
         }
     }
 
@@ -134,30 +150,41 @@ impl CommentMarkup<'_> {
         self.anchors.clone_from(&mark.anchors);
         self.cells.clone_from(&mark.cells);
         self.format_anchors.clone_from(&mark.format_anchors);
+        self.fills.clone_from(&mark.fills);
     }
 }
 
 /// Where a balloon's connector meets the text: the top and the bottom of the line of its anchor
-/// on the page, and the place on the line of what the balloon is for, or none for what has no
-/// place on the line, such as a change of a paragraph's properties.
+/// on the page, the level of its connector there, and the place on the line of what the
+/// balloon is for, or none for what has no place on the line, such as a change of a paragraph's
+/// properties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AnchorLine {
     /// The top of the line, from the top of the page.
     pub(super) top: Length,
     /// The bottom of the line's box, from the top of the page.
     pub(super) bottom: Length,
+    /// The bottom of the line's fill of a comment's range (**Comment fill**), from the top of
+    /// the page, where a connector meets an anchor with a place on the line.
+    pub(super) level: Length,
     /// The place of the anchor across the page.
     pub(super) at: Option<Length>,
 }
 
-/// The places of a body line that its balloons' anchors take: its top and its bottom on the
-/// page, and the left and right edges of its pieces in visual order, with the piece at each
-/// visual place.
+/// The places of a body line that its balloons' anchors and its comments' fills take: its top
+/// and its bottom on the page, the top and the bottom of its fills, and the left and right
+/// edges of its pieces in visual order, with the piece at each visual place.
 pub(super) struct LineEdges<'l> {
     /// The top of the line, from the top of the page.
     pub(super) top: Length,
     /// The bottom of the line's box, from the top of the page.
     pub(super) bottom: Length,
+    /// The top and the bottom of the line's fills of comments' ranges, and whether they reach
+    /// over the spaces at the line's end.
+    pub(super) fill: ((Length, Length), bool),
+    /// The bar of the brackets of comments' ranges on the line, where its paragraph holds a
+    /// part of a comment's range.
+    pub(super) bracket: Option<BracketBar>,
     /// The left and right edges of the pieces, in visual order.
     pub(super) edges: &'l [(Length, Length)],
     /// The piece at each visual place, or empty when the orders are the same.
@@ -165,16 +192,20 @@ pub(super) struct LineEdges<'l> {
 }
 
 impl<'l> LineEdges<'l> {
-    /// The line from `top` down by `height`, of the pieces with the `edges` in visual order
-    /// and the `order` of the places.
+    /// The line from `top` down by `height`, whose comments' fills reach as `fill` says and
+    /// whose brackets' bar is `bracket`, of the pieces with the `edges` in visual order and the
+    /// `order` of the places.
     pub(super) fn new(
         (top, height): (Length, Length),
+        (fill, bracket): (((Length, Length), bool), Option<BracketBar>),
         edges: &'l [(Length, Length)],
         order: &'l [usize],
     ) -> Self {
         Self {
             top,
             bottom: top + height,
+            fill,
+            bracket,
             edges,
             order,
         }
@@ -185,18 +216,25 @@ impl<'l> LineEdges<'l> {
         AnchorLine {
             top: self.top,
             bottom: self.bottom,
+            level: self.fill.0.1,
             at,
         }
     }
 
-    /// The left edge of the piece `own` of the line, by its place in the line's own order.
-    fn left(&self, own: usize) -> Option<Length> {
+    /// The left and right edges of the piece `own` of the line, by its place in the line's own
+    /// order.
+    fn piece(&self, own: usize) -> Option<(Length, Length)> {
         let visual = if self.order.is_empty() {
             own
         } else {
             self.order.iter().position(|&piece| piece == own)?
         };
-        self.edges.get(visual).map(|&(left, _)| left)
+        self.edges.get(visual).copied()
+    }
+
+    /// The left edge of the piece `own` of the line, by its place in the line's own order.
+    fn left(&self, own: usize) -> Option<Length> {
+        self.piece(own).map(|(left, _)| left)
     }
 
     /// The right end of the line's pieces.
@@ -214,7 +252,7 @@ struct CellAnchor {
     color: Rgb,
     /// The page, from 0.
     page: usize,
-    /// The cell's first line, which has no place of the anchor on it.
+    /// The cell's first line, with the left edge of its text as the anchor's place.
     line: AnchorLine,
 }
 
@@ -240,6 +278,8 @@ impl<'a> CommentMarkup<'a> {
             cells: Vec::new(),
             formats: HashMap::new(),
             format_anchors: Vec::new(),
+            ranges: HashMap::new(),
+            fills: Vec::new(),
         }
     }
 
@@ -434,65 +474,15 @@ fn bounded(units: i128) -> Length {
     Length::from_units(i64::try_from(units).unwrap_or(if units < 0 { i64::MIN } else { i64::MAX }))
 }
 
-/// Paints pale comment anchor highlights and range-edge brackets behind body text runs on pages
-/// that hold commented ranges in [`crate::MarkupMode::AllMarkup`].
-pub(crate) fn paint_comment_highlights(
-    list: f_office_paint::DisplayList,
-    comments: &[crate::comments::CommentInfo],
-    authors: &crate::authors::AuthorPalette,
-) -> f_office_paint::DisplayList {
-    let mut by_page: HashMap<usize, Vec<Item>> = HashMap::new();
-    let bracket = Length::from_units(DOT);
-    for comment in comments {
-        let colors = authors.markup(&comment.author);
-        let (fill_color, line) = (rgb(colors.fill), rgb(colors.line));
-        for (idx, page_box) in comment.boxes.iter().enumerate() {
-            let entry = by_page.entry(page_box.page).or_default();
-            entry.push(fill(
-                (page_box.x, page_box.y, page_box.width, page_box.height),
-                fill_color,
-            ));
-            if idx == 0 {
-                entry.push(fill(
-                    (page_box.x, page_box.y, bracket, page_box.height),
-                    line,
-                ));
-            }
-            if idx + 1 == comment.boxes.len() {
-                entry.push(fill(
-                    (
-                        page_box.x + page_box.width - bracket,
-                        page_box.y,
-                        bracket,
-                        page_box.height,
-                    ),
-                    line,
-                ));
-            }
-        }
-    }
-    if by_page.is_empty() {
-        return list;
-    }
-    let pages = list
-        .into_pages()
-        .into_iter()
-        .enumerate()
-        .map(|(idx, page)| {
-            let Some(highlights) = by_page.remove(&idx) else {
-                return page;
-            };
-            page.map_items(|mut items| {
-                let pos = items
-                    .iter()
-                    .position(|item| matches!(item, Item::Glyphs(_)))
-                    .unwrap_or(items.len());
-                items.splice(pos..pos, highlights);
-                items
-            })
-        })
-        .collect();
-    f_office_paint::DisplayList::new(pages)
+/// The items of a page's body with the fills `fills` of the comments' ranges before its first
+/// glyphs, so that the text and the drawings after it stand in front of them.
+fn with_fills(mut body: Vec<Item>, fills: Vec<Item>) -> Vec<Item> {
+    let at = body
+        .iter()
+        .position(|item| matches!(item, Item::Glyphs(_)))
+        .unwrap_or(body.len());
+    body.splice(at..at, fills);
+    body
 }
 
 /// A filled rectangle.
@@ -507,9 +497,9 @@ const fn fill((x, y, width, height): (Length, Length, Length, Length), color: Rg
 }
 
 impl Layout<'_> {
-    /// Records the comment references and the changes of formatting of the body line `index`,
-    /// from 0, of the paragraph `paragraph`, its last line where `last` says so, whose top is at
-    /// `top` on the current page.
+    /// Records the comment references, the fills of the comments' ranges and the changes of
+    /// formatting of the body line `index`, from 0, of the paragraph `paragraph`, its last line
+    /// where `last` says so, whose places on the current page are `edges`.
     pub(super) fn note_comments(
         &mut self,
         line: &crate::lines::Line,
@@ -524,26 +514,27 @@ impl Layout<'_> {
             }
         }
         self.comment_markup
+            .note_fills(line, (paragraph, index), (page, edges));
+        self.comment_markup
             .note_format_lines(line, (paragraph, index, last), (page, edges));
     }
 
     /// Records a deleted table cell on the page `page`, whose first line reaches from the cell's
     /// top `top` to the bottom of the box of the placed line `first`, the first that the cell
-    /// placed, or to `top` where the cell placed none.
+    /// placed, with its anchor at the left edge of that line's text; or to `top`, without an
+    /// anchor's place, where the cell placed none.
     pub(super) fn note_deleted_cell(
         &mut self,
         deletion: &crate::table::CellDeletion,
         (page, top, first): (usize, Length, usize),
     ) {
-        let bottom = self
-            .output
-            .placed
-            .get(first)
-            .map_or(top, |line| line.top + line.height);
+        let first = self.output.placed.get(first);
+        let bottom = first.map_or(top, |line| line.top + line.height);
         let line = AnchorLine {
             top,
             bottom,
-            at: None,
+            level: bottom,
+            at: first.map(|line| line.text.left),
         };
         let color = rgb(self.context.authors.markup(&deletion.author).text);
         self.comment_markup.cell_anchor(CellAnchor {
@@ -555,11 +546,25 @@ impl Layout<'_> {
     }
 
     /// Prints the pages with markup when the body has comment anchors: each page smaller, with
-    /// the markup area and the balloons of the comments whose anchors are on it.
+    /// the markup area and the balloons of the comments whose anchors are on it. The fills of
+    /// the comments' ranges stand behind the text of each page, also of a page printed at its
+    /// own size where no anchor shows a balloon.
     pub(super) fn print_markup(&mut self) {
         // quirk: CommentMarkup::PrintsMarkupArea (src/quirks.rs). A target that prints without markup
         // reads no comments and no deleted cells, so that no anchor shows a balloon.
         if !self.comment_markup.shows_a_balloon() {
+            // Each page is printed at its own size, on the paper as it is.
+            let fills: Vec<Vec<Item>> = (0..self.output.pages.len())
+                .map(|page| self.fill_items(page, None))
+                .collect();
+            if fills.iter().any(|items| !items.is_empty()) {
+                let pages = std::mem::take(&mut self.output.pages);
+                self.output.pages = pages
+                    .into_iter()
+                    .zip(fills)
+                    .map(|(page, fills)| page.map_items(|body| with_fills(body, fills)))
+                    .collect();
+            }
             return;
         }
         let labels = self.comment_markup.labels();
@@ -570,6 +575,7 @@ impl Layout<'_> {
             .map(|page| (page.width(), page.height()))
             .collect();
         let mut fronts = Vec::with_capacity(sizes.len());
+        let mut fills = Vec::with_capacity(sizes.len());
         for (index, (width, height)) in sizes.into_iter().enumerate() {
             let section = self.section_of(self.page_info(index).section);
             // The markup scales the page as the layout device has it, on its grid; the page
@@ -583,6 +589,7 @@ impl Layout<'_> {
                 self.device.dot_size().dots_per_inch(),
             );
             let t = Transform::of(&self.device, fit, (width, height), right);
+            fills.push(self.fill_items(index, Some(t)));
             let gray = (
                 right + dots(GRAY_START),
                 Length::ZERO,
@@ -631,10 +638,10 @@ impl Layout<'_> {
         let pages = std::mem::take(&mut self.output.pages);
         self.output.pages = pages
             .into_iter()
-            .zip(fronts)
-            .map(|(page, (mut items, t))| {
+            .zip(fronts.into_iter().zip(fills))
+            .map(|(page, ((mut items, t), fills))| {
                 page.map_items(|body| {
-                    items.extend(body);
+                    items.extend(with_fills(body, fills));
                     items.into_iter().map(|item| t.item(item)).collect()
                 })
             })
@@ -655,19 +662,26 @@ impl Layout<'_> {
             .filter_map(|a| {
                 let id = self.comment_markup.numbers.get(a.index.get())?;
                 let colors = self.context.authors.comment_markup(id);
-                Some((
-                    a.line,
-                    self.balloon_text(a.index, labels)?,
-                    rgb(colors.fill),
-                    rgb(colors.line),
-                ))
+                Some(Balloon {
+                    anchor: a.line,
+                    kind: BalloonKind::Comment,
+                    blocks: self.balloon_text(a.index, labels)?,
+                    fill: rgb(colors.fill),
+                    line: rgb(colors.line),
+                })
             });
         let cells = self
             .comment_markup
             .cells
             .iter()
             .filter(|a| a.page == page)
-            .map(|a| (a.line, self.cell_balloon_text(), Rgb::WHITE, a.color));
+            .map(|a| Balloon {
+                anchor: a.line,
+                kind: BalloonKind::DeletedCell,
+                blocks: self.cell_balloon_text(),
+                fill: Rgb::WHITE,
+                line: a.color,
+            });
         // A change of formatting's balloon is white with a line in its author's color too.
         let formats = self
             .comment_markup
@@ -676,15 +690,16 @@ impl Layout<'_> {
             .filter(|a| a.page == page)
             .filter_map(|a| {
                 let balloon = self.comment_markup.formats.get(&a.paragraph)?.get(a.slot)?;
-                Some((
-                    a.line,
-                    self.format_balloon_text(balloon),
-                    Rgb::WHITE,
-                    balloon.color,
-                ))
+                Some(Balloon {
+                    anchor: a.line,
+                    kind: BalloonKind::Change,
+                    blocks: self.format_balloon_text(balloon),
+                    fill: Rgb::WHITE,
+                    line: balloon.color,
+                })
             });
         let mut balloons: Vec<_> = comments.chain(cells).chain(formats).collect();
-        balloons.sort_by_key(|b| b.0.top);
+        balloons.sort_by_key(|b| b.anchor.top);
         balloons
     }
 
@@ -699,7 +714,14 @@ impl Layout<'_> {
         let mut bottom = None;
         let left = right + dots(BALLOON_START);
         let draw_connectors = self.context.markup_mode == crate::revisions::MarkupMode::AllMarkup;
-        for (anchor, blocks, color, line) in self.page_balloons(page, labels) {
+        for Balloon {
+            anchor,
+            blocks,
+            fill: color,
+            line,
+            ..
+        } in self.page_balloons(page, labels)
+        {
             let anchor = anchor.top;
             let top = bottom.map_or(anchor, |bottom| anchor.max(bottom));
             let inside = top + dots(BALLOON_TOP);
@@ -720,7 +742,9 @@ impl Layout<'_> {
 
     /// The round balloons of a page whose text column ends at `right` and that the paper holds
     /// by `t`, from the top down, at the places `round`. A balloon's line starts at the top of
-    /// its anchor's line, or the places' gap below the line of the balloon above it.
+    /// its anchor's line, or the places' gap below the line of the balloon above it. The anchor
+    /// of a change or a deleted cell has a triangle at the end of its connector, and a deleted
+    /// cell's balloon, connector and triangle take the color `DELETED_CELL_COLOR`.
     fn round_balloons(
         &mut self,
         (page, right, section): (usize, Length, &crate::body::Section),
@@ -732,15 +756,33 @@ impl Layout<'_> {
         let mut bottom: Option<Length> = None;
         let left = right + round.left;
         let draw_connectors = self.context.markup_mode == crate::revisions::MarkupMode::AllMarkup;
-        for (anchor, blocks, color, line) in self.page_balloons(page, labels) {
+        for balloon in self.page_balloons(page, labels) {
+            let Balloon {
+                anchor,
+                kind,
+                blocks,
+                fill: color,
+                line,
+            } = balloon;
+            let line = match kind {
+                BalloonKind::DeletedCell => rgb(crate::params::DELETED_CELL_COLOR),
+                BalloonKind::Comment | BalloonKind::Change => line,
+            };
+            let marked = kind != BalloonKind::Comment;
             let top = bottom.map_or(anchor.top, |bottom| anchor.top.max(bottom + round.gap));
             let inside = top + dots(BALLOON_TOP);
             let column = balloon_column(section, (left, round.width));
             let (text, end) = self.story_in(&column, &blocks, inside, BALLOON);
-            let end = end + dots(BALLOON_BOTTOM);
+            let end = end + round.bottom;
             if draw_connectors {
                 let corner = Point { x: left, y: top };
-                items.extend(round::connector(right, corner, anchor, sizes, line));
+                items.extend(round::connector(
+                    right,
+                    corner,
+                    anchor,
+                    sizes,
+                    (line, marked),
+                ));
             }
             let edges = (left, top, left + round.width, end);
             items.extend(round::balloon(edges, sizes, (color, line)));
@@ -751,8 +793,10 @@ impl Layout<'_> {
     }
 
     /// The text of a balloon: the comment's paragraphs at the balloon size, the first one
-    /// after the label "Commented [initials number]: " in Times New Roman Bold, with the
-    /// number of `labels` ([`CommentMarkup::labels`]).
+    /// after the label "Commented [initials number]: " in the bold face that the target gives
+    /// it, with the number of `labels` ([`CommentMarkup::labels`]). The label is a run of the
+    /// first paragraph, or a label of it where the target lays it out as a list label
+    /// (`CommentLabel`).
     fn balloon_text(&self, index: CommentIndex, labels: &[String]) -> Option<Vec<Block>> {
         let id = self.comment_markup.numbers.get(index.get())?;
         let comment = self
@@ -761,14 +805,18 @@ impl Layout<'_> {
             .by_id
             .get(id)
             .filter(|c| !c.hidden)?;
-        let props = self.label_props(COMMENT_LABEL_FONT);
+        let form = super::decisions::comment_label(&self.context.quirks);
+        let props = self.label_props(form.family);
         let blocks = balloon_blocks(&comment.blocks, props.size.unwrap_or(BALLOON_SIZE));
         let label = format!(
             "Commented [{}{}]: ",
             comment.initials,
             labels.get(index.get()).map_or("", String::as_str)
         );
-        let run = text_run(props, label);
+        let run = Run {
+            label: form.label,
+            ..text_run(props, label)
+        };
         let mut blocks = blocks;
         let first = blocks.iter_mut().find_map(|b| match b {
             Block::Paragraph(p) => Some(p),
@@ -806,7 +854,7 @@ impl Layout<'_> {
 
     /// The text of the balloon of a deleted table cell: the label "Deleted Cells".
     fn cell_balloon_text(&self) -> Vec<Block> {
-        let props = self.label_props(COMMENT_LABEL_FONT);
+        let props = self.label_props(super::decisions::comment_label(&self.context.quirks).family);
         let size = props.size.unwrap_or(BALLOON_SIZE);
         let runs = vec![text_run(props, "Deleted Cells".to_owned())];
         balloon_blocks(&[self.label_paragraph(runs)], size)
@@ -840,6 +888,9 @@ fn text_run(props: RunProps, text: String) -> Run {
         links: Vec::new(),
         display_align: None,
         format_change: None,
+        comments: Vec::new(),
+        label: false,
+        nested_paragraph: None,
     }
 }
 
@@ -901,8 +952,33 @@ fn balloon_column(
     column
 }
 
-/// A balloon of a page: the line of its anchor, its text, its fill and its line's color.
-type Balloon = (AnchorLine, Vec<Block>, Rgb, Rgb);
+/// A balloon of a page.
+struct Balloon {
+    /// The line of its anchor.
+    anchor: AnchorLine,
+    /// What it shows.
+    kind: BalloonKind,
+    /// Its text.
+    blocks: Vec<Block>,
+    /// Its fill.
+    fill: Rgb,
+    /// The color of its line and of its connector.
+    line: Rgb,
+}
+
+/// What a balloon shows, which sets the mark at its anchor and, on a page of round balloons,
+/// its color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BalloonKind {
+    /// A comment, whose anchor has no mark.
+    Comment,
+    /// A change of formatting of a run, of a paragraph mark or of a paragraph, whose anchor
+    /// has a triangle.
+    Change,
+    /// A deleted table cell, whose anchor has a triangle, and which takes the color
+    /// `DELETED_CELL_COLOR` on a page of round balloons.
+    DeletedCell,
+}
 
 /// The story of a balloon's text, whose fields count no pages.
 const BALLOON: super::Story = super::Story {
@@ -969,7 +1045,8 @@ mod tests {
     use crate::grid::DOT;
     use crate::lines::CommentIndex;
     use crate::props::{LineSpacing, RunProps};
-    use f_office_paint::Rgb;
+    use crate::testing::WordParts;
+    use f_office_paint::{Item, PathCommand, Rgb};
     use f_office_units::Length;
     use f_office_units::scale::LINE;
 
@@ -980,6 +1057,7 @@ mod tests {
     const LINE_AT_TOP: AnchorLine = AnchorLine {
         top: Length::ZERO,
         bottom: Length::ZERO,
+        level: Length::ZERO,
         at: None,
     };
 
@@ -1136,6 +1214,9 @@ mod tests {
                     links: Vec::new(),
                     display_align: None,
                     format_change: None,
+                    comments: Vec::new(),
+                    label: false,
+                    nested_paragraph: None,
                 }],
                 ..Paragraph::empty()
             })
@@ -1184,6 +1265,9 @@ mod tests {
                     links: Vec::new(),
                     display_align: None,
                     format_change: None,
+                    comments: Vec::new(),
+                    label: false,
+                    nested_paragraph: None,
                 }],
                 ..Paragraph::empty()
             })
@@ -1255,6 +1339,7 @@ mod tests {
             line: AnchorLine {
                 top: Length::from_units(top),
                 bottom: Length::from_units(top),
+                level: Length::from_units(top),
                 at: None,
             },
         };
@@ -1290,5 +1375,149 @@ mod tests {
             super::rgb(crate::params::BALLOON_LINE),
         );
         assert_eq!(stepped.len(), 3);
+    }
+
+    /// The items of the first page of a document of one comment, whose text, paragraph mark and
+    /// anchor are in Arial, on `target` with all markup and the quirks' variants `overrides`, in
+    /// the fonts `fonts`.
+    fn comment_page(
+        target: crate::Target,
+        overrides: crate::profile::Overrides,
+        fonts: &dyn crate::Fonts,
+    ) -> Vec<Item> {
+        let arial = r#"<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr>"#;
+        let section = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#;
+        let body = format!(
+            r#"<w:p><w:r>{arial}<w:t>x</w:t></w:r><w:r>{arial}<w:commentReference w:id="1"/></w:r></w:p>{section}"#
+        );
+        let comments = format!(
+            r#"<w:comment w:id="1" w:author="Ann" w:initials="A"><w:p><w:pPr>{arial}</w:pPr><w:r>{arial}<w:t>y</w:t></w:r></w:p></w:comment>"#
+        );
+        let bytes = crate::testing::docx(&body)
+            .word_part(
+                "rIdComments",
+                "comments",
+                "comments.xml",
+                "comments",
+                &comments,
+            )
+            .zip()
+            .unwrap();
+        let package =
+            f_office_opc::Package::open(&bytes, &f_office_opc::Limits::default()).unwrap();
+        let options = crate::Options {
+            configuration: crate::Configuration::of(target),
+            overrides,
+            markup_mode: crate::revisions::MarkupMode::AllMarkup,
+            ..crate::Options::default()
+        };
+        let pages = crate::layout(&package, (fonts, &crate::ArtPictures::new()), &options)
+            .unwrap()
+            .value;
+        pages.pages()[0].items().to_vec()
+    }
+
+    /// The points that a path's outlines run through.
+    fn path_points(commands: &[PathCommand]) -> impl Iterator<Item = f_office_paint::Point> + '_ {
+        commands.iter().filter_map(|command| match command {
+            PathCommand::MoveTo(p)
+            | PathCommand::LineTo(p)
+            | PathCommand::QuadTo(_, p)
+            | PathCommand::CubicTo(_, _, p) => Some(*p),
+            PathCommand::Close => None,
+        })
+    }
+
+    /// The heights of the points that a path's outlines run through.
+    fn path_heights(commands: &[PathCommand]) -> impl Iterator<Item = Length> + '_ {
+        path_points(commands).map(|p| p.y)
+    }
+
+    /// The lowest point of the shapes but the markup area on the first page of [`comment_page`]
+    /// in the variant `variant` of `CommentLabel`, where the faces of `family` reach `ascent`
+    /// and `descent` units of the em's 1000: the bottom of the comment's balloon.
+    fn balloon_bottom(
+        target: crate::Target,
+        variant: &str,
+        (family, ascent, descent): (&'static str, u16, u16),
+    ) -> Length {
+        let overrides = crate::profile::Overrides::default().with_quirk("CommentLabel", variant);
+        let fonts = crate::layout::testing::Heights {
+            family,
+            ascent,
+            descent,
+        };
+        comment_page(target, overrides, &fonts)
+            .iter()
+            .filter_map(|item| match item {
+                Item::Rect(rect) if rect.color != super::GRAY => Some(rect.y + rect.height),
+                Item::Path(path) => path_heights(&path.commands).max(),
+                _ => None,
+            })
+            .max()
+            .unwrap()
+    }
+
+    #[test]
+    fn sizes_a_balloons_line_by_its_labels_ascent_and_by_its_descent_only_where_it_is_text() {
+        let forms = [
+            ("SegoeLabel", "Segoe UI", false),
+            ("TimesText", "Times New Roman", true),
+        ];
+        for target in crate::Target::all() {
+            for (variant, family, descent_counts) in forms {
+                let plain = balloon_bottom(target, variant, (family, 800, 200));
+                let tall = balloon_bottom(target, variant, (family, 1_000, 200));
+                let deep = balloon_bottom(target, variant, (family, 800, 400));
+                assert!(tall > plain, "{target:?} {variant}: {tall:?} {plain:?}");
+                assert_eq!(deep > plain, descent_counts, "{target:?} {variant}");
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_the_room_above_a_round_balloons_first_line_below_its_last_line() {
+        for target in crate::Target::all() {
+            let overrides = crate::profile::Overrides::default()
+                .with_quirk("BalloonShape", "Round")
+                .with_quirk("CommentLabel", "SegoeLabel");
+            let items = comment_page(target, overrides, &crate::layout::testing::Fake);
+            // The balloon's fill is the filled path that starts highest: the connector starts
+            // below the balloon's top.
+            let fill = items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Path(path) if path.fill_rule == f_office_paint::FillRule::NonZero => {
+                        Some(path)
+                    }
+                    _ => None,
+                })
+                .min_by_key(|path| path_heights(&path.commands).min())
+                .unwrap();
+            let top = path_heights(&fill.commands).min().unwrap();
+            let bottom = path_heights(&fill.commands).max().unwrap();
+            let left = path_points(&fill.commands).map(|p| p.x).min().unwrap();
+            let (baseline, size) = items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Glyphs(run) => run.glyphs.first().map(|glyph| (glyph, run.size)),
+                    _ => None,
+                })
+                .filter(|(glyph, _)| glyph.x > left && top < glyph.y && glyph.y < bottom)
+                .map(|(glyph, size)| (glyph.y, size))
+                .min()
+                .unwrap();
+            // The fake faces reach 800 of the em's 1000 units above the baseline and 200 below
+            // it, at the drawn size of the balloon's text on the paper.
+            let (ascent, descent) = ((size * 4).div_round(5), size.div_round(5));
+            let above = baseline - ascent - top;
+            let below = bottom - baseline - descent;
+            // The baseline lies on the device's dots, so the rooms differ by less than one.
+            let apart = above.max(below) - above.min(below);
+            assert!(
+                apart < Length::from_units(DOT),
+                "{target:?}: {above:?} {below:?}"
+            );
+        }
     }
 }

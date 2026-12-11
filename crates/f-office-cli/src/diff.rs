@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use f_office::{Document, FontDatabase, Page, Warned, Warning, Warnings};
+use f_office::{Document, FontDatabase, MarkupMode, Page, Warned, Warning, Warnings};
 use f_office_raster::Pixmap;
 use serde::Serialize;
 
@@ -20,7 +20,7 @@ use crate::files::{Written, png, stem, write_all};
 use crate::limits::{MAX_DPI, check_dpi};
 use crate::next::Next;
 use crate::output::{Format, Notes, Out, escaped, stop_if_cancelled};
-use crate::pages::{PageChanges, page_span};
+use crate::pages::{POINTS_PER_INCH, PageChanges, page_span};
 
 mod regions;
 
@@ -35,9 +35,6 @@ pub(crate) const IMAGE_SCALE: u32 = 2;
 
 /// The most region images that one call writes as files when it names no number.
 pub(crate) const DEFAULT_MAX_REGIONS: usize = 20;
-
-/// Points in an inch, for the boxes of the regions.
-const POINTS_PER_INCH: f64 = 72.0;
 
 /// What `diff` is asked for.
 #[derive(Debug)]
@@ -171,16 +168,16 @@ pub(crate) fn execute(
     context: &Context,
     notes: &mut dyn Notes,
 ) -> Result<Diffed, Failure> {
-    context.check_allowed(&request.before)?;
-    context.check_allowed(&request.after)?;
+    context.files().check_allowed(&request.before)?;
+    context.files().check_allowed(&request.after)?;
     if let Some(outdir) = &request.outdir {
-        context.check_allowed(outdir)?;
+        context.files().check_allowed(outdir)?;
     }
     check_dpi(request.dpi, MAX_DPI / IMAGE_SCALE)?;
     let layered = context.layered()?;
     let fonts = context.fonts(notes)?;
-    let before = open(&request.before, fonts, layered)?;
-    let after = open(&request.after, fonts, layered)?;
+    let before = open(&request.before, fonts, (layered, context))?;
+    let after = open(&request.after, fonts, (layered, context))?;
     notes.warnings(&both_warnings(&before.warnings, &after.warnings));
     let (old, new) = (before.value.pages(), after.value.pages());
     let span = page_span(request.pages, old.len().max(new.len()))?;
@@ -214,14 +211,19 @@ pub(crate) fn execute(
         images: found.images,
     };
     if let Some(outdir) = &request.outdir {
-        write_images(&mut diffed, outdir, request)?;
+        write_images(&mut diffed, outdir, request, context)?;
     }
     Ok(diffed)
 }
 
 /// Writes the region images of `diffed` into `outdir`, all or none, and names each file in its
 /// region.
-fn write_images(diffed: &mut Diffed, outdir: &Path, request: &DiffRequest) -> Result<(), Failure> {
+fn write_images(
+    diffed: &mut Diffed,
+    outdir: &Path,
+    request: &DiffRequest,
+    context: &Context,
+) -> Result<(), Failure> {
     let reply = &mut diffed.done.reply;
     let names = ImageNames {
         outdir,
@@ -235,17 +237,22 @@ fn write_images(diffed: &mut Diffed, outdir: &Path, request: &DiffRequest) -> Re
             bytes: image.png,
         })
         .collect();
-    write_all(&files, outdir, request.overwrite)?;
+    write_all(context.files(), &files, outdir, request.overwrite)?;
     for region in reply.regions.iter_mut().filter(|region| region.drawn) {
         region.image = Some(names.path(region.page, region.number));
     }
     Ok(())
 }
 
-/// The DOCX file `file` laid out with `fonts` and the configuration `layered`.
-fn open(file: &Path, fonts: &FontDatabase, layered: &Layered) -> Result<Warned<Document>, Failure> {
-    document::check_readable(file)?;
-    document::lay_out_file(file, fonts, layered)
+/// The DOCX file `file` of the context's file store laid out with `fonts` and the configuration
+/// `layered`.
+fn open(
+    file: &Path,
+    fonts: &FontDatabase,
+    (layered, context): (&Layered, &Context),
+) -> Result<Warned<Document>, Failure> {
+    let source = document::source(file, context)?;
+    document::lay_out_source(source, fonts, (layered, context), MarkupMode::NoMarkup)
         .map_err(|error| Failure::of_document(file, &error, layered))
 }
 

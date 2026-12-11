@@ -131,6 +131,13 @@ impl ModeRules {
         self.holds_from(params::LIGATURE_MODE)
     }
 
+    /// Whether a highlight of a target that fills six names in the web's colors takes those
+    /// colors (`WEB_HIGHLIGHT_MODE`).
+    #[must_use]
+    pub(crate) fn takes_web_highlight_colors(self) -> bool {
+        self.holds_from(params::WEB_HIGHLIGHT_MODE)
+    }
+
     /// Whether a joined space run keeps the words on both of its sides on one line
     /// (`JOINED_SPACE_MODE`).
     #[must_use]

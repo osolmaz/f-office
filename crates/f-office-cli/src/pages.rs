@@ -8,6 +8,9 @@ use f_office::Page;
 use crate::args::PageRange;
 use crate::failure::{Choice, ErrorKind, Failure, Piece, text};
 
+/// Points in an inch, for the boxes of the pages in points that replies give.
+pub(crate) const POINTS_PER_INCH: f64 = 72.0;
+
 /// The pages of `pages`, from 1, or every page of a document of `count` pages.
 ///
 /// # Errors

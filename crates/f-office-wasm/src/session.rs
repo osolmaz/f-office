@@ -380,6 +380,7 @@ impl Session {
             "blocksDone": open.last_blocks_total,
             "blocksTotal": open.last_blocks_total,
             "pass": open.last_pass,
+            "empty": open.document.is_empty(),
             "fidelity": fidelity_json(open.document.fidelity()),
         })
         .to_string()
@@ -421,6 +422,7 @@ impl Session {
             "blocksDone": progress.blocks_done,
             "blocksTotal": progress.blocks_total,
             "pass": progress.pass,
+            "empty": progress.complete && open.document.is_empty(),
             "fidelity": fidelity,
         })
         .to_string()
@@ -449,6 +451,7 @@ impl Session {
             "blocksDone": blocks_done,
             "blocksTotal": blocks_total,
             "pass": pass,
+            "empty": complete && document.is_empty(),
             "fidelity": fidelity,
         });
         let mut viewer = Viewer::new(document.page_points(), outline);

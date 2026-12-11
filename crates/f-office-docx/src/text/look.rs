@@ -8,7 +8,8 @@ use super::{Glyph, OPERATOR_BREAK_SPACE, ShaperSettings, SpaceKind};
 use crate::FaceMetrics;
 use crate::grid::{Dot, Rounding};
 use crate::props::{
-    Color, MathScript, MathStep, MathStyle, OutlineColor, RunProps, TextOutline, VerticalAlign,
+    Color, Highlight, MathScript, MathStep, MathStyle, OutlineColor, RunProps, TextOutline,
+    VerticalAlign,
 };
 use crate::styles::FullWidthSpacing;
 
@@ -490,12 +491,14 @@ pub(super) fn color(props: &RunProps) -> Rgb {
     props.color.map_or(Rgb::BLACK, Color::drawn)
 }
 
-/// The fill behind a run: its highlight, which covers its shading, or else its shading. A
+/// The fill behind a run: its highlight in the target's color of its name
+/// ([`ShaperSettings::highlight_color`]), which covers its shading, or else its shading. A
 /// white fill is drawn too: it covers the fill of the paragraph or the cell under the run.
-pub(super) fn background(props: &RunProps) -> Option<Rgb> {
+pub(super) fn background(props: &RunProps, settings: &ShaperSettings) -> Option<Rgb> {
     props
         .highlight
-        .and_then(Color::rgb)
+        .and_then(Highlight::color)
+        .map(|color| settings.highlight_color(color))
         .or_else(|| props.shading.and_then(Color::rgb))
 }
 

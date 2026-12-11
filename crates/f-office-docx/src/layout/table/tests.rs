@@ -25,6 +25,7 @@ mod cell_drawings;
 mod cell_room;
 mod clips;
 mod dashes;
+mod depth_shades;
 mod floating_lefts;
 mod floating_tables;
 mod floating_tops;
@@ -37,6 +38,8 @@ mod pages;
 mod spaced_box;
 mod spaced_breaks;
 mod spaced_order;
+mod spaced_outline;
+mod spaced_sides;
 mod top_dots;
 mod top_room;
 mod trials;
@@ -1593,6 +1596,144 @@ fn rounds_a_single_top_with_the_rest_that_its_row_carries() {
     assert_eq!(held_one_dot_up(None, &body), Length::UNITS_PER_INCH / 600);
 }
 
+/// [`held_one_dot_up`] on a target that lays out the lines of a merged region from its aligned
+/// top (`MergedCellLines::FromAlignedTop`).
+fn held_one_dot_up_from_aligned_top(body: &str) -> i64 {
+    use crate::quirks::{MergedCellLines, TwipLengthUnit};
+    let baseline = |unit| {
+        let target = crate::layout::testing::target_at(600, |p| {
+            p.with_variant(unit)
+                .with_variant(MergedCellLines::FromAlignedTop)
+        });
+        let list = pass_with(body, (NORMAL, None), None, Numbering::default(), target).list;
+        run_of(&list, 'b').glyphs.first().unwrap().y.units()
+    };
+    baseline(TwipLengthUnit::HalfEmus) - baseline(TwipLengthUnit::Nearest4096ths)
+}
+
+#[test]
+fn moves_a_merged_region_s_text_with_the_sum_that_its_first_cell_carries() {
+    // A region centered over two rows of exactly 300 twips at the top margin of 1,440 twips
+    // holds an exact line of 276 twips, which enters 0.2 of a 1/4,096 pt past. Its free room,
+    // 324 twips or 66,355.2 parts, less that rest is 66,355 parts; half of it rounded down,
+    // 33,177 parts, puts its text top 1,602 twips from the page's top, exactly on half a dot
+    // of 600 dots per inch
+    // (667.5 dots), with the sum 0.6 of a part short, so the line goes up the page, as in one
+    // row of 600 twips. Started anew there as one length, 1,602 twips lie 0.4 past, and held
+    // exactly the half goes down.
+    let centered = r#"<w:vAlign w:val="center"/>"#;
+    let line = r#"<w:p><w:pPr><w:spacing w:line="276" w:lineRule="exact"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"#;
+    let exact = |twips: u32| format!(r#"<w:trHeight w:val="{twips}" w:hRule="exact"/>"#);
+    let starts = format!(r#"<w:tcPr><w:vMerge w:val="restart"/>{centered}</w:tcPr>{line}"#);
+    let goes_on = format!("<w:tcPr><w:vMerge/>{centered}</w:tcPr><w:p/>");
+    let alone = format!("<w:tcPr>{centered}</w:tcPr>{line}");
+    let merged = table(
+        "",
+        &[2000],
+        &[(&exact(300), &[&starts]), (&exact(300), &[&goes_on])],
+    );
+    let single = table("", &[2000], &[(&exact(600), &[&alone])]);
+    let dot = Length::UNITS_PER_INCH / 600;
+    assert_eq!(held_one_dot_up_from_aligned_top(&single), dot);
+    assert_eq!(held_one_dot_up_from_aligned_top(&merged), dot);
+}
+
+#[test]
+fn carries_the_rests_of_a_merged_region_s_content_to_the_row_below_it() {
+    // A row of exactly 321 twips at the top margin of 1,440 twips enters 0.2 of a 1/4,096 pt
+    // past. Below it, a region of two rows holds three exact lines of 243 twips, each 0.4 of
+    // one short, more than the lines of 243 twips in the other column of its rows, so its
+    // content sets the end of its last row. The row below starts 2,490 twips from the page's
+    // top, exactly on half a dot of 600 dots per inch (1,037.5 dots), and carries the rests at
+    // the region's content's end, 1 part short, so its exact line goes up the page. Started
+    // anew there as one length, 2,490 twips are whole parts, and the half goes down, as held
+    // exactly.
+    let exact = |twips, text| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:line="{twips}" w:lineRule="exact"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let a = exact(243, "a");
+    let region = format!(r#"<w:tcPr><w:vMerge w:val="restart"/></w:tcPr>{a}{a}{a}"#);
+    let goes_on = "<w:tcPr><w:vMerge/></w:tcPr><w:p/>";
+    let first = r#"<w:trHeight w:val="321" w:hRule="exact"/>"#;
+    let b = exact(240, "b");
+    let rows: &[(&str, &[&str])] = &[
+        (first, &[&p("a"), &p("a")]),
+        ("", &[&region, &a]),
+        ("", &[goes_on, &a]),
+        ("", &[&p("a"), &b]),
+    ];
+    let body = table("", &[2000, 2000], rows);
+    assert_eq!(held_one_dot_up(None, &body), Length::UNITS_PER_INCH / 600);
+}
+
+/// A paragraph of one exact line of 288 twips holding `text`, which enters 0.4 of a 1/4,096 pt
+/// short.
+fn exact_288(text: &str) -> String {
+    format!(
+        r#"<w:p><w:pPr><w:spacing w:line="288" w:lineRule="exact"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+    )
+}
+
+#[test]
+fn moves_a_cell_by_the_room_that_the_rests_leave_below_its_content() {
+    // A row of exactly 318 twips at the top margin of 1,440 twips enters 0.4 of a 1/4,096 pt
+    // short, so the second row's top, 1,758 twips from the page's top, exactly on half a dot
+    // of 600 dots per inch (732.5 dots), lies 0.4 of one short. That row's minimum of 576
+    // twips enters 0.2 past, and each of the two exact lines of 288 twips that fill it 0.4
+    // short, so its end lies one part below its content's. A cell aligned to the bottom moves
+    // down by that part, with no free room in half-EMUs: its first line's top lies 0.6 past
+    // and goes down the page, as held exactly. A cell aligned to the center moves by half of
+    // it rounded down, none, and its first line goes up.
+    let first = r#"<w:trHeight w:val="318" w:hRule="exact"/>"#;
+    let body = |align: &str| {
+        let lines = format!("{}{}", exact_288("b"), exact_288("a"));
+        let cell = format!(r#"<w:tcPr><w:vAlign w:val="{align}"/></w:tcPr>{lines}"#);
+        let rows: &[(&str, &[&str])] = &[
+            (first, &[&p("a")]),
+            (r#"<w:trHeight w:val="576"/>"#, &[&cell]),
+        ];
+        table("", &[2000], rows)
+    };
+    assert_eq!(held_one_dot_up(None, &body("bottom")), 0);
+    assert_eq!(
+        held_one_dot_up(None, &body("center")),
+        Length::UNITS_PER_INCH / 600
+    );
+}
+
+#[test]
+fn moves_a_merged_region_by_the_room_that_the_rests_leave_below_its_content() {
+    // Below a row of exactly 318 twips at the top margin of 1,440 twips, a region over a row
+    // of at least 300 twips and one of at least 276 twips holds two exact lines of 288 twips,
+    // which fill both rows. Its top, 1,758 twips from the page's top, exactly on half a dot of
+    // 600 dots per inch (732.5 dots), lies 0.4 of a 1/4,096 pt short. The rows' minimums enter
+    // whole and 0.2 past and each line 0.4 short, so the region's end lies one part below its
+    // content's. Aligned to the bottom, the region moves down by that part: its first line's
+    // top lies 0.6 past and goes down the page, as held exactly. Aligned to the center, it
+    // moves by none, and its first line goes up.
+    let first = r#"<w:trHeight w:val="318" w:hRule="exact"/>"#;
+    let body = |align: &str| {
+        let lines = format!("{}{}", exact_288("b"), exact_288("a"));
+        let starts = format!(
+            r#"<w:tcPr><w:vMerge w:val="restart"/><w:vAlign w:val="{align}"/></w:tcPr>{lines}"#
+        );
+        let goes_on = format!(r#"<w:tcPr><w:vMerge/><w:vAlign w:val="{align}"/></w:tcPr><w:p/>"#);
+        let rows: &[(&str, &[&str])] = &[
+            (first, &[&p("a")]),
+            (r#"<w:trHeight w:val="300"/>"#, &[&starts]),
+            (r#"<w:trHeight w:val="276"/>"#, &[&goes_on]),
+        ];
+        table("", &[2000], rows)
+    };
+    assert_eq!(held_one_dot_up_from_aligned_top(&body("bottom")), 0);
+    assert_eq!(
+        held_one_dot_up_from_aligned_top(&body("center")),
+        Length::UNITS_PER_INCH / 600
+    );
+}
+
 #[test]
 fn rounds_a_single_top_above_its_space_before() {
     // A row of exactly 330 twips at the top margin puts the second row's text top 1,770 twips
@@ -2829,12 +2970,13 @@ fn moves_a_centered_cell_by_half_of_the_rests_of_its_free_room() {
 }
 
 #[test]
-fn starts_the_rest_of_a_moved_text_top_of_whole_twips_as_one_length() {
+fn rounds_the_half_of_a_centered_cell_s_free_room_down_to_a_whole_part() {
     // A row of at least 276 twips at the top margin of 1,440 twips holds a centered exact line
     // of 240 twips. Its free room of 36 twips moves the cell's text top to 1,458 twips from
-    // the page's top, whole twips, exactly on half a dot (607.5 dots). That top starts its
-    // rest as one length, 0.4 of a 1/4,096 pt short, so the line goes up the page. Half of the
-    // free room's rests would put it 0.1 past, and held exactly the half goes down.
+    // the page's top, whole twips, exactly on half a dot (607.5 dots). The row's 276 twips at
+    // the nearest 1/4,096 pt less the line's 240 twips leave 7,373 parts, whose half rounds down
+    // to 3,686: the top's sum lies 0.4 of a part short, so the line goes up the page. The exact
+    // half would put it 0.1 past, and held exactly the half goes down.
     let line = r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>b</w:t></w:r></w:p>"#;
     let body = aligned_row(276, "center", line);
     assert_eq!(held_one_dot_up(None, &body), Length::UNITS_PER_INCH / 600);
@@ -2843,21 +2985,24 @@ fn starts_the_rest_of_a_moved_text_top_of_whole_twips_as_one_length() {
 #[test]
 fn gives_the_rests_of_a_cell_s_move_for_its_alignment() {
     use super::rows::moved_rest;
-    let half_emu = Length::from_units(1);
+    // A free room of 36 twips whose sum in whole 1/4,096 pt, 7,373 parts, lies 0.2 of a part
+    // (635 of 1/512 half-EMU) past it.
+    let free = Length::from_units(36 * Length::UNITS_PER_TWIP);
+    let half = Length::from_units(18 * Length::UNITS_PER_TWIP);
     assert_eq!(
-        moved_rest(Some(VerticalAlign::Bottom), -1270, half_emu),
+        moved_rest(Some(VerticalAlign::Bottom), 635, (free, free)),
+        Some(635)
+    );
+    // Half of it, 3,686.5 parts, rounds down to 3,686: 0.4 of a part short of 18 twips.
+    assert_eq!(
+        moved_rest(Some(VerticalAlign::Center), 635, (free, half)),
         Some(-1270)
     );
     assert_eq!(
-        moved_rest(Some(VerticalAlign::Center), -1270, Length::ZERO),
-        Some(-635)
+        moved_rest(Some(VerticalAlign::Top), 635, (free, half)),
+        None
     );
-    assert_eq!(
-        moved_rest(Some(VerticalAlign::Center), 1270, half_emu),
-        Some(891)
-    );
-    assert_eq!(moved_rest(Some(VerticalAlign::Top), 1270, half_emu), None);
-    assert_eq!(moved_rest(None, 1270, half_emu), None);
+    assert_eq!(moved_rest(None, 635, (free, half)), None);
 }
 
 #[test]

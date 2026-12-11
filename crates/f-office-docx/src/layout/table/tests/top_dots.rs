@@ -143,6 +143,58 @@ fn starts_a_lower_rows_top_line_at_the_dot_of_its_twips_rest() {
 }
 
 #[test]
+fn starts_a_row_line_below_grid_lines_at_the_dot_of_their_entered_pitch() {
+    // Below a top margin of 1,446 twips and 12 lines of a line grid of 361 twips, the table's
+    // top lies at 5,778 twips, exactly half a dot past a whole dot. The margin enters 0.2 of a
+    // part of 1/4096 pt past its exact length. A target that enters the grid's pitch as any
+    // length of whole twips adds 0.2 of a part for each line and takes the dot below; one that
+    // enters it rounded down adds 0.8 of a part short for each line and takes the dot above.
+    let lines: String = (0..12).map(|line| p(&format!("l{line}"))).collect();
+    let body = lines
+        + &table(
+            r#"<w:tblBorders><w:top w:val="single" w:sz="4"/></w:tblBorders>"#,
+            &[2000],
+            &[("", &[&p("a")])],
+        )
+        + r#"<w:sectPr><w:pgMar w:top="1446"/><w:docGrid w:type="lines" w:linePitch="361"/></w:sectPr>"#;
+    let top = Length::from_twips(1446 + 12 * 361).unwrap();
+    let mut moved = false;
+    for target in crate::Target::all() {
+        let profile = crate::profile::Profile::of(target).unwrap();
+        let device = profile.device();
+        let list = pass_with(
+            &body,
+            (NORMAL, None),
+            None,
+            Numbering::default(),
+            (device, profile.quirks()),
+        )
+        .list;
+        let tops: Vec<Length> = list.pages()[0]
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::Rect(r) if r.width > r.height => Some(r.y),
+                _ => None,
+            })
+            .collect();
+        // The rest of the margin and of the 12 lines, in fifths of a part.
+        let rest = device.twip_parts(1446).map(|margin| {
+            let line = device.grid_line_parts(361, 1).unwrap();
+            margin * 5 - 1446 * 1024 + 12 * (line * 5 - 361 * 1024)
+        });
+        let expected = if rest.is_some_and(|rest| rest < 0) {
+            device.snap(top) - device.dots(1)
+        } else {
+            device.snap(top)
+        };
+        assert_eq!(tops, [expected], "{target}");
+        moved |= expected != device.snap(top);
+    }
+    assert!(moved);
+}
+
+#[test]
 fn stacks_the_parts_of_a_table_line_of_several_lines_in_whole_dots() {
     // `thinThickThinMediumGap` at 3 pt: thin lines and gaps of 1.5 pt, 12.5 dots of 0.12 pt,
     // and the line of 3 pt, 25 dots. A target that places such a border as one line of all its

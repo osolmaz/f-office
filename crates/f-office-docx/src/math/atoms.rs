@@ -455,6 +455,9 @@ pub(super) fn run_with_props(props: RunProps, content: Content) -> Run {
         links: Vec::new(),
         display_align: None,
         format_change: None,
+        comments: Vec::new(),
+        label: false,
+        nested_paragraph: None,
     }
 }
 

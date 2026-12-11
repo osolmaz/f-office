@@ -9,7 +9,9 @@ use crate::layout::testing::{
     EAST_ASIAN_FAKE, NORMAL, at, base, du, find, lay_out, on_base_with, p, pass_with, rects, table,
 };
 use crate::numbering::Numbering;
-use crate::quirks::{GridSingleLine, NoBreakSpaceShare};
+use crate::quirks::{
+    GridMultipleLine, GridSingleLine, GridStepsTop, NoBreakSpaceShare, TwipLengthUnit,
+};
 
 #[test]
 fn draws_a_line_through_struck_text_at_the_strikeout_position() {
@@ -477,6 +479,171 @@ fn places_a_single_line_in_its_grid_steps_from_the_parts_that_the_target_rounds(
             assert_eq!(at(&list, 'a').1, first, "{pitch} {variant:?}");
             assert_eq!(at(&list, 'b').1, second, "{pitch} {variant:?}");
         }
+    }
+}
+
+#[test]
+fn places_a_line_of_one_and_a_half_lines_in_its_grid_steps_as_a_single_line() {
+    // Lines of 1.5 lines of the fake font at 20 pt on a grid of 361 twips (75.42 device dots),
+    // the first line's top at 300 dots: the text, 66.67 dots above the baseline and 16.67
+    // below, needs two steps (150.42 dots), more than the 1.5 of its spacing. In the middle of
+    // the steps, the baseline lies the rounded ascent, 67, plus half of what the steps add to
+    // the exact text, (150.42 - 83.33) / 2 = 33.54, below the exact top: 400.54, 401, and from
+    // the second top at 450.42, 550.96, 551. As a single line, the steps' height rounds to 150
+    // and the parts to 67 and 17, so the baseline lies 67 + (150 - 84) / 2 = 100 below the
+    // top's dot: 400, and 450 + 100 = 550.
+    let line = |text: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="0"/></w:pPr><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let grid = r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="361"/></w:sectPr>"#;
+    let body = line("a") + &line("b") + grid;
+    for (variant, (first, second)) in [
+        (GridMultipleLine::Middle, (401, 551)),
+        (GridMultipleLine::PartsRounded, (400, 550)),
+    ] {
+        let target = on_base_with(|profile| profile.with_variant(variant));
+        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+        assert_eq!(at(&list, 'a').1, first, "{variant:?}");
+        assert_eq!(at(&list, 'b').1, second, "{variant:?}");
+    }
+}
+
+#[test]
+fn keeps_a_grid_line_of_one_and_a_half_lines_with_space_after_in_the_middle_of_its_steps() {
+    // The lines of the test above, with 5 twips (2.08 dots) after each paragraph: the space
+    // after follows each line, so the rule of a line in its steps as a single line leaves it,
+    // and its baseline lies where F-Office's earlier layout puts it, 400.54 below the page's
+    // top, 401.
+    let line = |text: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto" w:after="5"/></w:pPr><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let grid = r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="361"/></w:sectPr>"#;
+    let body = line("a") + &line("b") + grid;
+    let places = [GridMultipleLine::Middle, GridMultipleLine::PartsRounded].map(|variant| {
+        let target = on_base_with(|profile| profile.with_variant(variant));
+        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+        (at(&list, 'a').1, at(&list, 'b').1)
+    });
+    assert_eq!(places[0], places[1]);
+    assert_eq!(places[0].0, 401);
+}
+
+#[test]
+fn puts_a_grid_steps_top_on_half_a_dot_on_the_side_of_its_fixed_point_sum() {
+    // Single lines of the fake font at 12 pt (40 dots above the baseline and 10 below) on a
+    // grid of 360 twips (75 dots), below a top margin of 1,404 twips: 292.5 dots, exactly half
+    // a dot, as is the top of each step below it. The parts round to 40 and 10, so the baseline
+    // lies 40 + 13 (half of 75 - 50, a half away from zero) below the top's dot. From the
+    // pitch, which binary fixed-point points hold exactly, a half goes down the page: 293 + 53
+    // = 346, and 368 + 53 = 421 below. In 1/4096 pt the margin is 287,539.2, which a device
+    // that adds lengths of whole twips in them holds as 287,539, below the half, and the steps
+    // add no rest: the tops go up, to 292 and 367, and the baselines to 345 and 420.
+    let line = |text: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto" w:after="0"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let section = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1404" w:right="1440" w:bottom="1440" w:left="1440"/><w:docGrid w:type="lines" w:linePitch="360"/></w:sectPr>"#;
+    let body = line("a") + &line("b") + section;
+    for (variant, (first, second)) in [
+        (GridStepsTop::PitchTies, (346, 421)),
+        (GridStepsTop::FixedPointSum, (345, 420)),
+    ] {
+        let target = on_base_with(|profile| {
+            profile
+                .with_variant(TwipLengthUnit::Nearest4096ths)
+                .with_variant(GridSingleLine::PartsRounded)
+                .with_variant(variant)
+        });
+        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+        assert_eq!(at(&list, 'a').1, first, "{variant:?}");
+        assert_eq!(at(&list, 'b').1, second, "{variant:?}");
+    }
+}
+
+#[test]
+fn starts_the_steps_of_a_grid_line_below_a_space_before_at_the_dot_of_its_box_top() {
+    // The single lines of the test above on the same grid, below a top margin of 1,440 twips,
+    // 300 dots: `a` without a space before at the margin, its baseline at 353, and `b` below a
+    // space before of 36 twips, 7.5 dots. The top of `b`'s box lies a pitch below the margin,
+    // 1,800 twips, 375 dots, which the sum there holds exactly, and the top of its steps lies
+    // exactly half a dot past a whole dot, 382.5. In 1/4096 pt the space is 7,372.8, which the
+    // device holds as 7,373, past the half, so from the sum at that top, as from the pitch, the
+    // top goes down the page, to 383, and the baseline lies at 436. From the box top's dot, the
+    // steps start the space below it in whole dots, a half up the page, 7: at 382, and the
+    // baseline lies at 435.
+    let line = |text: &str, before: u32| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="{before}" w:line="240" w:lineRule="auto" w:after="0"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    let section = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:docGrid w:type="lines" w:linePitch="360"/></w:sectPr>"#;
+    let body = line("a", 0) + &line("b", 36) + section;
+    for (variant, second) in [
+        (GridStepsTop::PitchTies, 436),
+        (GridStepsTop::FixedPointSum, 435),
+    ] {
+        let target = on_base_with(|profile| {
+            profile
+                .with_variant(TwipLengthUnit::Nearest4096ths)
+                .with_variant(GridSingleLine::PartsRounded)
+                .with_variant(variant)
+        });
+        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+        assert_eq!(at(&list, 'a').1, 353, "{variant:?}");
+        assert_eq!(at(&list, 'b').1, second, "{variant:?}");
+    }
+}
+
+#[test]
+fn rounds_the_space_before_a_grid_line_with_its_steps_part() {
+    // Single lines of the fake font on a grid below a top margin of 1,440 twips, 300 dots:
+    // `a` without a space before, `b` below a space before. Each pitch is whole 1/4096 pt, so
+    // the top of `b`'s box lies one pitch below the margin. The baseline of `b` lies at the dot
+    // of that top plus the nearest dot of the space and the line's steps part, a half down the
+    // page, plus the first line's place in its steps.
+    // - 12 pt (40 dots above the baseline and 10 below) on 270 twips, 56.25 dots: the line's
+    //   centered top lies 3.125 dots down, its whole dots end on 53 and its centered bottom
+    //   lies at 53.125, a dot past them, an odd number, so the part is the pitch's past its
+    //   56 whole dots, 0.25. The box top lies at 356.25, on 356; the space of 21 twips is
+    //   4.375 dots, and 4.625 rounds to 5: 356 + 5 + 43 = 404, where the space alone, a half
+    //   up the page, gives 403.
+    // - 12 pt on 360 twips, 75 dots: the centered top lies at 12.5, on 13, whose whole dots
+    //   end on 63, the dot at or below the centered bottom at 62.5, so the part is that of the
+    //   centered place, 52.5, past its nearest dot 53, -0.5. The space of 22 twips, 4.583
+    //   dots, rounds with it to 4: 375 + 4 + 53 = 432, where the space alone gives 433.
+    // - 10 pt (33 dots above and 8 below, of 41.667) on 290 twips, 60.417 dots: the centered
+    //   top lies at 9.375, on 9, whose whole dots end on 50, two dots above 52, the dot at or
+    //   below the centered bottom at 51.042, so the part is again that of the centered place,
+    //   42.375 past 42, 0.375. The space of 20 twips, 4.167 dots, rounds with it to 5:
+    //   360 + 5 + 43 = 408, where the space alone gives 407.
+    let line = |text: &str, size: u32, before: u32| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:before="{before}" w:line="240" w:lineRule="auto" w:after="0"/></w:pPr><w:r><w:rPr><w:sz w:val="{size}"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+        )
+    };
+    for (size, pitch, before, (first, second)) in [
+        (24, 270, 21, (343, 404)),
+        (24, 360, 22, (353, 432)),
+        (20, 290, 20, (343, 408)),
+    ] {
+        let target = on_base_with(|profile| {
+            profile
+                .with_variant(TwipLengthUnit::Nearest4096ths)
+                .with_variant(GridSingleLine::PartsRounded)
+                .with_variant(GridStepsTop::FixedPointSum)
+        });
+        let section = format!(
+            r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:docGrid w:type="lines" w:linePitch="{pitch}"/></w:sectPr>"#
+        );
+        let body = line("a", size, 0) + &line("b", size, before) + &section;
+        let list = pass_with(&body, (NORMAL, None), None, Numbering::default(), target).list;
+        assert_eq!(at(&list, 'a').1, first, "{pitch}");
+        assert_eq!(at(&list, 'b').1, second, "{pitch}");
     }
 }
 
@@ -2014,4 +2181,134 @@ fn fit_text_preserves_prefitted_scale_spacing_and_stops_at_tab() {
     );
     assert_eq!(tabbed[1].1 - tabbed[0].1, pt(67));
     assert_eq!(tabbed[3].1 - tabbed[2].1, pt(5));
+}
+
+/// The run of an inline rectangle filled black, 1 inch wide and `high` twips high.
+fn black_box_run(high: i64) -> String {
+    let cy = high * 635;
+    format!(
+        r#"<w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0"><wp:extent cx="914400" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="1" name="box"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:ln><a:noFill/></a:ln></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+    )
+}
+
+/// The page of a line of an exact height of `above` twips that holds `a`, above a paragraph of
+/// single spacing whose line holds `text` and [`black_box_run`] of `high` twips, on the base
+/// target with the profile's `change`.
+fn box_after_exact_line(
+    (above, high): (i64, i64),
+    text: &str,
+    change: impl FnOnce(&crate::profile::Profile) -> crate::profile::Profile,
+) -> f_office_paint::DisplayList {
+    let shape = black_box_run(high);
+    let body = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{above}" w:lineRule="exact"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr>{text}{shape}</w:p>"#
+    );
+    pass_with(
+        &body,
+        (NORMAL, None),
+        None,
+        Numbering::default(),
+        on_base_with(change),
+    )
+    .list
+}
+
+/// The top in units of [`black_box_run`] of 480 twips in the paragraph after a line of an exact
+/// height of `above` twips, on a target whose inline shapes stand on `baseline`.
+fn inline_shape_top(above: i64, baseline: crate::quirks::InlineShapeBaseline) -> i64 {
+    let list = box_after_exact_line((above, 480), "", |profile| profile.with_variant(baseline));
+    crate::layout::testing::shape_top(&list)
+}
+
+#[test]
+fn stands_an_inline_shape_on_the_exact_or_the_rounded_baseline_of_its_line() {
+    use crate::quirks::InlineShapeBaseline;
+    let twip = Length::from_twips(1).unwrap().units();
+    let tops = |baseline| {
+        (240..246)
+            .map(|above| inline_shape_top(above, baseline))
+            .collect::<Vec<_>>()
+    };
+    // A line above one twip taller moves the shape's line one twip, a fifth of a dot, down: on
+    // the exact baseline the shape moves with it.
+    let exact = tops(InlineShapeBaseline::Exact);
+    assert!(
+        exact.windows(2).all(|pair| pair[1] - pair[0] == twip),
+        "{exact:?}"
+    );
+    // On the baseline that the page rounds for the text, it moves by whole dots, at most half a
+    // dot from the exact place.
+    let rounded = tops(InlineShapeBaseline::Rounded);
+    assert!(
+        rounded
+            .windows(2)
+            .all(|pair| (pair[1] - pair[0]) % DOT == 0),
+        "{rounded:?}"
+    );
+    assert!(
+        rounded
+            .iter()
+            .zip(&exact)
+            .all(|(r, e)| (r - e).abs() * 2 <= DOT)
+    );
+    assert!(rounded.iter().zip(&exact).any(|(r, e)| r != e));
+}
+
+#[test]
+fn places_the_text_beside_a_taller_inline_shape_by_the_box_of_a_single_line() {
+    use crate::quirks::{InlineShapeBaseline, TallObjectBaseline};
+    let twip = Length::from_twips(1).unwrap().units();
+    // The heights of the shape in twips, and the exact lines above it, put the line's exact
+    // baseline and bottom at many parts of a dot.
+    let lines = (0..20).map(|n| (240 + n % 5, 470 + n));
+    // The top of the shape, its height and the baseline of the text before it, in units.
+    let places = |tall: TallObjectBaseline| {
+        lines
+            .clone()
+            .map(|(above, high)| {
+                let list = box_after_exact_line(
+                    (above, high),
+                    r#"<w:r><w:t xml:space="preserve">b </w:t></w:r>"#,
+                    |profile| {
+                        profile
+                            .with_variant(InlineShapeBaseline::Exact)
+                            .with_variant(tall)
+                    },
+                );
+                (
+                    crate::layout::testing::shape_top(&list),
+                    high * twip,
+                    find(&list, 'b').2 * DOT,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let rounded = places(TallObjectBaseline::Rounded);
+    let single = places(TallObjectBaseline::SingleBox);
+    // The shape stands on the line's exact baseline either way.
+    assert!(
+        rounded.iter().zip(&single).all(|(r, s)| r.0 == s.0),
+        "{rounded:?} {single:?}"
+    );
+    // Rounded: the text lies on the line's exact baseline, the shape's bottom, rounded once.
+    assert!(
+        rounded
+            .iter()
+            .all(|(top, high, text)| (text - (top + high)).abs() * 2 <= DOT),
+        "{rounded:?}"
+    );
+    // The box of a single line whose ascent is the shape's height and whose descent is the
+    // text's puts the text on a whole dot at most one dot from there, and on another dot on some
+    // of the lines.
+    assert!(
+        rounded
+            .iter()
+            .zip(&single)
+            .all(|(r, s)| (s.2 - r.2) % DOT == 0 && (s.2 - r.2).abs() <= DOT),
+        "{rounded:?} {single:?}"
+    );
+    assert!(
+        rounded.iter().zip(&single).any(|(r, s)| r.2 != s.2),
+        "{rounded:?} {single:?}"
+    );
 }

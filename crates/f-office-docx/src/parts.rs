@@ -351,6 +351,7 @@ pub(crate) fn read_with<T>(
         .with_number_formats(reading.settings.number_formats())
         .with_vml_sizes(reading.settings.vml_sizes())
         .with_font_sizes(reading.settings.font_sizes())
+        .with_text_children(reading.settings.text_children())
         .with_border_styles(reading.settings.border_styles())
         .with_turned_pictures(reading.settings.turned_pictures())
         .with_saved_date_picture(reading.settings.saved_date_picture())
