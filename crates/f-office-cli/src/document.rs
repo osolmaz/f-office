@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use f_office::{
-    CommentInfo, Document, FontDatabase, MarkupMode, Options, Page, RandomAccessRead, Revision,
-    TextBlock, UnlaidDocument, Warned,
+    BlockFormats, CommentInfo, Document, FontDatabase, MarkupMode, Options, Page, RandomAccessRead,
+    Revision, TextBlock, UnlaidDocument, Warned,
 };
 
 use crate::configuration::Layered;
@@ -130,6 +130,21 @@ pub(crate) fn open_for_text(
     .map_err(|error| Failure::of_document(file, &error, layered))?;
     notes.warnings(&opened.warnings);
     Ok(opened.value)
+}
+
+/// The formatting of the text blocks of `file` (**Block format**), read without the layout:
+/// those of the body, the headers and the footers, with their parts and paths.
+///
+/// # Errors
+///
+/// When the configuration does not read, the file cannot be read, or the document does not
+/// open.
+pub(crate) fn block_formats(file: &Path, context: &Context) -> Result<BlockFormats, Failure> {
+    let layered = context.layered()?;
+    let bytes = read(file, context)?;
+    let options = options((layered, context), MarkupMode::NoMarkup);
+    f_office::block_formats(&bytes, &options)
+        .map_err(|error| Failure::of_document(file, &error, layered))
 }
 
 /// The DOCX file `bytes` under `markup_mode`: laid out with `fonts` when the host has them, else

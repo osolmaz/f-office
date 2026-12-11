@@ -39,7 +39,7 @@ mod testing;
 mod tests;
 mod text_path;
 
-pub(crate) use decisions::run_format;
+pub(crate) use decisions::{run_format, take_border_sides};
 pub use floating::{LaterAnchors, NoteHeights};
 pub(crate) use incremental_state::{BodyCursor, LayoutState};
 pub(crate) use line_text::RunSpan;

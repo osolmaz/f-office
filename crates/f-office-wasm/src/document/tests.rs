@@ -381,6 +381,7 @@ fn gives_a_call_of_a_base_tool_the_fonts_of_the_renderer() {
             arguments,
             files.clone(),
             Some(renderer.tool_layout().unwrap()),
+            std::time::UNIX_EPOCH,
         )
         .unwrap(),
     );
@@ -392,7 +393,9 @@ fn gives_a_call_of_a_base_tool_the_fonts_of_the_renderer() {
     let size = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
     assert_eq!((size(16), size(20)), (200, 300));
 
-    let without = done(f_office_cli::call_tool("convert", arguments, files, None).unwrap());
+    let without = done(
+        f_office_cli::call_tool("convert", arguments, files, None, std::time::UNIX_EPOCH).unwrap(),
+    );
     assert!(without.failed);
     assert!(
         without.text.starts_with("error[no-fonts]: "),

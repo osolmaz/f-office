@@ -85,6 +85,23 @@ describe("Keeper persistence", () => {
     expect(slots.data.size).toBe(0);
   });
 
+  it("renames the kept file and keeps its bytes and view, and renames nothing it does not keep", async () => {
+    const slots = new MemorySlots();
+    const keeper = new Keeper(Promise.resolve(slots), 0);
+    await keeper.rename("none.docx");
+    expect(slots.data.size).toBe(0);
+    await keeper.keep("a.docx", bytes(1, 2));
+    keeper.keepView(VIEW);
+    await keeper.flush();
+    await keeper.rename("Plan.docx");
+    const kept = must(await new Keeper(Promise.resolve(slots)).load());
+    expect([kept.name, [...new Uint8Array(kept.bytes)], kept.view]).toEqual([
+      "Plan.docx",
+      [1, 2],
+      VIEW,
+    ]);
+  });
+
   it("refuses files above limit and survives storage failures", async () => {
     const slots = new MemorySlots();
     const keeper = new Keeper(Promise.resolve(slots));

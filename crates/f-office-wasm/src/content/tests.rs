@@ -139,6 +139,69 @@ fn staged_font_needs_matches_full_layout_across_lists_math_symbols_fields_notes_
 }
 
 #[test]
+fn says_the_font_of_the_text_that_the_layout_writes_into_the_balloons() {
+    use f_office_docx::testing::{WordParts, docx as docx_builder};
+    use std::collections::BTreeSet;
+
+    const CALIBRI: &str = r#"<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr>"#;
+    let commented = format!(
+        r#"<w:p><w:r>{CALIBRI}<w:t>Term</w:t></w:r><w:r><w:commentReference w:id="0"/></w:r></w:p>"#
+    );
+    let formatted = r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:b/><w:rPrChange w:id="1" w:author="Ann"><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr></w:rPrChange></w:rPr><w:t>Fee</w:t></w:r></w:p>"#.to_owned();
+    let comments = format!(
+        r#"<w:comment w:id="0" w:author="Ann" w:initials="A"><w:p><w:r>{CALIBRI}<w:t>Why?</w:t></w:r></w:p></w:comment>"#
+    );
+    let plain = format!(r"<w:p><w:r>{CALIBRI}<w:t>Term</w:t></w:r></w:p>");
+    let to_set = |list: &[FontNeed]| -> BTreeSet<(Option<String>, Vec<String>)> {
+        list.iter()
+            .map(|n| (n.family.clone(), n.tried.clone()))
+            .collect()
+    };
+    let segoe = |list: &[FontNeed]| {
+        list.iter()
+            .any(|need| need.family.as_deref() == Some("Segoe UI"))
+    };
+    // On the default target, Word for Windows prints the balloons, and their own text in Segoe
+    // UI, with all markup only; a document with balloons needs their font in every mode, from
+    // which a viewer or a call may switch to all markup.
+    for mode in ["no-markup", "simple-markup", "all-markup", "original"] {
+        let options = crate::document::options_with_markup(None, None, Some(mode)).unwrap();
+        for (body, comments, balloons) in [
+            (commented.clone(), Some(comments.as_str()), true),
+            (formatted.clone(), None, true),
+            (plain.clone(), None, false),
+        ] {
+            let builder = docx_builder(&body);
+            let bytes = match comments {
+                Some(comments) => {
+                    builder.word_part("rId1", "comments", "comments.xml", "comments", comments)
+                }
+                None => builder,
+            }
+            .zip()
+            .unwrap();
+            let staged = Renderer::fonts_needed(&bytes, &options).unwrap();
+            // The layout with the text's font, which draws the text that a change of formatting
+            // marks, asks for no font that the scan leaves out.
+            let laid = with_carlito()
+                .open_docx(&bytes, &options)
+                .unwrap()
+                .font_needs();
+            let shown = balloons && mode == "all-markup";
+            assert_eq!(
+                (segoe(&staged), segoe(&laid)),
+                (balloons, shown),
+                "{mode}: {body}"
+            );
+            assert!(
+                to_set(&laid).is_subset(&to_set(&staged)),
+                "{mode}: {body}: {laid:?} {staged:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn document_font_needs_resolves_face_names_symbols_and_pan_unicode() {
     use f_office_docx::testing::{WordParts, docx as docx_builder};
     use f_office_fonts::FontDb;

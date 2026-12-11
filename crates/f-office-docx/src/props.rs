@@ -12,23 +12,24 @@ mod tests;
 /// Only the table tests build a border from its parts.
 #[cfg(test)]
 pub use border::BorderParts;
-pub use border::{ArtStyle, Border, Borders, DashStyle, NamedSides, PieceStyle};
+pub use border::{
+    ArtStyle, Border, BorderStyle, Borders, DashStyle, Depth, Gap, LineStyle, NamedSides,
+    PieceStyle, Relief,
+};
 pub(crate) use border::{
-    BORDER_NAMES, Gap, LineStyle, Relief, read_border, read_border_as, read_line_style,
-    read_table_border,
+    BORDER_NAMES, read_border, read_border_as, read_line_style, read_table_border,
 };
 pub(crate) use color::{
-    CellShading, Highlight, HighlightColor, parse_color, read_cell_shading, read_page_color,
-    read_shading,
+    CellShading, Highlight, parse_color, read_cell_shading, read_page_color, read_shading,
 };
-pub use color::{Color, WHITE};
+pub use color::{Color, HighlightColor, WHITE};
 pub use frame::{FrameMark, FramePr, FrameWrap};
 pub(crate) use paragraph::TabMark;
 pub use paragraph::{
     Alignment, HtmlAutoSpacing, Kashidas, LineSpacing, ListLevel, ListRef, MarkChange, ParaProps,
     TabKind, TabStop, TextAlignment,
 };
-pub(crate) use paragraph::{CapturedIndentRun, DisplayLineAlign};
+pub(crate) use paragraph::{CapturedIndentRun, DisplayLineAlign, FirstLineChars};
 pub(crate) use place::{ANCHOR, X_ALIGN, XAlign, Y_ALIGN, YAlign};
 pub use place::{Align, Anchor};
 #[cfg(test)]

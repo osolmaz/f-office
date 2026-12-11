@@ -11,14 +11,15 @@ use f_office_units::count_factor;
 
 use crate::body::{Block, Content, Paragraph};
 use crate::font_choice::FontChoice;
+use crate::layout::markup::{BalloonKinds, balloon_text_props};
 use crate::layout::{
     BodyCursor, Context, EarlierPass, Layout, LayoutState, Pass, list_label_props, mark_run_props,
-    run_format,
 };
 use crate::numbering::Numbering;
 use crate::pass_loop::{PassDecision, PassLoop};
-use crate::props::{ListLevel, ListRef, MarkChange, RunProps};
+use crate::props::{ListLevel, ListRef, RunProps};
 use crate::quirks::Quirks;
+use crate::revisions::RevisionKind;
 use crate::styles::{Styles, TableStyle};
 use crate::text::{Shaper, ShaperSettings};
 use crate::text_addresses::StoryParagraphs;
@@ -80,7 +81,12 @@ impl PreparedDocx {
     }
 
     /// Quickly scans the parsed document for `(asked, tried)` font needs without running a dummy
-    /// full-document layout pass.
+    /// full-document layout pass: the fonts of its text, also that of its comments, and of the
+    /// text that the layout writes itself into the balloons of its comments, deleted table cells
+    /// and changes of formatting, such as the labels that Word for Windows writes in Segoe UI.
+    /// The balloons show with all markup only, but their font is a need in every markup mode
+    /// when the document has comments or changes of formatting: a viewer switches to all markup,
+    /// and a host lays out a call with all markup, with the fonts that it fetched once.
     ///
     /// Fonts asked for by visible text are ordered ahead of fonts asked for only by paragraph
     /// marks or empty runs, matching full-layout font warnings.
@@ -156,7 +162,28 @@ impl PreparedDocx {
         for comment in self.parsed.comments.by_id.values() {
             scan_blocks(&comment.blocks, &scan, None, &mut numbering, &mut collected);
         }
+        self.collect_balloon_needs(&shaper, &mut collected.text);
         collected.into_ordered()
+    }
+
+    /// Adds to `needs` the fonts, as `shaper` finds them, of the text that the layout writes
+    /// itself into the balloons that the document holds in any markup mode: the reader keeps the
+    /// record of the comments and of the tracked changes in every mode, and a deleted cell shows
+    /// only in the body that all markup reads.
+    fn collect_balloon_needs(
+        &self,
+        shaper: &Shaper<'_>,
+        needs: &mut Vec<(Option<String>, Vec<String>)>,
+    ) {
+        let kinds = BalloonKinds {
+            labels: !self.parsed.raw_comments.is_empty()
+                || holds_deleted_cells(&self.parsed.body.blocks),
+            formats: (self.parsed.revisions.iter())
+                .any(|revision| revision.kind == RevisionKind::FormatChange),
+        };
+        for props in balloon_text_props(&self.parsed.styles, &self.parsed.quirks, kinds) {
+            shaper.collect_run_needs(&props, BALLOON_LABEL, needs);
+        }
     }
 
     /// Consumes the prepared document and starts an incremental Page-1-first layout.
@@ -164,6 +191,20 @@ impl PreparedDocx {
     pub fn into_incremental(self) -> IncrementalLayout {
         IncrementalLayout::new(self)
     }
+}
+
+/// Text of the kind that the layout writes into a balloon itself, whose fonts a document needs
+/// where it shows balloons: the start of a comment's label.
+const BALLOON_LABEL: &str = "Commented";
+
+/// Whether `blocks` hold a tracked deletion of a table cell, whose balloon has a label.
+fn holds_deleted_cells(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Paragraph(_) => false,
+        Block::Table(table) => (table.rows.iter())
+            .flat_map(|row| &row.cells)
+            .any(|cell| cell.deletion.is_some() || holds_deleted_cells(&cell.blocks)),
+    })
 }
 
 #[derive(Default)]
@@ -192,7 +233,7 @@ fn has_explicit_font(props: &RunProps) -> bool {
 
 /// What the scan of font needs reads besides the blocks: the document's styles, the shaper
 /// that tries the faces, and the target's quirks, which say which run's format a computed
-/// field's value takes, as in layout ([`run_format`]).
+/// field's value takes, as in layout ([`crate::cascade::run`]).
 struct Scan<'s, 'a> {
     styles: &'s Styles,
     shaper: &'s Shaper<'a>,
@@ -257,26 +298,12 @@ fn collect_list_label_needs(
     shaper: &Shaper<'_>,
     out: &mut CollectedNeeds,
 ) {
-    let flags = paragraph.props.flags();
-    if flags.section_end || flags.continuous_end {
-        return;
-    }
     let ilvl = para_props
         .numbering_level
         .unwrap_or(ListLevel::FIRST)
         .index();
     let list = para_props.numbering.and_then(ListRef::id).zip(ilvl);
-    let original_list = match &paragraph.props.original {
-        Some(original) => {
-            let props = styles.paragraph_properties_without_list_level(original, table_style);
-            let orig_ilvl = props.numbering_level.unwrap_or(ListLevel::FIRST).index();
-            props.numbering.and_then(ListRef::id).zip(orig_ilvl)
-        }
-        None => list,
-    };
-    let change = paragraph.props.mark_change;
-    let new = list.filter(|_| change != Some(MarkChange::Deleted));
-    let original = original_list.filter(|_| change != Some(MarkChange::Inserted));
+    let (new, original) = crate::cascade::counted_lists(styles, paragraph, table_style, list);
     let Some(label) = numbering.next_label(new, original) else {
         return;
     };
@@ -297,12 +324,7 @@ fn scan_run(
     numbering: &mut Numbering,
     out: &mut CollectedNeeds,
 ) {
-    let (style, direct) = run_format(scan.quirks, run);
-    let mut resolved = base_run.clone();
-    if let Some(style_id) = style {
-        scan.styles.apply_character(&mut resolved, style_id);
-    }
-    resolved.apply(&direct);
+    let resolved = crate::cascade::run(scan.styles, scan.quirks, run, base_run);
     let shaper = scan.shaper;
     let mut text = String::new();
     let mut has_visible_item = false;

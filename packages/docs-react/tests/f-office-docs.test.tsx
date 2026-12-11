@@ -592,13 +592,13 @@ describe("<DocsProvider> composable custom header", () => {
     await user.click(screen.getByRole("button", { name: "Pick slow" }));
     await user.click(screen.getByRole("button", { name: "Pick fast" }));
     await waitFor(() => {
-      expect(screen.getByRole("heading").textContent).toBe("fast.docx");
+      expect(screen.getByRole("heading").textContent).toBe("fast");
     });
 
     resolveSlow(new ArrayBuffer(4));
     await Promise.resolve();
     await Promise.resolve();
-    expect(screen.getByRole("heading").textContent).toBe("fast.docx");
+    expect(screen.getByRole("heading").textContent).toBe("fast");
     expect(openedNames).toEqual(["fast.docx"]);
   });
 });

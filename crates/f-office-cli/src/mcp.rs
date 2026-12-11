@@ -58,9 +58,12 @@ expectation or the DOCX file is wrong: edit the file and re-render until foffice
 result.
 A path is absolute, or relative to the server's working folder; the replies give absolute paths.
 The usual job:
-1. read lists the paragraphs and tables of the body with their addresses (such as p12, t2 or \
-t2/r4/c1/p1), pages, styles and text. Pass pages or at for a long document, or revisions and \
-comments to inspect tracked changes and threaded comments.
+1. read lists the paragraphs and tables of the body, the headers and the footers with their \
+addresses (such as p12, t2, t2/r4/c1/p1 or h1/p1), pages, styles, text and formatting: what \
+differs from the defaults that the reply gives, such as alignment, spacing, fonts of runs, list \
+labels, table borders, merges and fills. A header's or a footer's block gives its part and path \
+for edit. Pass pages or at for a long document, or revisions and comments to inspect tracked \
+changes and threaded comments.
 2. convert with to png and no out or outdir draws pages as images in its result (with markup_mode to \
 choose no-markup, simple-markup, all-markup or original). Pass region, a box in points such as \
 read gives, with pages of one page and a higher dpi to look closely at a part of a page. After \
@@ -219,7 +222,8 @@ pub(crate) struct ToolOutput<R> {
     /// The command reply.
     #[serde(flatten)]
     reply: R,
-    /// The warnings of the call, each once with its count.
+    /// The warnings of the call, each once with its count, and with the input file that it is
+    /// about in a call that reads several.
     warnings: Vec<WarningLine>,
     /// The call that the server suggests next, as the tool's name and its arguments, such as
     /// `convert {"file": "/a/report.docx", "to": "png", "pages": {"first": 2, "last": 2}}`.
@@ -301,6 +305,16 @@ pub(crate) struct CallNotes {
 impl Notes for CallNotes {
     fn warning(&mut self, kind: &str, text: &dyn std::fmt::Display, count: u32) {
         self.warnings.warning(kind, text, count);
+    }
+
+    fn file_warning(
+        &mut self,
+        file: &std::path::Path,
+        kind: &str,
+        text: &dyn std::fmt::Display,
+        count: u32,
+    ) {
+        self.warnings.file_warning(file, kind, text, count);
     }
 
     fn progress(&mut self, done: usize, total: usize) {

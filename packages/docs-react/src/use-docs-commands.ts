@@ -13,6 +13,8 @@ export type UseDocsCommandsOptions = {
   exportDocument: (format: ExportFormat) => void;
   closeFile: () => void;
   setDialog: (dialog: ShownDialog | null) => void;
+  /** Turns the title's name into a text field, where the rename is on. */
+  startRename: () => void;
 };
 
 /** Command dispatcher and keyboard shortcut binding for `<DocsProvider>`. */
@@ -24,6 +26,7 @@ export function useDocsCommands({
   exportDocument,
   closeFile,
   setDialog,
+  startRename,
 }: UseDocsCommandsOptions): (id: CommandId) => void {
   const run = useCallback(
     (id: CommandId) => {
@@ -31,6 +34,9 @@ export function useDocsCommands({
       switch (id) {
         case "open":
           pickerRef.current?.click();
+          return;
+        case "rename":
+          startRename();
           return;
         case "print":
           if (element) {
@@ -85,7 +91,7 @@ export function useDocsCommands({
           return;
       }
     },
-    [elementRef, pickerRef, exportDocument, closeFile, setDialog],
+    [elementRef, pickerRef, exportDocument, closeFile, setDialog, startRename],
   );
 
   const takes = (id: CommandId) => available(id, hasFile, hasSelection);

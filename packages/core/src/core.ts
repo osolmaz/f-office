@@ -50,6 +50,7 @@ import type {
   ToolCallOptions,
   ToolCallResult,
   ToolFile,
+  ToolLayoutNeed,
   ToolNeeds,
   TrackChangesOptions,
   WasmInitSource,
@@ -87,6 +88,7 @@ export type {
   ToolCallOptions,
   ToolCallResult,
   ToolFile,
+  ToolLayoutNeed,
   ToolNeeds,
   TrackChangesOptions,
   WasmInitSource,
@@ -513,7 +515,12 @@ export class Renderer implements Disposable {
     options?: ToolCallOptions,
   ): Promise<ToolCallResult> {
     return finishToolCall(
-      this.#raw.callTool(name, JSON.stringify(args), rawToolFiles(files)),
+      this.#raw.callTool(
+        name,
+        JSON.stringify(args),
+        rawToolFiles(files),
+        callTime(options),
+      ),
       options,
     );
   }
@@ -648,8 +655,9 @@ export function redline(
 }
 
 /**
- * What a call of the base tool `name` of `foffice` with `args` needs of its host: whether it lays
- * out pages, and so needs fonts, the files that it reads and the folders that it may write into.
+ * What a call of the base tool `name` of `foffice` with `args` needs of its host: how it stands to
+ * the layout of the pages, which needs fonts, whether it sends HTTP requests, the files that it
+ * reads and the folders that it may write into.
  */
 export function toolNeeds(
   name: string,
@@ -658,7 +666,8 @@ export function toolNeeds(
   const raw = rawToolNeeds(name, JSON.stringify(args));
   try {
     return {
-      layout: raw.layout,
+      layout: layoutNeed(raw.layout),
+      network: raw.network,
       reads: raw.reads,
       folderReads: raw.folderReads,
       folderExtensions: raw.folderExtensions,
@@ -669,10 +678,19 @@ export function toolNeeds(
   }
 }
 
+/** The layout need of `toolNeeds()` that the WebAssembly module names `name`. */
+function layoutNeed(name: string): ToolLayoutNeed {
+  if (name === "required" || name === "optional" || name === "none") {
+    return name;
+  }
+  throw new Error(`a layout need "${name}" that this package does not know`);
+}
+
 /**
  * Runs a call of the base tool `name` of `foffice` with `args` on `files`, without fonts, as a
- * server does, and sends the HTTP requests that the call needs with `options.fetch`: a call that
- * lays out pages fails with the error kind `no-fonts`, and `Renderer.callTool()` runs it instead.
+ * server does, and sends the HTTP requests that the call needs with `options.fetch`: a call whose
+ * layout need is `required` fails with the error kind `no-fonts`, and `Renderer.callTool()` runs
+ * it instead; a call whose need is `optional` gives no page numbers.
  */
 export async function callTool(
   name: string,
@@ -681,9 +699,19 @@ export async function callTool(
   options?: ToolCallOptions,
 ): Promise<ToolCallResult> {
   return finishToolCall(
-    rawCallTool(name, JSON.stringify(args), rawToolFiles(files)),
+    rawCallTool(
+      name,
+      JSON.stringify(args),
+      rawToolFiles(files),
+      callTime(options),
+    ),
     options,
   );
+}
+
+/** The time of a call in milliseconds since 1970: `options.now`, or the host's clock. */
+function callTime(options: ToolCallOptions | undefined): number {
+  return (options?.now ?? new Date()).getTime();
 }
 
 /** The WebAssembly files of a call, which the call takes over. */

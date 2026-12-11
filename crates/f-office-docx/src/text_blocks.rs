@@ -564,6 +564,22 @@ pub(crate) fn text_blocks(
     out
 }
 
+/// The text blocks of `blocks`, the blocks of the story that `story` names, such as the first
+/// header part, in the order of the story, with no pages and with the outline levels that the
+/// paragraphs take from their properties and `styles`. A story other than the body has no
+/// table of contents, so no block has a level of one.
+#[must_use]
+pub(crate) fn story_text_blocks(
+    blocks: &[Block],
+    story: AddressStep,
+    styles: &Styles,
+) -> Vec<TextBlock> {
+    let mut out = Vec::new();
+    let context = (&HashMap::new(), styles, &HashMap::new());
+    add_blocks_indexed(blocks, Some(&Address::top(story)), context, None, &mut out);
+    out
+}
+
 /// Adds the text blocks of `blocks`, the blocks of the body when `within` is none, or else of
 /// the cell at that address, and gives the pages that their lines lie on.
 fn add_blocks_indexed(
@@ -719,69 +735,75 @@ pub(crate) fn number(count: usize) -> NonZeroUsize {
 fn paragraph_text(paragraph: &Paragraph) -> String {
     let mut text = String::new();
     for content in paragraph.runs.iter().flat_map(|run| &run.content) {
-        match content {
-            Content::Text(piece) => text.push_str(piece),
-            Content::Tab | Content::PositionTab { .. } => text.push('\t'),
-            Content::LineBreak
-            | Content::ClearingBreak
-            | Content::PageBreak
-            | Content::ColumnBreak => text.push('\n'),
-            Content::CheckBox(check_box) => {
-                text.push(if check_box.checked { '☒' } else { '☐' });
-            }
-            Content::PageNumber => text.push_str("{PAGE}"),
-            Content::PageCount => text.push_str("{NUMPAGES}"),
-            Content::Date(field) => text.push_str(&field.stored),
-            Content::DocProperty(field) => text.push_str(&field.stored),
-            Content::FileName(field) => text.push_str(&field.stored),
-            Content::StyleRef(field) => text.push_str(&field.stored),
-            Content::PageRef(field) => text.push_str(&field.stored),
-            Content::NumberRef(field) => text.push_str(&field.stored),
-            Content::If(field) => text.push_str(&field.stored),
-            Content::FootnoteReference(..) => text.push_str("{FOOTNOTE}"),
-            Content::EndnoteReference(..) => text.push_str("{ENDNOTE}"),
-            Content::Object { picture, .. } => {
-                text.push_str(if picture.is_some() {
-                    PICTURE_MARKER
-                } else {
-                    "{OBJECT}"
-                });
-            }
-            Content::Drawing(_) | Content::Floating(_) => text.push_str("{DRAWING}"),
-            Content::FieldBegin
-            | Content::FieldLock
-            | Content::DropDown(_)
-            | Content::DropDownMark(_)
-            | Content::FieldCode(_)
-            | Content::FieldSeparate
-            | Content::FieldEnd
-            | Content::Bookmark(_)
-            | Content::FieldMark
-            | Content::HyperlinkEdge
-            | Content::ControlEdge
-            | Content::RemovedEdge
-            | Content::CommentAnchor(_)
-            | Content::FootnoteMark
-            | Content::EndnoteMark
-            | Content::CommentMark
-            | Content::Separator
-            | Content::ContinuationSeparator
-            | Content::Stack(_)
-            | Content::Grown(_)
-            | Content::Radical(_)
-            | Content::Accent(_)
-            | Content::Matrix(_)
-            | Content::MathBar(_)
-            | Content::MathSlash(_)
-            | Content::MathLimit(_)
-            | Content::MathNary(_)
-            | Content::GroupChr(_)
-            | Content::MathBox(_)
-            | Content::Scripts(_)
-            | Content::Advance(_) => {}
-        }
+        push_content_text(&mut text, content);
     }
     text
+}
+
+/// Adds to `text` the text that `content` gives the text of its paragraph, as
+/// [`TextBlockKind::Paragraph`] says: none for a field code, a bookmark and the other content
+/// that gives no text.
+pub(crate) fn push_content_text(text: &mut String, content: &Content) {
+    match content {
+        Content::Text(piece) => text.push_str(piece),
+        Content::Tab | Content::PositionTab { .. } => text.push('\t'),
+        Content::LineBreak | Content::ClearingBreak | Content::PageBreak | Content::ColumnBreak => {
+            text.push('\n');
+        }
+        Content::CheckBox(check_box) => {
+            text.push(if check_box.checked { '☒' } else { '☐' });
+        }
+        Content::PageNumber => text.push_str("{PAGE}"),
+        Content::PageCount => text.push_str("{NUMPAGES}"),
+        Content::Date(field) => text.push_str(&field.stored),
+        Content::DocProperty(field) => text.push_str(&field.stored),
+        Content::FileName(field) => text.push_str(&field.stored),
+        Content::StyleRef(field) => text.push_str(&field.stored),
+        Content::PageRef(field) => text.push_str(&field.stored),
+        Content::NumberRef(field) => text.push_str(&field.stored),
+        Content::If(field) => text.push_str(&field.stored),
+        Content::FootnoteReference(..) => text.push_str("{FOOTNOTE}"),
+        Content::EndnoteReference(..) => text.push_str("{ENDNOTE}"),
+        Content::Object { picture, .. } => {
+            text.push_str(if picture.is_some() {
+                PICTURE_MARKER
+            } else {
+                "{OBJECT}"
+            });
+        }
+        Content::Drawing(_) | Content::Floating(_) => text.push_str("{DRAWING}"),
+        Content::FieldBegin
+        | Content::FieldLock
+        | Content::DropDown(_)
+        | Content::DropDownMark(_)
+        | Content::FieldCode(_)
+        | Content::FieldSeparate
+        | Content::FieldEnd
+        | Content::Bookmark(_)
+        | Content::FieldMark
+        | Content::HyperlinkEdge
+        | Content::ControlEdge
+        | Content::RemovedEdge
+        | Content::CommentAnchor(_)
+        | Content::FootnoteMark
+        | Content::EndnoteMark
+        | Content::CommentMark
+        | Content::Separator
+        | Content::ContinuationSeparator
+        | Content::Stack(_)
+        | Content::Grown(_)
+        | Content::Radical(_)
+        | Content::Accent(_)
+        | Content::Matrix(_)
+        | Content::MathBar(_)
+        | Content::MathSlash(_)
+        | Content::MathLimit(_)
+        | Content::MathNary(_)
+        | Content::GroupChr(_)
+        | Content::MathBox(_)
+        | Content::Scripts(_)
+        | Content::Advance(_) => {}
+    }
 }
 
 mod toc_levels;

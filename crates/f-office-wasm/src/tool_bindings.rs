@@ -6,6 +6,8 @@
 //! their arguments, replies and errors are those of `foffice mcp`; the package's
 //! `foffice-mcp.json` lists them.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use f_office_cli::{
     HttpRequest, HttpResponse, ToolBlock, ToolCall, ToolFile, ToolFiles, ToolNeeds, ToolResult,
 };
@@ -57,11 +59,21 @@ pub struct JsToolNeeds(ToolNeeds);
 
 #[wasm_bindgen(js_class = ToolNeeds)]
 impl JsToolNeeds {
-    /// Whether the call lays out pages, and so needs the fonts of a page.
+    /// How the call stands to the layout of the pages, which needs the fonts of a page:
+    /// `required` (it lays out pages and fails without the fonts), `optional` (it runs without
+    /// the layout, and its reply gives the pages only with it) or `none` (it gains nothing from
+    /// the layout).
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn layout(&self) -> bool {
-        self.0.layout
+    pub fn layout(&self) -> String {
+        self.0.layout.name().to_owned()
+    }
+
+    /// Whether the call sends HTTP requests through the host, as `report` does.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn network(&self) -> bool {
+        self.0.network
     }
 
     /// The files that the call reads, by their paths from the root of the store; a path of
@@ -343,17 +355,33 @@ pub fn tool_needs(name: &str, arguments: &str) -> Result<JsToolNeeds, JsError> {
         .map_err(JsError::from)
 }
 
-/// Starts a call of the tool `name` with `arguments`, a JSON object, on `files`, without fonts:
-/// a call that lays out pages fails with the error kind `no-fonts`.
+/// The time `now_ms`, in milliseconds after 1970 as `Date.getTime()` gives it, which a page
+/// gives a call because WebAssembly in a page has no clock that Rust's standard library reads.
+fn call_time(now_ms: f64) -> Result<SystemTime, JsError> {
+    (Duration::try_from_secs_f64(now_ms / 1000.0).ok())
+        .and_then(|since| UNIX_EPOCH.checked_add(since))
+        .ok_or_else(|| JsError::new("the time of the call is no time after 1970"))
+}
+
+/// Starts a call of the tool `name` with `arguments`, a JSON object, on `files`, without fonts,
+/// at the time `now_ms`, in milliseconds after 1970, which `edit` writes as the date of the
+/// comments and the tracked changes that the call gives none: a call whose layout need is
+/// `required` fails with the error kind `no-fonts`, and one whose need is `optional` gives no
+/// pages.
 ///
 /// # Errors
 ///
-/// Throws when no tool is named `name`, `arguments` are not its arguments, or a file, a folder
-/// or a taken path has no path of the store. A call that fails gives a result whose `failed` is
-/// set.
+/// Throws when no tool is named `name`, `arguments` are not its arguments, `now_ms` is no time
+/// after 1970, or a file, a folder or a taken path has no path of the store. A call that fails
+/// gives a result whose `failed` is set.
 #[wasm_bindgen(js_name = callTool)]
-pub fn call_tool(name: &str, arguments: &str, files: JsToolFiles) -> Result<JsToolCall, JsError> {
-    f_office_cli::call_tool(name, arguments, files.0, None)
+pub fn call_tool(
+    name: &str,
+    arguments: &str,
+    files: JsToolFiles,
+    now_ms: f64,
+) -> Result<JsToolCall, JsError> {
+    f_office_cli::call_tool(name, arguments, files.0, None, call_time(now_ms)?)
         .map(|call| JsToolCall(Some(call)))
         .map_err(JsError::from)
 }
@@ -361,25 +389,29 @@ pub fn call_tool(name: &str, arguments: &str, files: JsToolFiles) -> Result<JsTo
 #[wasm_bindgen(js_class = Renderer)]
 impl JsRenderer {
     /// Starts a call of the tool `name` with `arguments`, a JSON object, on `files`, laid out
-    /// with the renderer's fonts and hyphenation patterns.
+    /// with the renderer's fonts and hyphenation patterns, at the time `now_ms`, in milliseconds
+    /// after 1970, which `edit` writes as the date of the comments and the tracked changes that
+    /// the call gives none.
     ///
     /// # Errors
     ///
     /// Throws when the renderer adds a font, no tool is named `name`, `arguments` are not its
-    /// arguments, or a file, a folder or a taken path has no path of the store. A call that
-    /// fails gives a result whose `failed` is set.
+    /// arguments, `now_ms` is no time after 1970, or a file, a folder or a taken path has no path
+    /// of the store. A call that fails gives a result whose `failed` is set.
     #[wasm_bindgen(js_name = callTool)]
     pub fn call_tool(
         &self,
         name: &str,
         arguments: &str,
         files: JsToolFiles,
+        now_ms: f64,
     ) -> Result<JsToolCall, JsError> {
+        let now = call_time(now_ms)?;
         let layout = self
             .0
             .tool_layout()
             .map_err(|error| JsError::new(&f_office::error_chain(&error)))?;
-        f_office_cli::call_tool(name, arguments, files.0, Some(layout))
+        f_office_cli::call_tool(name, arguments, files.0, Some(layout), now)
             .map(|call| JsToolCall(Some(call)))
             .map_err(JsError::from)
     }

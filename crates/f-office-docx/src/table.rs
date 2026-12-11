@@ -36,6 +36,25 @@ pub struct Table {
     pub source: SourceSpan,
 }
 
+impl Table {
+    /// The number of the table's grid columns: those of its grid (`w:tblGrid`), or, for a
+    /// table without one, those of its widest row with the columns before and after its cells.
+    pub(crate) fn column_count(&self) -> usize {
+        if !self.grid.is_empty() {
+            return self.grid.len();
+        }
+        self.rows
+            .iter()
+            .map(|row| {
+                row.grid_before
+                    + row.cells.iter().map(|c| c.span.get()).sum::<usize>()
+                    + row.grid_after
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// One side of a table or cell border.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -310,6 +329,59 @@ pub enum Region {
     SwCell,
     /// The bottom right cell.
     SeCell,
+}
+
+/// The regions of a table style that format a cell of a table of `rows` rows and `columns` grid
+/// columns whose properties after the cascade are `props`: the cell of the row `row`, from 0,
+/// that covers the grid columns from `first` to before `end`. They come in the order in which they
+/// apply: the whole table, the column bands, the row bands, the first and last column, the first
+/// and last row, and the corner cells. The table's look turns regions on and off. Bands leave out
+/// the first and last rows and columns that have their own formatting.
+pub(crate) fn style_regions(
+    props: &TableProps,
+    (rows, columns): (usize, usize),
+    row: usize,
+    (first, end): (usize, usize),
+) -> Vec<Region> {
+    let look = props.look.unwrap_or_default();
+    let first_row = look.has(Look::FIRST_ROW) && row == 0;
+    let last_row = look.has(Look::LAST_ROW) && row + 1 == rows;
+    let first_col = look.has(Look::FIRST_COLUMN) && first == 0;
+    let last_col = look.has(Look::LAST_COLUMN) && end >= columns;
+    let mut out = vec![Region::WholeTable];
+    if !look.has(Look::NO_COLUMN_BANDS) && !first_col && !last_col {
+        let size = props.column_band.unwrap_or(NonZeroUsize::MIN);
+        let skip = usize::from(look.has(Look::FIRST_COLUMN));
+        let index = first.saturating_sub(skip) / size;
+        out.push(band_region(index, Region::Band1Vert, Region::Band2Vert));
+    }
+    if !look.has(Look::NO_ROW_BANDS) && !first_row && !last_row {
+        let size = props.row_band.unwrap_or(NonZeroUsize::MIN);
+        let index = row.saturating_sub(usize::from(look.has(Look::FIRST_ROW))) / size;
+        out.push(band_region(index, Region::Band1Horz, Region::Band2Horz));
+    }
+    let flags = [
+        (first_col, Region::FirstCol),
+        (last_col, Region::LastCol),
+        (first_row, Region::FirstRow),
+        (last_row, Region::LastRow),
+        (first_row && first_col, Region::NwCell),
+        (first_row && last_col, Region::NeCell),
+        (last_row && first_col, Region::SwCell),
+        (last_row && last_col, Region::SeCell),
+    ];
+    out.extend(
+        flags
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, region)| *region),
+    );
+    out
+}
+
+/// The first or the second kind of band, for a band index from 0.
+pub(crate) fn band_region(index: usize, odd: Region, even: Region) -> Region {
+    if index.is_multiple_of(2) { odd } else { even }
 }
 
 /// `ST_TblStyleOverrideType`, the `w:type` of `w:tblStylePr`.
@@ -654,11 +726,23 @@ impl Row {
 
 /// How a cell takes part in a vertical merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Merge {
     /// The cell starts a merged region.
     Restart,
     /// The cell continues the merged region of the cell above.
     Continue,
+}
+
+impl Merge {
+    /// The merge's name in `ST_Merge`: `restart` or `continue`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Restart => "restart",
+            Self::Continue => "continue",
+        }
+    }
 }
 
 /// `ST_Merge`; a `w:vMerge` without a value continues the region.

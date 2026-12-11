@@ -105,6 +105,15 @@ export class Keeper {
     });
   }
 
+  /** Gives the kept file a new name, and keeps its bytes and its view. */
+  rename(name: string): Promise<void> {
+    return this.#run(undefined, async (slots) => {
+      if (this.#holds) {
+        await slots.write("name", encode(name));
+      }
+    });
+  }
+
   /** Persists the current view once scrolling/zooming settles for the debounce delay. */
   keepView(view: View): void {
     this.#cancel();

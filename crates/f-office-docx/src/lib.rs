@@ -8,8 +8,10 @@
 mod art_pictures;
 mod authors;
 pub mod blank;
+mod block_formats;
 mod body;
 mod buffers;
+mod cascade;
 mod character_class;
 mod chart;
 mod comments;
@@ -621,6 +623,11 @@ pub use art_pictures::{
     ART_PICTURES_REACH_LIMIT, ART_PICTURES_SHAPE_LIMIT, ART_PICTURES_SIZE_LIMIT, ArtPictures,
     ArtPicturesError, ArtPicturesFault,
 };
+pub use block_formats::{
+    BlockFormat, BlockFormats, BorderLine, BorderSide, CellFormat, FieldKind, FontLook,
+    FormattedBlock, Indent, ListItem, ParagraphFormat, ParagraphLook, Spacing, TableFormat,
+    TextSpan, read_block_formats,
+};
 pub use body::ParagraphId;
 pub use body::links::LinkTarget;
 pub use comments::CommentInfo;
@@ -637,8 +644,12 @@ pub use layout::{
     TextCluster,
 };
 pub use lines::{EndHyphen, Fit, Step};
-pub use props::{Alignment, LineSpacing};
+pub use props::{
+    Alignment, BorderStyle, DashStyle, Depth, Gap, HighlightColor, LineSpacing, LineStyle, Relief,
+    Strike, Underline, VerticalAlign,
+};
 pub use revisions::{MarkupMode, PageBox, Revision, RevisionKind};
+pub use table::Merge;
 pub use text_blocks::{Address, AddressError, AddressStep, TextBlock, TextBlockKind};
 pub use text_map::{StoryBookmark, StoryLink, StoryParagraph, TextLine, TextMap, TextStory};
 pub use warnings::{

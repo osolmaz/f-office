@@ -4,7 +4,7 @@
 
 use std::fmt::Display;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use f_office::HyphenationPatterns;
 use f_office_docx::testing::{self, WordParts as _};
@@ -12,8 +12,8 @@ use f_office_docx::testing::{self, WordParts as _};
 use super::{TEST_FONTS, paragraph, two_pages};
 use crate::output::Notes;
 use crate::{
-    HttpRequest, HttpResponse, ToolBlock, ToolCall, ToolCallError, ToolExchange, ToolFile,
-    ToolFiles, ToolLayout, ToolNeeds, ToolResult, call_tool, tool_needs,
+    HttpRequest, HttpResponse, LayoutNeed, ToolBlock, ToolCall, ToolCallError, ToolExchange,
+    ToolFile, ToolFiles, ToolLayout, ToolNeeds, ToolResult, call_tool, tool_needs,
 };
 
 /// Notes that keep nothing.
@@ -69,9 +69,15 @@ fn waiting(call: ToolCall) -> ToolExchange {
     }
 }
 
-/// The result of a call of `name` with `arguments` on `files`, which needs no HTTP request.
+/// The time of the calls of the tests, which the host gives: 2026-12-11T12:00:00Z.
+fn noon() -> SystemTime {
+    UNIX_EPOCH + Duration::from_hours(499_164)
+}
+
+/// The result of a call of `name` with `arguments` on `files` at [`noon`], which needs no HTTP
+/// request.
 fn call(name: &str, arguments: &str, files: ToolFiles, layout: Option<ToolLayout>) -> ToolResult {
-    done(call_tool(name, arguments, files, layout).unwrap())
+    done(call_tool(name, arguments, files, layout, noon()).unwrap())
 }
 
 /// What a call of `name` with `arguments` needs.
@@ -79,11 +85,13 @@ fn needs(name: &str, arguments: &str) -> ToolNeeds {
     tool_needs(name, arguments).unwrap()
 }
 
-/// The needs of a call that lays out when `layout`, reads `reads` and writes into `folders`.
-fn expect(layout: bool, reads: &[&str], folders: &[&str]) -> ToolNeeds {
+/// The needs of a call that stands to the layout as `layout`, sends no HTTP request, reads
+/// `reads` and writes into `folders`.
+fn expect(layout: LayoutNeed, reads: &[&str], folders: &[&str]) -> ToolNeeds {
     let paths = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
     ToolNeeds {
         layout,
+        network: false,
         reads: paths(reads),
         folder_reads: Vec::new(),
         folder_extensions: Vec::new(),
@@ -100,22 +108,88 @@ fn word_extensions() -> Vec<String> {
 fn tells_what_a_call_that_reads_needs_of_its_host() {
     assert_eq!(
         needs("read", r#"{"file": "/Reports/./q3.docx"}"#),
-        expect(false, &["Reports/q3.docx"], &[])
+        expect(LayoutNeed::Optional, &["Reports/q3.docx"], &[])
     );
     assert_eq!(
         needs(
             "read",
             r#"{"file": "q3.docx", "pages": {"first": 2, "last": 2}}"#
         ),
-        expect(true, &["q3.docx"], &[])
+        expect(LayoutNeed::Required, &["q3.docx"], &[])
     );
     assert_eq!(
         needs("check", r#"{"file": "a.docx"}"#),
-        expect(false, &["a.docx"], &[])
+        expect(LayoutNeed::None, &["a.docx"], &[])
     );
     assert_eq!(
         needs("diff", r#"{"before": "a.docx", "after": "b.docx"}"#),
-        expect(true, &["a.docx", "b.docx"], &[])
+        expect(LayoutNeed::Required, &["a.docx", "b.docx"], &[])
+    );
+}
+
+#[test]
+fn tells_how_each_call_stands_to_the_layout_and_whether_it_sends_requests() {
+    for (name, arguments, layout) in [
+        ("new", r#"{"file": "a.docx"}"#, LayoutNeed::None),
+        ("check", r#"{"file": "a.docx"}"#, LayoutNeed::None),
+        (
+            "read",
+            r#"{"file": "a.docx", "part": "word/styles.xml", "at": "w:styles"}"#,
+            LayoutNeed::None,
+        ),
+        ("read", r#"{"file": "a.docx"}"#, LayoutNeed::Optional),
+        (
+            "read",
+            r#"{"file": "a.docx", "comments": true}"#,
+            LayoutNeed::Optional,
+        ),
+        (
+            "read",
+            r#"{"file": "a.docx", "revisions": true, "pages": {"first": 1, "last": 1}}"#,
+            LayoutNeed::Required,
+        ),
+        (
+            "edit",
+            r#"{"file": "a.docx", "edits": [], "out": "b.docx"}"#,
+            LayoutNeed::Optional,
+        ),
+        (
+            "edit",
+            r#"{"file": "a.docx", "edits": [], "dry_run": true}"#,
+            LayoutNeed::Optional,
+        ),
+        (
+            "edit",
+            r#"{"file": "a.docx", "edits": [], "out": "b.docx", "refresh_fields": true}"#,
+            LayoutNeed::Required,
+        ),
+        (
+            "redline",
+            r#"{"original": "a.docx", "revised": "b.docx", "out": "c.docx", "author": "A"}"#,
+            LayoutNeed::Optional,
+        ),
+        (
+            "convert",
+            r#"{"file": "a.docx", "to": "pdf", "outdir": "PDF"}"#,
+            LayoutNeed::Required,
+        ),
+        (
+            "diff",
+            r#"{"before": "a.docx", "after": "b.docx"}"#,
+            LayoutNeed::Required,
+        ),
+        ("report", r#"{"file": "a.docx"}"#, LayoutNeed::Optional),
+    ] {
+        let needed = needs(name, arguments);
+        assert_eq!(
+            (needed.layout, needed.network),
+            (layout, name == "report"),
+            "{name} {arguments}"
+        );
+    }
+    assert_eq!(
+        [LayoutNeed::Required, LayoutNeed::Optional, LayoutNeed::None].map(LayoutNeed::name),
+        ["required", "optional", "none"]
     );
 }
 
@@ -123,21 +197,21 @@ fn tells_what_a_call_that_reads_needs_of_its_host() {
 fn tells_what_a_call_that_writes_needs_of_its_host() {
     assert_eq!(
         needs("new", r#"{"file": "blank.docx"}"#),
-        expect(false, &[], &[""])
+        expect(LayoutNeed::None, &[], &[""])
     );
     assert_eq!(
         needs(
             "edit",
             r#"{"file": "a.docx", "edits": [], "out": "Out/b.docx", "refresh_fields": true}"#
         ),
-        expect(true, &["a.docx"], &["Out"])
+        expect(LayoutNeed::Required, &["a.docx"], &["Out"])
     );
     assert_eq!(
         needs(
             "redline",
             r#"{"original": "a.docx", "revised": "b.docx", "out": "c.docx", "author": "A"}"#
         ),
-        expect(false, &["a.docx", "b.docx"], &[""])
+        expect(LayoutNeed::Optional, &["a.docx", "b.docx"], &[""])
     );
     assert_eq!(
         needs(
@@ -147,7 +221,7 @@ fn tells_what_a_call_that_writes_needs_of_its_host() {
         ToolNeeds {
             folder_reads: vec!["a.docx".to_owned()],
             folder_extensions: word_extensions(),
-            ..expect(true, &["a.docx"], &["Pages"])
+            ..expect(LayoutNeed::Required, &["a.docx"], &["Pages"])
         }
     );
 }
@@ -167,7 +241,7 @@ fn refuses_an_unknown_tool_and_arguments_of_another_tool() {
             "{name} {arguments}"
         );
         assert!(matches!(
-            call_tool(name, arguments, ToolFiles::new(), None),
+            call_tool(name, arguments, ToolFiles::new(), None, noon()),
             Err(ToolCallError::Arguments(_))
         ));
     }
@@ -194,7 +268,7 @@ fn refuses_a_file_of_the_host_out_of_the_store() {
     let mut outside = ToolFiles::new();
     outside.files.push(ToolFile::new("../a.docx", Vec::new()));
     assert!(matches!(
-        call_tool("check", r#"{"file": "a.docx"}"#, outside, None),
+        call_tool("check", r#"{"file": "a.docx"}"#, outside, None, noon()),
         Err(ToolCallError::Files(_))
     ));
 }
@@ -331,6 +405,101 @@ fn lays_out_only_with_the_fonts_of_the_host() {
     assert_eq!(reply(&read)["page_count"], 2);
 }
 
+#[test]
+fn gives_the_pages_of_a_call_whose_layout_is_optional_only_with_the_layout() {
+    let edit = r#"{"file": "a.docx", "out": "b.docx",
+        "edits": [{"op": "replace", "at": "p1", "text": "Title", "value": "Name"}]}"#;
+    let redline = r#"{"original": "a.docx", "revised": "a.docx", "out": "c.docx", "author": "A"}"#;
+    for layout in [None, Some(layout())] {
+        let laid = layout.is_some();
+        let edited = call(
+            "edit",
+            edit,
+            files("a.docx", docx(&two_pages())),
+            layout.clone(),
+        );
+        let edited = reply(&edited);
+        let pages = if laid {
+            2.into()
+        } else {
+            serde_json::Value::Null
+        };
+        assert_eq!(edited["pages_before"], pages, "{edited}");
+        assert_eq!(edited["pages_after"], pages, "{edited}");
+        let redlined = call(
+            "redline",
+            redline,
+            files("a.docx", docx(&two_pages())),
+            layout,
+        );
+        assert_eq!(reply(&redlined)["pages"], pages);
+    }
+}
+
+/// The dates of the comments and of the tracked changes of the file that `edit` with the
+/// arguments `arguments` writes from a file of three paragraphs, as `read` gives them.
+fn edited_dates(arguments: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let body = format!(
+        "{}{}{}",
+        paragraph("", "Payment is due within 30 days."),
+        paragraph("", "Governing law is New York."),
+        paragraph("", "Notices go to the address above.")
+    );
+    let edited = call("edit", arguments, files("a.docx", docx(&body)), None);
+    reply(&edited);
+    let [written] = edited.written.as_slice() else {
+        panic!("one file: {:?}", edited.written);
+    };
+    let read = call(
+        "read",
+        r#"{"file": "b.docx", "revisions": true, "comments": true}"#,
+        files("b.docx", written.bytes.clone()),
+        None,
+    );
+    let read = reply(&read);
+    let dates = |field: &str| {
+        (read[field].as_array().unwrap().iter())
+            .map(|item| item["date"].clone())
+            .collect()
+    };
+    (dates("comments"), dates("revisions"))
+}
+
+#[test]
+fn dates_comments_and_tracked_changes_with_the_date_of_the_call_or_its_time() {
+    let edits = r#""edits": [
+        {"op": "replace", "at": "p1", "text": "30 days", "value": "45 days"},
+        {"op": "add", "at": "p2", "text": "New York", "comment": {"value": "Verify venue."}},
+        {"op": "add", "at": "p3", "text": "Notices",
+            "comment": {"value": "Own date.", "date": "2026-01-02T03:04:05Z"}}
+    ]"#;
+    let (comments, revisions) = edited_dates(&format!(
+        r#"{{"file": "a.docx", "out": "b.docx", "author": "Ann", "track_changes": true, {edits}}}"#
+    ));
+    assert_eq!(
+        comments,
+        ["2026-12-11T12:00:00Z", "2026-01-02T03:04:05Z"].map(serde_json::Value::from)
+    );
+    assert_ne!(revisions, Vec::<serde_json::Value>::new());
+    assert!(
+        revisions.iter().all(|date| date == "2026-12-11T12:00:00Z"),
+        "{revisions:?}"
+    );
+
+    let (comments, revisions) = edited_dates(&format!(
+        r#"{{"file": "a.docx", "out": "b.docx", "author": "Ann", "track_changes": true,
+            "date": "2026-05-06T07:08:09Z", {edits}}}"#
+    ));
+    assert_eq!(
+        comments,
+        ["2026-05-06T07:08:09Z", "2026-01-02T03:04:05Z"].map(serde_json::Value::from)
+    );
+    assert!(
+        revisions.iter().all(|date| date == "2026-05-06T07:08:09Z"),
+        "{revisions:?}"
+    );
+}
+
 /// The files of a host's folder `Reports`: Word files at two depths, a lock file of Word and a
 /// PDF file, which a call that reads the folder passes over.
 const FOLDER_FILES: [&str; 5] = [
@@ -403,6 +572,50 @@ fn converts_a_folder_of_the_host_as_foffice_converts_a_local_folder() {
         })
         .collect();
     assert_eq!(blocks, local_paths);
+}
+
+/// A paragraph in a family that no test font has, whose text another font draws.
+const MISSING_FONT: &str = r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Nonesuch Sans" w:hAnsi="Nonesuch Sans"/></w:rPr><w:t>Total</w:t></w:r></w:p>"#;
+
+#[test]
+fn names_the_file_of_each_warning_of_a_folder_once_for_each_file() {
+    let mut folder = ToolFiles::new();
+    folder.folders.push("Reports".to_owned());
+    for path in ["Reports/a.docx", "Reports/Q4/b.docx"] {
+        let body = format!("{MISSING_FONT}{}", two_pages());
+        folder.files.push(ToolFile::new(path, docx(&body)));
+    }
+    let converted = call(
+        "convert",
+        r#"{"file": "Reports", "to": "png", "outdir": "Pages", "dpi": 24}"#,
+        folder,
+        Some(layout()),
+    );
+    let warnings = reply(&converted)["warnings"].as_array().unwrap().clone();
+    let named = |file: &str| -> Vec<&serde_json::Value> {
+        (warnings.iter())
+            .filter(|warning| warning["file"] == file)
+            .collect()
+    };
+    for file in ["Reports/a.docx", "Reports/Q4/b.docx"] {
+        let own = named(file);
+        assert!(
+            (own.iter()).any(|warning| (warning["message"].as_str())
+                .is_some_and(|message| message.contains("Nonesuch Sans"))),
+            "{file}: {warnings:?}"
+        );
+        let mut seen = std::collections::HashSet::new();
+        for warning in own {
+            assert!(
+                seen.insert((warning["kind"].to_string(), warning["message"].to_string())),
+                "a warning of {file} twice: {warnings:?}"
+            );
+        }
+    }
+    assert!(
+        warnings.iter().all(|warning| warning.get("file").is_some()),
+        "{warnings:?}"
+    );
 }
 
 #[test]
@@ -510,7 +723,7 @@ fn queued() -> serde_json::Value {
 /// The start of a call of `report` with `arguments` on the file `a.docx`.
 fn start_report(arguments: &str) -> ToolExchange {
     let files = files("a.docx", docx(&two_pages()));
-    waiting(call_tool("report", arguments, files, None).unwrap())
+    waiting(call_tool("report", arguments, files, None, noon()).unwrap())
 }
 
 #[test]
@@ -518,7 +731,7 @@ fn reports_through_the_requests_that_the_host_sends() {
     let arguments = r#"{"file": "Drafts/contract.docx", "pages": "2", "access": "public-link",
         "note": "Table splits early", "wait": true, "endpoint": "https://checks.example/"}"#;
     let files = files("Drafts/contract.docx", docx(&two_pages()));
-    let posting = waiting(call_tool("report", arguments, files, None).unwrap());
+    let posting = waiting(call_tool("report", arguments, files, None, noon()).unwrap());
     check_upload(posting.request());
     let polling = waiting(posting.respond(Ok(answered(201, &created()))));
     check_poll(polling.request(), Duration::ZERO);

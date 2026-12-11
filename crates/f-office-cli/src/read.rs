@@ -1,11 +1,21 @@
-//! `foffice read`: the paragraphs and tables of the body with their addresses, paths, pages,
-//! styles and text, or the XML of one element of a part.
+//! `foffice read`: the paragraphs and tables of the body, the headers and the footers with
+//! their addresses, paths, pages, styles, text and formatting, or the XML of one element of a
+//! part.
 
+mod formats;
+
+use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use f_office::edit;
-use f_office::{Address, CommentInfo, MarkupMode, PageBox, Revision, TextBlock, TextBlockKind};
+use f_office::{
+    Address, AddressStep, BlockFormat, BlockFormats, CommentInfo, FormattedBlock, MarkupMode,
+    PageBox, ParagraphFormat, Revision, TextBlockKind, TextStory,
+};
 use serde::Serialize;
+
+use self::formats::{CellReply, FontReply, ListReply, ParagraphReply, RunReply, Sides};
 
 use crate::Done;
 use crate::args::{PageRange, ReadArgs, ReadAt};
@@ -54,8 +64,8 @@ impl ReadRequest {
 #[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub(crate) enum ReadReply {
-    /// The blocks of the body.
-    Blocks(BlocksReply),
+    /// The blocks of the body, the headers and the footers.
+    Blocks(Box<BlocksReply>),
     /// The nodes of a part that a path matches.
     Nodes(NodesReply),
     /// The tracked revisions and/or threaded comments of the document.
@@ -150,58 +160,120 @@ pub(crate) struct CommentItem {
     pub(crate) boxes: Option<Vec<BoxItem>>,
 }
 
-/// The blocks of the body, with the document's page count.
+/// The blocks of the body, the headers and the footers, with the document's page count and the
+/// formatting that a paragraph has without properties of its own.
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub(crate) struct BlocksReply {
     /// The pages of the document, or none when the host has no fonts.
     pub(crate) page_count: Option<usize>,
-    /// The blocks, in the order of the document.
+    /// The formatting of a paragraph of the default paragraph style without properties of its
+    /// own: the document defaults and that style. A block gives only what differs from it.
+    pub(crate) defaults: Defaults,
+    /// The blocks: those of the body, then those of each header and of each footer, each in
+    /// the order of its story.
     pub(crate) blocks: Vec<Block>,
 }
 
-/// A paragraph or a table of the body, with its address, the path of its element and its
-/// pages.
+/// The formatting of a paragraph without properties of its own, in full.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub(crate) struct Defaults {
+    /// The ID of the default paragraph style (w:styleId), which a paragraph without a style
+    /// takes.
+    pub(crate) style: Option<String>,
+    /// The name of the default paragraph style as the styles part writes it (w:name).
+    pub(crate) style_name: Option<String>,
+    /// Its paragraph formatting.
+    pub(crate) paragraph: ParagraphReply,
+    /// Its font.
+    pub(crate) font: FontReply,
+}
+
+/// A paragraph or a table of the body, a header or a footer, with its address, the path of its
+/// element, its pages and its formatting where it differs from the defaults.
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum Block {
     /// A paragraph.
     Paragraph {
-        /// Its address, such as `p12`.
+        /// Its address, such as `p12`, or `h1/p2` in the first header.
         address: String,
-        /// The path of its element in the main document part, such as
-        /// `w:document/w:body/w:p[12]`, as a patch operation and `read` with `part` take it, or
-        /// none when it has none.
+        /// The part that holds it, such as word/header1.xml, when it is not the main document
+        /// part. An edit names its element by this part and its path.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        part: Option<String>,
+        /// The path of its element in its part, such as `w:document/w:body/w:p[12]`, as a
+        /// patch operation and `read` with `part` take it, or none when it has none.
         path: Option<String>,
         /// The pages that its lines lie on, from 1, or none.
         pages: Option<PageRange>,
-        /// The ID of its paragraph style, if it has one.
+        /// The ID of its paragraph style (w:styleId), if it names one.
         style: Option<String>,
+        /// The name of the style that it takes, as the styles part writes it (w:name), such as
+        /// "heading 1", when it names a style: the default paragraph style's where the part
+        /// defines no style of that ID.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        style_name: Option<String>,
         /// Its text.
         text: String,
+        /// Its paragraph formatting where it differs from the defaults: after its style, its
+        /// list level and its own properties.
+        #[serde(skip_serializing_if = "formats::is_default")]
+        paragraph: Box<ParagraphReply>,
+        /// The font of its text where all of it has one font, as Word's Font dialog shows it
+        /// for the whole paragraph, or else the font that its styles give its text, where it
+        /// differs from the defaults.
+        #[serde(skip_serializing_if = "formats::is_default")]
+        font: FontReply,
+        /// The list that numbers it, with its label.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        list: Option<ListReply>,
+        /// Its text in runs of one font each, with the properties that differ from its font;
+        /// none when all of its text is in its font and shows no field.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        runs: Option<Vec<RunReply>>,
     },
     /// A table.
     Table {
         /// Its address, such as `t2`.
         address: String,
-        /// The path of its element in the main document part, such as
-        /// `w:document/w:body/w:p[12]`, as a patch operation and `read` with `part` take it, or
-        /// none when it has none.
+        /// The part that holds it, when it is not the main document part.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        part: Option<String>,
+        /// The path of its element in its part, such as `w:document/w:body/w:tbl`, as a patch
+        /// operation and `read` with `part` take it, or none when it has none.
         path: Option<String>,
         /// The pages that the lines of its cells lie on, from 1, or none.
         pages: Option<PageRange>,
         /// The number of its rows.
         rows: usize,
+        /// The ID of its table style (w:styleId), if it names one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        style: Option<String>,
+        /// The name of the table style that it takes, as the styles part writes it, such as
+        /// "Table Grid".
+        #[serde(skip_serializing_if = "Option::is_none")]
+        style_name: Option<String>,
+        /// The sides of its borders that its style and its own properties set.
+        #[serde(skip_serializing_if = "formats::is_default")]
+        borders: Sides,
+        /// Its cells that span columns, take part in a vertical merge, or have a fill or
+        /// borders of their own; their paragraphs follow the table as blocks.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        cells: Vec<CellReply>,
     },
     /// A block of another kind.
     #[serde(untagged)]
     Other {
         /// Its address.
         address: String,
-        /// The path of its element in the main document part, such as
-        /// `w:document/w:body/w:p[12]`, as a patch operation and `read` with `part` take it, or
-        /// none when it has none.
+        /// The part that holds it, when it is not the main document part.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        part: Option<String>,
+        /// The path of its element in its part, as a patch operation and `read` with `part`
+        /// take it, or none when it has none.
         path: Option<String>,
         /// The pages that its lines lie on, from 1, or none.
         pages: Option<PageRange>,
@@ -209,26 +281,43 @@ pub(crate) enum Block {
 }
 
 impl Block {
-    /// The block of `block`, whose element has the path `path`.
-    fn of(block: &TextBlock, path: Option<String>) -> Self {
-        let address = block.address.to_string();
-        let pages = block.page_indices.as_ref().and_then(PageRange::of_indices);
-        match &block.kind {
-            TextBlockKind::Paragraph { style, text } => Self::Paragraph {
+    /// The block of `block`, whose lines lie on `pages`, with the formatting that differs from
+    /// `defaults`.
+    fn of(block: &FormattedBlock, defaults: &ParagraphFormat, pages: Option<PageRange>) -> Self {
+        let address = block.block.address.to_string();
+        let part = (!block.block.address.in_body()).then(|| block.part.clone());
+        let path = block.path.clone();
+        match (&block.block.kind, &block.format) {
+            (TextBlockKind::Paragraph { style, text }, BlockFormat::Paragraph(format)) => {
+                let font = formats::text_font(&format.spans, &format.font);
+                Self::Paragraph {
+                    address,
+                    part,
+                    path,
+                    pages,
+                    style: style.clone(),
+                    style_name: style.as_ref().and(format.style_name.clone()),
+                    text: text.clone(),
+                    paragraph: Box::new(ParagraphReply::of(&format.look, Some(&defaults.look))),
+                    font: FontReply::of(font, Some(&defaults.font)),
+                    list: format.list.as_ref().map(ListReply::of),
+                    runs: formats::runs(&format.spans, font),
+                }
+            }
+            (TextBlockKind::Table { rows }, BlockFormat::Table(format)) => Self::Table {
                 address,
-                path,
-                pages,
-                style: style.clone(),
-                text: text.clone(),
-            },
-            TextBlockKind::Table { rows } => Self::Table {
-                address,
+                part,
                 path,
                 pages,
                 rows: *rows,
+                style: format.style.clone(),
+                style_name: format.style_name.clone(),
+                borders: Sides::of(&format.borders),
+                cells: formats::cells(&format.cells),
             },
             _ => Self::Other {
                 address,
+                part,
                 path,
                 pages,
             },
@@ -249,6 +338,15 @@ impl Block {
         match self {
             Self::Paragraph { path, .. } | Self::Table { path, .. } | Self::Other { path, .. } => {
                 path.as_deref()
+            }
+        }
+    }
+
+    /// The part that holds it, when it is not the main document part.
+    fn part(&self) -> Option<&str> {
+        match self {
+            Self::Paragraph { part, .. } | Self::Table { part, .. } | Self::Other { part, .. } => {
+                part.as_deref()
             }
         }
     }
@@ -347,60 +445,100 @@ pub(crate) fn execute(
         Some(_) => Opened::laid(document::open(&request.file, context, notes)?),
         None => document::open_for_text(&request.file, MarkupMode::NoMarkup, context, notes)?,
     };
-    let all = document.text_blocks();
-    let paths = paths(&request.file, all, context)?;
-    let blocks: Vec<(&TextBlock, Option<String>)> = match &request.at {
+    let formats = document::block_formats(&request.file, context)?;
+    let pages = block_pages(&document);
+    let all: Vec<(&FormattedBlock, Option<PageRange>)> = (formats.blocks.iter())
+        .map(|block| {
+            let indices = pages.get(&block.block.address.to_string());
+            (block, indices.and_then(PageRange::of_indices))
+        })
+        .collect();
+    let blocks = match &request.at {
         Some(ReadAt::Block(at)) => {
-            let within: Vec<_> = (all.iter().zip(paths))
-                .filter(|(block, _)| holds(at, &block.address))
+            let within: Vec<_> = (all.into_iter())
+                .filter(|(block, _)| holds(at, &block.block.address))
                 .collect();
             if within.is_empty() {
-                return Err(not_found(at, all, &request.file));
+                return Err(not_found(at, &formats, &request.file));
             }
             within
         }
-        _ => all.iter().zip(paths).collect(),
+        _ => all,
     };
-    let blocks: Vec<(&TextBlock, Option<String>)> = match (request.pages, document.page_count()) {
+    let blocks = match (request.pages, document.page_count()) {
         (Some(pages), Some(count)) => {
             let span = page_span(Some(pages), count)?;
-            let (first, last) = (span.start().saturating_sub(1), span.end().saturating_sub(1));
             (blocks.into_iter())
-                .filter(|(block, _)| {
-                    (block.page_indices.as_ref())
-                        .is_some_and(|indices| *indices.start() <= last && *indices.end() >= first)
-                })
+                .filter(|(_, pages)| pages.is_some_and(|pages| overlaps(pages, &span)))
                 .collect()
         }
         _ => blocks,
     };
+    let defaults = &formats.defaults;
     let blocks: Vec<Block> = (blocks.into_iter())
-        .map(|(block, path)| Block::of(block, path))
+        .map(|(block, pages)| Block::of(block, defaults, pages))
         .collect();
     let next = span(&blocks).map(|pages| Next::PageImages {
         file: request.file.clone(),
         pages,
     });
     Ok(Done {
-        reply: ReadReply::Blocks(BlocksReply {
+        reply: ReadReply::Blocks(Box::new(BlocksReply {
             page_count: document.page_count(),
+            defaults: Defaults {
+                style: formats.default_style.clone(),
+                style_name: defaults.style_name.clone(),
+                paragraph: ParagraphReply::of(&defaults.look, None),
+                font: FontReply::of(&defaults.font, None),
+            },
             blocks,
-        }),
+        })),
         next,
     })
 }
 
-/// The path of the element of each block of `blocks`, the blocks of `file`, in the main
-/// document part.
-fn paths(
-    file: &Path,
-    blocks: &[TextBlock],
-    context: &Context,
-) -> Result<Vec<Option<String>>, Failure> {
-    let bytes = document::read(file, context)?;
-    let layered = context.layered()?;
-    f_office::text_block_paths(&bytes, blocks, &f_office::Limits::default())
-        .map_err(|error| Failure::of_document(file, &error, layered))
+/// Whether the pages `pages` and the pages `span`, both from 1, share a page.
+fn overlaps(pages: PageRange, span: &RangeInclusive<usize>) -> bool {
+    pages.first().get() <= *span.end() && pages.last().get() >= *span.start()
+}
+
+/// The pages, from 0, that the lines of each block of `document` lie on, by the block's
+/// address: of the body's blocks, and in a laid out document of the blocks of the headers and
+/// footers, each from the first to the last page that shows it.
+fn block_pages(document: &Opened) -> HashMap<String, RangeInclusive<usize>> {
+    let mut pages: HashMap<String, RangeInclusive<usize>> = (document.text_blocks().iter())
+        .filter_map(|block| Some((block.address.to_string(), block.page_indices.clone()?)))
+        .collect();
+    let Opened::Laid(laid) = document else {
+        return pages;
+    };
+    for page in 0..laid.pages().len() {
+        let stories = [TextStory::Header { page }, TextStory::Footer { page }];
+        for paragraph in stories.into_iter().flat_map(|story| laid.story_text(story)) {
+            for address in paragraph.address.iter().flat_map(blocks_holding) {
+                let span = pages.entry(address).or_insert(page..=page);
+                *span = (*span.start()).min(page)..=(*span.end()).max(page);
+            }
+        }
+    }
+    pages
+}
+
+/// The addresses of the paragraph at `address` and of the tables that hold it.
+fn blocks_holding(address: &Address) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut steps = address.steps().iter().copied();
+    let Some(first) = steps.next() else {
+        return out;
+    };
+    let mut at = Address::top(first);
+    for step in steps {
+        at = at.then(step);
+        if matches!(step, AddressStep::Paragraph(_) | AddressStep::Table(_)) {
+            out.push(at.to_string());
+        }
+    }
+    out
 }
 
 /// Each node of `part` that `path` matches, with its own path, which an operation can take as
@@ -472,12 +610,19 @@ fn print(reply: &ReadReply, out: &mut Out<'_>) {
             }
         }
         (ReadReply::Blocks(blocks), Format::Agent) => {
-            out.data("address\tpath\tkind\tpages\tstyle\ttext");
+            out.data("address\tpath\tkind\tpages\tstyle\ttext\tpart\tformat");
             for block in &blocks.blocks {
                 let row = Row::of(block);
                 out.data(format_args!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
-                    row.address, row.path, row.kind, row.pages, row.style, row.text
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    row.address,
+                    row.path,
+                    row.kind,
+                    row.pages,
+                    row.style,
+                    row.text,
+                    row.part,
+                    row.format
                 ));
             }
         }
@@ -697,21 +842,26 @@ fn holds(at: &Address, address: &Address) -> bool {
 }
 
 /// The failure of an address that names no block, with the blocks that the body has.
-fn not_found(at: &Address, all: &[TextBlock], file: &Path) -> Failure {
+fn not_found(at: &Address, formats: &BlockFormats, file: &Path) -> Failure {
     let top = |kind: fn(&TextBlockKind) -> bool| {
-        all.iter()
-            .filter(|block| block.address.steps().len() == 1 && kind(&block.kind))
+        (formats.blocks.iter())
+            .filter(|block| block.block.address.steps().len() == 1 && kind(&block.block.kind))
             .count()
     };
     let paragraphs = top(|kind| matches!(kind, TextBlockKind::Paragraph { .. }));
     let tables = top(|kind| matches!(kind, TextBlockKind::Table { .. }));
+    let missing = if at.in_body() {
+        format!(
+            "the body has no block at {at}: it has {paragraphs} paragraphs (p1 to \
+             p{paragraphs}) and {tables} tables at its top; `"
+        )
+    } else {
+        format!("the document has no block at {at}; `")
+    };
     Failure::of(
         ErrorKind::AddressNotFound,
         vec![
-            text(format!(
-                "the body has no block at {at}: it has {paragraphs} paragraphs (p1 to \
-                 p{paragraphs}) and {tables} tables at its top; `"
-            )),
+            text(missing),
             Piece::Read(file.to_path_buf()),
             text("` lists every address"),
         ],
@@ -726,6 +876,8 @@ struct Row<'b> {
     pages: String,
     style: std::borrow::Cow<'b, str>,
     text: std::borrow::Cow<'b, str>,
+    part: std::borrow::Cow<'b, str>,
+    format: String,
 }
 
 impl<'b> Row<'b> {
@@ -752,12 +904,59 @@ impl<'b> Row<'b> {
                 .map_or_else(String::new, |pages| pages.to_string()),
             style,
             text,
+            part: escaped(block.part().unwrap_or("")),
+            format: escaped(&summary(block)).into_owned(),
         }
     }
 }
 
+/// The formatting of `block` on one line: each property that its reply gives as `name=value`,
+/// those of its list and its borders after `list.` and `borders.`, and the numbers of its runs
+/// and its cells, separated by `; `.
+fn summary(block: &Block) -> String {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(block) else {
+        return String::new();
+    };
+    let mut words = Vec::new();
+    for (key, value) in &fields {
+        match (key.as_str(), value) {
+            ("style_name", value) => words.push(format!("{key}={}", plain(value))),
+            ("paragraph" | "font", value) => flatten("", value, &mut words),
+            ("list" | "borders", value) => flatten(&format!("{key}."), value, &mut words),
+            ("runs" | "cells", serde_json::Value::Array(items)) => {
+                words.push(format!("{key}={}", items.len()));
+            }
+            _ => {}
+        }
+    }
+    words.join("; ")
+}
+
+/// Adds each property of `value` to `words` as `name=value`, its name after `prefix`, and the
+/// properties of an object in it after its name and a dot.
+fn flatten(prefix: &str, value: &serde_json::Value, words: &mut Vec<String>) {
+    let serde_json::Value::Object(fields) = value else {
+        return;
+    };
+    for (key, value) in fields {
+        match value {
+            serde_json::Value::Object(_) => flatten(&format!("{prefix}{key}."), value, words),
+            value => words.push(format!("{prefix}{key}={}", plain(value))),
+        }
+    }
+}
+
+/// A value of the reply as plain text: a string without its quotes, null as `-`.
+fn plain(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => "-".to_owned(),
+        value => value.to_string(),
+    }
+}
+
 /// Writes the blocks as readable lines: the address, the path, the pages and the style in
-/// columns as wide as their widest value, then the text.
+/// columns as wide as their widest value, then the text and its formatting.
 fn human(blocks: &[Block], out: &mut Out<'_>) {
     let rows: Vec<Row<'_>> = blocks.iter().map(Row::of).collect();
     let width = |field: fn(&Row<'_>) -> usize| rows.iter().map(field).max().unwrap_or(0);
@@ -778,8 +977,13 @@ fn human(blocks: &[Block], out: &mut Out<'_>) {
         } else {
             row.text.to_string()
         };
+        let format = if row.format.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", p.dim(format_args!("[{}]", row.format)))
+        };
         out.data(format_args!(
-            "{}  {}  {}  {}  {text}",
+            "{}  {}  {}  {}  {text}{format}",
             p.accent(format_args!("{:address$}", row.address)),
             p.dim(format_args!("{at:path$}")),
             p.dim(format_args!("{page:>pages$}")),

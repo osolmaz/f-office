@@ -3063,7 +3063,7 @@ pub(in crate::layout) fn bottom_border_space_after_joined(quirks: &Quirks) -> bo
 /// side from the nearest level of the cascade that names it, where the target takes them so
 /// (`BorderSides::EachSide`); under `WholeElement` they keep the whole `w:pBdr` of the nearest
 /// level that has one.
-pub(in crate::layout) fn take_border_sides(quirks: &Quirks, props: &mut ParaProps) {
+pub(crate) fn take_border_sides(quirks: &Quirks, props: &mut ParaProps) {
     // quirk: BorderSides::EachSide (src/quirks.rs)
     if quirks.border_sides == BorderSides::EachSide {
         props.take_border_sides();

@@ -49,7 +49,8 @@ pub(crate) struct EditRequest {
     pub(crate) author: Option<String>,
     /// Whether to record content edits as tracked revisions (`w:ins` / `w:del`).
     pub(crate) track_changes: bool,
-    /// Optional ISO 8601 UTC timestamp for tracked revisions.
+    /// The ISO 8601 UTC timestamp of the comments and the tracked revisions that name none; the
+    /// time of the call when not given.
     pub(crate) date: Option<String>,
     /// Whether to ensure `<w:trackRevisions/>` is enabled in `word/settings.xml`.
     pub(crate) enable_track_revisions: bool,
@@ -165,7 +166,8 @@ pub(crate) fn execute(
     check_paths(request, context, target)?;
     let bytes = document::read(&request.file, context)?;
     let limits = context.limits;
-    let parsed = parse_list(request, context)?;
+    let date = call_date(request, context);
+    let parsed = parse_list(request, &date, context)?;
     let layered = context.layered()?;
     let fonts = if request.refresh_fields {
         // The fields take their values from the layout.
@@ -177,7 +179,7 @@ pub(crate) fn execute(
     let blocks = blocks_before(&before, &parsed.operations)?;
     let word = layered.configuration.target.unwrap_or_default();
     let mut edit_options = edit::EditOptions::with_limits(limits);
-    edit_options.track_changes = resolve_track_changes(request, parsed.track_changes)?;
+    edit_options.track_changes = resolve_track_changes(request, parsed.track_changes, &date)?;
     let edited = edit::apply(&bytes, blocks, &parsed.operations, word, &edit_options)
         .map_err(|error| failure_of_edit(&request.file, &error))?;
     let mut final_docx = edited.value.docx;
@@ -252,10 +254,19 @@ pub(crate) fn execute(
     })
 }
 
-/// Merges CLI/MCP tracking flags with any `track_changes` header in the edit list.
+/// The date that the call writes on the comments and the tracked changes that name none: the
+/// request's `date`, or else the time of the call, as Word writes a date on each of them.
+fn call_date(request: &EditRequest, context: &Context) -> String {
+    (request.date.clone())
+        .unwrap_or_else(|| crate::format_unix_rfc3339(crate::unix_secs(context.now())))
+}
+
+/// Merges CLI/MCP tracking flags with any `track_changes` header in the edit list. The tracked
+/// changes take the request's date, else the list's, else `date`, the time of the call.
 fn resolve_track_changes(
     request: &EditRequest,
     from_list: Option<TrackChanges>,
+    date: &str,
 ) -> Result<Option<TrackChanges>, Failure> {
     if request.track_changes {
         let author = request
@@ -269,10 +280,8 @@ fn resolve_track_changes(
                 )
             })?;
         let mut track = TrackChanges::new(author);
-        track.date = request
-            .date
-            .clone()
-            .or_else(|| from_list.as_ref().and_then(|item| item.date.clone()));
+        let listed = from_list.as_ref().and_then(|item| item.date.clone());
+        track.date = Some(tracked_date(request, listed, date));
         track.enable_in_settings = request.enable_track_revisions
             || from_list
                 .as_ref()
@@ -280,14 +289,20 @@ fn resolve_track_changes(
         return Ok(Some(track));
     }
     Ok(from_list.map(|mut track| {
-        if let Some(date) = &request.date {
-            track.date = Some(date.clone());
-        }
+        track.date = Some(tracked_date(request, track.date.take(), date));
         if request.enable_track_revisions {
             track.enable_in_settings = true;
         }
         track
     }))
+}
+
+/// The date of the tracked changes: the request's, else `listed`, that of the list's
+/// `track_changes`, else `date`, the time of the call.
+fn tracked_date(request: &EditRequest, listed: Option<String>, date: &str) -> String {
+    (request.date.clone())
+        .or(listed)
+        .unwrap_or_else(|| date.to_owned())
 }
 
 /// The text blocks of the file before the operations, which their addresses name: none when no
@@ -487,8 +502,12 @@ fn check_paths(
 }
 
 /// The operations of the request's list, with the files that they name read through the
-/// `--allow` check.
-fn parse_list(request: &EditRequest, context: &Context) -> Result<edit::ParsedList, Failure> {
+/// `--allow` check, and `date` on each comment that names none.
+fn parse_list(
+    request: &EditRequest,
+    date: &str,
+    context: &Context,
+) -> Result<edit::ParsedList, Failure> {
     let limits = context.limits;
     let list = match &request.list {
         ListInput::File(path) => read_list(path, limits.max_list_bytes, context)?,
@@ -507,6 +526,7 @@ fn parse_list(request: &EditRequest, context: &Context) -> Result<edit::ParsedLi
     };
     let list_context = ListContext {
         author: request.author.as_deref(),
+        date: Some(date),
         read_file: &read_file,
     };
     let edits = edit::parse(&list, &limits, &list_context);

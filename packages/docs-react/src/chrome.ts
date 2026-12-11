@@ -10,8 +10,9 @@ import type { Theme } from "./theme.js";
 /** Dialogs opened from the menu bar or fidelity popover. */
 export type DialogKind = "shortcuts" | "about" | "advanced" | "report-fidelity";
 
-/** Currently visible dialog: a menu dialog, or a file-open error message. */
-export type ShownDialog = DialogKind | { readonly problem: string };
+/** Currently visible dialog: a menu dialog, or a problem with its title and its reason. */
+export type ShownDialog =
+  DialogKind | { readonly title: string; readonly problem: string };
 
 /** Document and UI chrome state exposed by {@link useDocs}. */
 export type ChromeState = {
@@ -52,6 +53,12 @@ export type ChromeCalls = {
   readonly setFonts: (mode: FontMode) => void;
   /** Returns keyboard focus to the document pages. */
   readonly focusPages: () => void;
+  /**
+   * Gives the open doc a new file name, as the user does in the title, without opening it again:
+   * the title, the tab, the copy kept in the browser and the names of downloads follow. A name
+   * that is empty or equal to the old one changes nothing. Then calls the provider's `onRename`.
+   */
+  readonly rename: (name: string) => void;
 };
 
 /** Option in the zoom select and zoom menu. */

@@ -592,6 +592,7 @@ mod json {
         };
         let context = ListContext {
             author: Some("Editor"),
+            date: None,
             read_file: &read,
         };
         let operations = parse(list.as_bytes(), &EditLimits::default(), &context)
@@ -660,6 +661,7 @@ mod json {
                 &small,
                 &ListContext {
                     author: None,
+                    date: None,
                     read_file: &large,
                 }
             ),
@@ -675,6 +677,7 @@ mod json {
         let gif = |_: &str| Ok(b"GIF89a....".to_vec());
         let context = ListContext {
             author: None,
+            date: None,
             read_file: &gif,
         };
         assert_eq!(
@@ -779,6 +782,7 @@ mod json {
         let read = |_: &str| Ok(png.clone());
         then(&ListContext {
             author: Some("Editor"),
+            date: None,
             read_file: &read,
         })
     }

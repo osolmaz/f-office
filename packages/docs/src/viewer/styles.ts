@@ -82,10 +82,13 @@ button, select, input {
 }
 button { cursor: pointer; }
 button:hover { background: var(--f-office-viewer-hover); }
-button:focus-visible, select:focus-visible, input:focus-visible, .scroller:focus-visible {
+/* The pages draw no ring when they have the focus, as Word's document area draws none: the
+   selection shows where the focus is. A ring there would frame the whole document area. */
+button:focus-visible, select:focus-visible, input:focus-visible {
   outline: 2px solid var(--f-office-viewer-accent);
   outline-offset: 1px;
 }
+.scroller:focus-visible { outline: none; }
 svg {
   width: 20px;
   height: 20px;

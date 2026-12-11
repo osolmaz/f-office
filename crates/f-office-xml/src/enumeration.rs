@@ -100,6 +100,19 @@ impl<T> Values<T> {
         Some((other, name, Drawn::AsAnother))
     }
 
+    /// The names of the cases that read as `value`, in the order of the table, such as `left`
+    /// and `start` for one alignment: for a reader of the document that names a value as the
+    /// file writes it.
+    pub fn names_of<'v>(&self, value: &'v T) -> impl Iterator<Item = &'static str> + use<'v, T>
+    where
+        T: PartialEq,
+    {
+        self.cases
+            .iter()
+            .filter(move |case| case.reads_as == *value)
+            .map(|case| case.name)
+    }
+
     /// Each name of the type with how F-Office draws it, such as for the test beside each
     /// table that checks it against the schema's names.
     #[must_use]
@@ -178,6 +191,17 @@ mod tests {
             [" left", "", "middle"].map(|text| SIDES.find_any_case(text)),
             [None; 3]
         );
+    }
+
+    #[test]
+    fn names_the_cases_that_read_as_a_value_in_the_order_of_the_table() {
+        assert_eq!(
+            SIDES.names_of(&Side::Left).collect::<Vec<_>>(),
+            ["left", "start"]
+        );
+        assert_eq!(SIDES.names_of(&Side::Right).collect::<Vec<_>>(), ["right"]);
+        // The names that are no case, which read as the other value, are not named.
+        assert_eq!(MANY.names_of(&None).next(), None);
     }
 
     #[test]

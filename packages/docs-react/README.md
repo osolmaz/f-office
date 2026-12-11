@@ -104,6 +104,24 @@ export function EmbeddedDoc({ file }: { file: File }) {
 />
 ```
 
+## Rename (`rename`)
+
+The title shows the open document's name without `.docx`. A click on the name, or **File > Rename**, turns it into a text field: Enter or a click elsewhere keeps the new name, and Escape keeps the old one. The document does not open again; the title, the tab, the copy kept in the browser and the names of downloads take the new name. `calls.rename(name)` from `useDocs()` does the same from code.
+
+```tsx
+// A document that the user may only read
+<DocsApp rename={false} />
+
+// Keep the new name where you keep the document; a failed promise gives the old name back
+<DocsApp
+  rename={{
+    onRename: async (name) => myServer.rename(documentId, name),
+  }}
+/>
+```
+
+`<DocsName />` is the name alone, for a custom header.
+
 ## License
 
 Licensed under `MIT`.

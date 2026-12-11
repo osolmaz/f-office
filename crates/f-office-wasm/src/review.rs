@@ -126,6 +126,7 @@ pub fn apply_edits(
     };
     let list_context = ListContext {
         author,
+        date: None,
         read_file: &no_file,
     };
     let parsed = f_office::edit::parse(edits_json.as_bytes(), &limits, &list_context)

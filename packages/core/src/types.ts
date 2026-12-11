@@ -314,10 +314,25 @@ export interface ToolCallFiles {
   taken?: string[];
 }
 
+/**
+ * How a call of a base tool stands to the layout of the pages, which needs fonts:
+ * - `required`: it lays out pages and fails without fonts, with the error kind `no-fonts`, so
+ *   `Renderer.callTool()` runs it;
+ * - `optional`: it runs without the layout, and its reply gives what only the layout gives, such
+ *   as page numbers, only from `Renderer.callTool()`;
+ * - `none`: it runs without the layout and gains nothing from it.
+ */
+export type ToolLayoutNeed = "required" | "optional" | "none";
+
 /** What a call of a base tool needs of its host. */
 export interface ToolNeeds {
-  /** Whether the call lays out pages, and so needs fonts: `Renderer.callTool()` runs it. */
-  layout: boolean;
+  /** How the call stands to the layout of the pages. */
+  layout: ToolLayoutNeed;
+  /**
+   * Whether the call sends HTTP requests through `fetch` of its options, as `report` sends its
+   * file to Fidelity Check.
+   */
+  network: boolean;
   /**
    * The files that the call reads, by their paths from the root of the store; a path of
    * `folderReads` may name a folder.
@@ -338,8 +353,9 @@ export interface ToolNeeds {
 }
 
 /**
- * How a call of a base tool sends the HTTP requests that it needs, such as the upload of `report`
- * to Fidelity Check. The call keeps every rule of the exchange; the host only moves the bytes.
+ * What a host gives a call of a base tool besides its files: how it sends the HTTP requests that
+ * the call needs, such as the upload of `report` to Fidelity Check, and the time of the call. The
+ * call keeps every rule of the exchange; the host only moves the bytes.
  */
 export interface ToolCallOptions {
   /**
@@ -348,6 +364,11 @@ export interface ToolCallOptions {
    * with the error kind `network`.
    */
   fetch?: (request: Request) => Promise<Response>;
+  /**
+   * The time of the call, which `edit` writes as the date of the comments and the tracked
+   * changes that its call and its edit list give no date; the clock of the host when not given.
+   */
+  now?: Date;
 }
 
 /** A block of the result of a call of a base tool after its JSON. */

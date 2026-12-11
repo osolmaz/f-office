@@ -77,7 +77,7 @@ describe("DocsApp", () => {
     });
     expect(viewer().target).toBe("word-web");
     expect(document.title).toBe("report.docx — F-Office Docs");
-    expect(screen.getByRole("heading", { name: "report.docx" })).toBeDefined();
+    expect(screen.getByRole("heading", { name: "report" })).toBeDefined();
     expect(screen.queryByText(START)).toBeNull();
     fireEvent.change(picker(), { target: { files: files("other.docx") } });
     await waitFor(() => {

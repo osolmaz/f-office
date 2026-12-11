@@ -38,6 +38,35 @@ pub struct Border {
     pub(crate) depth: Option<Depth>,
 }
 
+/// The style of a side of a border (`ST_Border`) as F-Office reads it: the style of its dashes
+/// where it has them, else its depth for `inset` and `outset`, else the style of its lines. A
+/// style that F-Office draws as one line, such as `thick`, `wave` or an art border, has the
+/// lines [`LineStyle::Single`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BorderStyle {
+    /// A style of solid lines.
+    Lines(LineStyle),
+    /// A style of dashes, such as `dotted`.
+    Dashes(DashStyle),
+    /// `inset` or `outset`.
+    Depth(Depth),
+}
+
+impl BorderStyle {
+    /// The style's name in `ST_Border`, such as `single`, `double`, `dotted` or `inset`: for a
+    /// style of lines that several names read as, its plain name, `single` and not `inset`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        let name = match self {
+            Self::Lines(lines) => BORDER_LINE.names_of(&lines).last(),
+            Self::Dashes(dash) => BORDER_DASH.names_of(&dash).next(),
+            Self::Depth(depth) => BORDER_DEPTH.names_of(&depth).next(),
+        };
+        name.unwrap_or("single")
+    }
+}
+
 /// The lines of a border and the gaps between them across its width, from its top or left
 /// edge: a line, a gap, a line and so on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -158,6 +187,23 @@ impl Border {
             depth: self.depth,
             ..Self::new(self.parts.in_whole_twips(), self.space, self.color)
         }
+    }
+
+    /// The side's style: the style of its dashes or of its depth, else the style of its lines.
+    #[must_use]
+    pub(crate) const fn style(&self) -> BorderStyle {
+        match (self.dash, self.depth) {
+            (Some(dash), _) => BorderStyle::Dashes(dash),
+            (None, Some(depth)) => BorderStyle::Depth(depth),
+            (None, None) => BorderStyle::Lines(self.parts.style),
+        }
+    }
+
+    /// The width of the side's line as the file writes it (`w:sz`): of the thick line of a
+    /// style of several lines.
+    #[must_use]
+    pub(crate) const fn line_width(&self) -> Length {
+        self.parts.line
     }
 
     /// Whether the border draws no line: a [`Border::none`].
@@ -283,7 +329,8 @@ impl Border {
 /// The gaps of a compound border style: 0.75 pt for a small gap, half the line for a medium
 /// one, and the line itself for a large one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Gap {
+#[non_exhaustive]
+pub enum Gap {
     /// `SmallGap`.
     Small,
     /// `MediumGap`.
@@ -294,7 +341,8 @@ pub(crate) enum Gap {
 
 /// The lines of a border style as F-Office draws it (ECMA-376 Part 1, 17.18.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum LineStyle {
+#[non_exhaustive]
+pub enum LineStyle {
     /// No line (`nil`, `none`).
     None,
     /// One line.
@@ -331,7 +379,8 @@ impl LineStyle {
 /// Which shade of a 3-D border style comes first on the page, read left to right or top to
 /// bottom, on every side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Relief {
+#[non_exhaustive]
+pub enum Relief {
     /// `threeDEmboss`: the light band first, then the middle and the dark one.
     Emboss,
     /// `threeDEngrave`: the dark band first, then the middle and the light one.
@@ -340,9 +389,10 @@ pub(crate) enum Relief {
 
 /// How a line of the style `inset` or `outset` makes the box that it draws look: set into the
 /// page or out of it, which a target may show by drawing two of the box's sides in a dark shade
-/// of the line's color ([`Border::in_shade`]).
+/// of the line's color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Depth {
+#[non_exhaustive]
+pub enum Depth {
     /// `inset`: set into the page, its top and left sides in the dark shade.
     Inset,
     /// `outset`: set out of the page, its bottom and right sides in the dark shade.
@@ -395,6 +445,7 @@ impl Shade {
 /// 17.18.2): its dashes and gaps along the line, which a target lays from a dash at the line's
 /// start or fixes to the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DashStyle {
     /// `dotted`: dots as long as the line is wide, with gaps as long.
     Dotted,
@@ -412,7 +463,7 @@ impl DashStyle {
     /// The lengths of the dashes and the gaps of the pattern, in order from its first dash, in
     /// widths of the line; the pattern repeats along the line.
     #[must_use]
-    pub const fn pattern(self) -> &'static [i64] {
+    pub(crate) const fn pattern(self) -> &'static [i64] {
         match self {
             Self::Dotted => &params::DOTTED_BORDER_DASHES,
             Self::Dashed => &params::DASHED_BORDER_DASHES,

@@ -207,11 +207,11 @@ pub(crate) fn read_cell_shading(reader: &mut PartReader, node: NodeId) -> Option
     })
 }
 
-/// The 16 colors that a highlight names (`ST_HighlightColor`), in the order of
-/// [`HIGHLIGHT_COLORS`]. A table of the 16 colors in that order gives each its red, green and
-/// blue ([`Self::in_table`]).
+/// The 16 colors that a highlight names (`ST_HighlightColor`), in one fixed order: a table of
+/// the 16 colors in that order gives each its red, green and blue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum HighlightColor {
+#[non_exhaustive]
+pub enum HighlightColor {
     /// `black`.
     Black,
     /// `blue`.
@@ -247,6 +247,15 @@ pub(crate) enum HighlightColor {
 }
 
 impl HighlightColor {
+    /// The color's name in `ST_HighlightColor`, such as `yellow` or `darkBlue`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        HIGHLIGHT
+            .names_of(&Highlight::Color(self))
+            .next()
+            .unwrap_or("yellow")
+    }
+
     /// The 16 colors in the order of [`HIGHLIGHT_COLORS`].
     pub(crate) const ALL: [Self; 16] = [
         Self::Black,

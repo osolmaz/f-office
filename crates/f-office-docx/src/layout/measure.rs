@@ -22,8 +22,8 @@ use crate::params::{AUTO_TEXT_DARK_LUMA, LUMA_WEIGHTS};
 use crate::picture::{Picture, bullet_natural_size};
 use crate::properties::Property;
 use crate::props::{
-    Alignment, BidiLanguageClass, Color, EastAsianScript, HtmlAutoSpacing, ListLevel, ListRef,
-    MarkChange, ParaProps, RunProps, TabKind, TabStop, Underline, WHITE,
+    Alignment, BidiLanguageClass, Color, EastAsianScript, HtmlAutoSpacing, ParaProps, RunProps,
+    TabKind, TabStop, Underline, WHITE,
 };
 use crate::styles::Justification;
 use crate::tabs::Tabs;
@@ -1398,69 +1398,16 @@ impl Layout<'_> {
     /// share the result: it has no list label, no tracked change of its properties and no
     /// character indents, which its first run sizes, and gave no warning.
     fn resolve_cascade(&mut self, paragraph: &Paragraph) -> (Resolved, bool) {
-        let (style_props, run) = self.styles.paragraph(
-            paragraph.props.style.as_deref(),
+        let crate::cascade::Cascaded {
+            mut props,
+            run,
+            list: numbered,
+        } = crate::cascade::paragraph(
+            (self.styles, self.settings, &self.numbering),
+            &paragraph.props,
             self.column.cell.as_deref(),
         );
-        let mut props = style_props.clone();
-        props.apply(&paragraph.props);
-        // The list and the level may come from different layers of the cascade.
-        let list = props.numbering.and_then(ListRef::id);
-        // A paragraph whose level reads as none shows no number and takes no property of its
-        // list's levels.
-        // quirk: ListLevelReading::ByOctet (src/quirks.rs)
-        let ilvl = props.numbering_level.unwrap_or(ListLevel::FIRST).index();
-        let numbered = list.zip(ilvl);
         let label = self.tracked_label(paragraph, numbered);
-        let level = numbered.and_then(|(num_id, ilvl)| self.numbering.level(num_id, ilvl).cloned());
-        if let Some(level) = level {
-            // A list that the paragraph names itself puts the level after its styles. A list
-            // from its style puts the level right below the style that names it.
-            if paragraph.props.numbering.is_some() {
-                props = style_props;
-                props.apply(&level.para);
-            } else {
-                props = self.styles.paragraph_with_level(
-                    paragraph.props.style.as_deref(),
-                    self.column.cell.as_deref(),
-                    &level.para,
-                );
-            }
-            props.apply(&paragraph.props);
-        }
-        // A conditional table style region (`w:tblStylePr`) overrides direct default alignment
-        // (`left` / `start`) when the paragraph's own style chain sets no `w:jc`.
-        if let Some(region_align) = self
-            .column
-            .cell
-            .as_deref()
-            .and_then(|cell| cell.region_alignment)
-            && paragraph.props.alignment == Some(Alignment::Start)
-            && !self
-                .styles
-                .paragraph_style_sets_alignment(paragraph.props.style.as_deref())
-        {
-            props.alignment = Some(region_align);
-        }
-        // Before mode 15 without `overrideTableStyleFontSizeAndJustification=1`, a direct
-        // `w:pPr/w:rPr/w:sz` matching `w:docDefaults` inside a table cell yields to `Normal`'s
-        // font size when neither the table style nor a derived paragraph style sets its own `w:sz`.
-        if self.settings.table_style_override == crate::styles::TableStyleOverride::Off
-            && self.settings.mode_rules.drops_table_mark_default_size()
-            && let Some(cell_style) = self.column.cell.as_deref()
-            && cell_style.run.size.is_none()
-            && !self.styles.template_run_defaults()
-            && let Some(default_size) = self.styles.default_run().size
-            && props.mark.size == Some(default_size)
-            && !self
-                .styles
-                .paragraph_style_overrides_normal_size(paragraph.props.style.as_deref())
-        {
-            props.mark.size = None;
-            if props.mark.size_cs == Some(default_size) {
-                props.mark.size_cs = None;
-            }
-        }
         decisions::take_border_sides(&self.context.quirks, &mut props);
         self.device.read_paragraph_borders(&mut props);
         let dropped_between = decisions::drop_between_border(&self.context.quirks, &mut props);
@@ -1599,24 +1546,12 @@ impl Layout<'_> {
         paragraph: &Paragraph,
         list: Option<(NonZeroU32, usize)>,
     ) -> Option<Label> {
-        // The empty paragraph that ends a section neither shows a label nor counts in its list.
-        let flags = paragraph.props.flags();
-        if flags.section_end || flags.continuous_end {
-            return None;
-        }
-        let change = paragraph.props.mark_change;
-        let original_list = match &paragraph.props.original {
-            Some(original) => {
-                let props = self
-                    .styles
-                    .paragraph_properties_without_list_level(original, self.column.cell.as_deref());
-                let ilvl = props.numbering_level.unwrap_or(ListLevel::FIRST).index();
-                props.numbering.and_then(ListRef::id).zip(ilvl)
-            }
-            None => list,
-        };
-        let new = list.filter(|_| change != Some(MarkChange::Deleted));
-        let original = original_list.filter(|_| change != Some(MarkChange::Inserted));
+        let (new, original) = crate::cascade::counted_lists(
+            self.styles,
+            paragraph,
+            self.column.cell.as_deref(),
+            list,
+        );
         self.numbering.next_label(new, original)
     }
 
@@ -4086,23 +4021,20 @@ impl Layout<'_> {
 
     /// The properties of `run` over `base_run`, the properties of its paragraph.
     fn run_props(&self, run: &Run, base_run: &RunProps) -> RunProps {
-        let mut props = base_run.clone();
-        if let Some((style, direct)) = self.error_format(run) {
+        let mut props = if let Some((style, direct)) = self.error_format(run) {
             // Word prints a field's error text in the whole format of the field's code run, with
             // its bold turned the other way.
+            let mut props = base_run.clone();
             if let Some(style) = style {
                 self.styles.apply_character(&mut props, style);
             }
             props.apply(direct);
             props.bold = Some(!props.bold.unwrap_or(false));
             props.bold_cs = Some(!props.bold_cs.unwrap_or(false));
+            props
         } else {
-            let (style, direct) = decisions::run_format(&self.context.quirks, run);
-            if let Some(style) = style {
-                self.styles.apply_character(&mut props, style);
-            }
-            props.apply(&direct);
-        }
+            crate::cascade::run(self.styles, &self.context.quirks, run, base_run)
+        };
         props.math_script = props
             .math_script
             .map(|script| script.at_paragraph_size(base_run.drawn_half_points()));

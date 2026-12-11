@@ -151,12 +151,17 @@ Examples:
 
 /// The text after the help of `foffice read`.
 const READ_AFTER_HELP: &str = "\
-Each line is a paragraph or a table of the body, in the order of the document, with its address,
-the path of its element in the main document part, its kind, the pages that its lines lie on,
-its paragraph style and its text. The paragraphs of a table's cells follow the table. Tabs show as \\t and line breaks as \\n; a field that Word
-computes, such as the page number, shows as {PAGE} or {NUMPAGES}, a note's reference as
-{FOOTNOTE} or {ENDNOTE}, and a picture or a drawing as {PICTURE}, {OBJECT} or {DRAWING}.
-Headers, footers, notes and text boxes are not listed yet.
+Each line is a paragraph or a table, in the order of the document: those of the body, then
+those of each header (h1, h2, ...) and of each footer (f1, ...), with its address, the path of its
+element in its part, its kind, the pages that its lines lie on, its paragraph style, its text,
+the part that holds it when that is not word/document.xml, and its formatting: what Word's
+formatting panes report after the styles, the list and the own properties, where it differs from
+the defaults that the json format gives (a paragraph of the default style without properties of
+its own), with a list's label as Word shows it and the number of runs whose font differs. The
+paragraphs of a table's cells follow the table. Tabs show as \\t and line breaks as \\n; a field
+that Word computes, such as the page number, shows as {PAGE} or {NUMPAGES}, a note's reference as
+{FOOTNOTE} or {ENDNOTE}, and a picture or a drawing as {PICTURE}, {OBJECT} or {DRAWING}. Notes
+and text boxes are not listed yet.
 
 With --part, --at is a path in that part, as an operation names it and as the lines give it for
 word/document.xml, and read prints each node that it matches as an expect takes it: an element's
@@ -169,6 +174,7 @@ Examples:
   foffice read report.docx
   foffice read report.docx --at p12
   foffice read report.docx --at t2/r4 --format agent
+  foffice read report.docx --at h1/p1 --format json
   foffice read report.docx --format json --fonts fonts --no-system-fonts
   foffice read report.docx --part word/styles.xml --at \"w:styles/w:style[@w:styleId='Heading1']\"
   foffice read report.docx --part word/document.xml --at w:document//w:drawing --format agent
@@ -548,8 +554,8 @@ pub(crate) enum Command {
     Convert(ConvertArgs),
     /// Read document paragraphs, tables, addresses, or raw XML
     ///
-    /// Prints the paragraphs and tables of the body with their addresses, pages, styles and text,
-    /// or the XML of one element of a part.
+    /// Prints the paragraphs and tables of the body, the headers and the footers with their
+    /// addresses, pages, styles, text and formatting, or the XML of one element of a part.
     #[command(after_help = READ_AFTER_HELP)]
     Read(ReadArgs),
     /// Apply atomic JSON patch edits to a DOCX file
@@ -891,7 +897,8 @@ pub(crate) struct EditArgs {
     /// `track_changes.author` in the edit list).
     #[arg(long)]
     pub(crate) track_changes: bool,
-    /// ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) for tracked revisions.
+    /// ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) of tracked revisions and of each comment of
+    /// the list that names none. The time of the call when not given.
     #[arg(long, value_name = "ISO")]
     pub(crate) date: Option<String>,
     /// Ensure `<w:trackRevisions/>` is enabled in `word/settings.xml`.
@@ -1015,7 +1022,8 @@ pub(crate) enum OutputKind {
 pub(crate) struct ReadArgs {
     /// The DOCX file.
     pub(crate) file: PathBuf,
-    /// Print only the block at this address and the blocks in it, such as p12, t2 or t2/r4.
+    /// Print only the block at this address and the blocks in it, such as p12, t2, t2/r4 or
+    /// h1/p1 (the first paragraph of the first header).
     /// With --part, a path in that part from its root element, such as
     /// w:document/w:body/w:tbl/w:tr or w:document/w:body/w:p/w:pPr/w:jc/@w:val, which may
     /// match several nodes, such as w:document//w:drawing at any depth.

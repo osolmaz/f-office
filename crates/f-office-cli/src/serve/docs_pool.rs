@@ -25,7 +25,7 @@ impl Notes for SilentNotes {
     fn warning(&mut self, _kind: &str, _text: &dyn std::fmt::Display, _count: u32) {}
 }
 
-use super::discovery::{format_unix_rfc3339, now_rfc3339};
+use super::discovery::now_rfc3339;
 use super::error::ServeError;
 use super::inspect::{
     DocMetaReply, HighlightItemJson, PageWordsReply, SearchHit, build_meta, extract_page_words,
@@ -37,6 +37,7 @@ use super::state::{
     Annotation, DocState, FolderFile, FolderState, LastChange, PinnedRevision, RecentEntry,
     RevisionEntry, SelectionState, Signal, StateStore,
 };
+use crate::format_unix_rfc3339;
 
 /// Maximum number of full `Document` layouts held warm in RAM (3-MRU).
 const MAX_WARM_LAYOUTS: usize = 3;

@@ -21,6 +21,7 @@ use crate::comments::Comments;
 use crate::grid::{DOT, Device};
 use crate::lines::CommentIndex;
 use crate::props::{FontRef, LineSpacing, RunProps};
+use crate::styles::Styles;
 
 use crate::params::{
     BALLOON_BOTTOM, BALLOON_PADDING, BALLOON_SIZE, BALLOON_START, BALLOON_TOP, BALLOON_WIDTH,
@@ -826,30 +827,9 @@ impl Layout<'_> {
         Some(blocks)
     }
 
-    /// The properties of a balloon's label. Balloon text has the size of the "Balloon Text"
-    /// style when the document has that style, and else 9 pt. The label has that style's
-    /// font in bold, and else the family `family` in bold.
+    /// The properties of a balloon's label ([`label_props`]).
     fn label_props(&self, family: &str) -> RunProps {
-        let style = self
-            .styles
-            .has(BALLOON_STYLE)
-            .then(|| self.styles.paragraph(Some(BALLOON_STYLE), None).1);
-        let size = style.as_ref().and_then(|s| s.size).unwrap_or(BALLOON_SIZE);
-        let fallback = Some(FontRef::Name(family.to_owned()));
-        let (font_ascii, font_hansi) = match style {
-            Some(s) => (
-                s.font_ascii.or_else(|| fallback.clone()),
-                s.font_hansi.or(fallback),
-            ),
-            None => (fallback.clone(), fallback),
-        };
-        RunProps {
-            font_ascii,
-            font_hansi,
-            bold: Some(true),
-            size: Some(size),
-            ..RunProps::default()
-        }
+        label_props(self.styles, family)
     }
 
     /// The text of the balloon of a deleted table cell: the label "Deleted Cells".
@@ -872,6 +852,60 @@ impl Layout<'_> {
             source: crate::source_span::SourceSpan::NONE,
         })
     }
+}
+
+/// The properties of a balloon's label in a document with `styles`. Balloon text has the size
+/// of the "Balloon Text" style when the document has that style, and else 9 pt. The label has
+/// that style's font in bold, and else the family `family` in bold.
+fn label_props(styles: &Styles, family: &str) -> RunProps {
+    let style = styles
+        .has(BALLOON_STYLE)
+        .then(|| styles.paragraph(Some(BALLOON_STYLE), None).1);
+    let size = style.as_ref().and_then(|s| s.size).unwrap_or(BALLOON_SIZE);
+    let fallback = Some(FontRef::Name(family.to_owned()));
+    let (font_ascii, font_hansi) = match style {
+        Some(s) => (
+            s.font_ascii.or_else(|| fallback.clone()),
+            s.font_hansi.or(fallback),
+        ),
+        None => (fallback.clone(), fallback),
+    };
+    RunProps {
+        font_ascii,
+        font_hansi,
+        bold: Some(true),
+        size: Some(size),
+        ..RunProps::default()
+    }
+}
+
+/// The kinds of balloon that a document holds, whose own text the layout writes with all
+/// markup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BalloonKinds {
+    /// Comments or deleted table cells, whose balloons have a label.
+    pub(crate) labels: bool,
+    /// Tracked changes of formatting, whose balloons say the change.
+    pub(crate) formats: bool,
+}
+
+/// The properties of the text that the layout writes itself into the balloons of `kinds` in a
+/// document with `styles`, for the target of `quirks`: the label of a comment's or a deleted
+/// cell's balloon, and the words of a change of formatting's balloon where the target shows
+/// those balloons. Their family is one that the document need not name, such as the one that
+/// Word for Windows writes its own text in, so the fonts that a document needs hold it too.
+pub(crate) fn balloon_text_props(
+    styles: &Styles,
+    quirks: &crate::quirks::Quirks,
+    kinds: BalloonKinds,
+) -> Vec<RunProps> {
+    let label = (kinds.labels).then(|| super::decisions::comment_label(quirks).family);
+    let format = (kinds.formats)
+        .then(|| super::decisions::format_balloon_font(quirks))
+        .flatten();
+    (label.into_iter().chain(format))
+        .map(|family| label_props(styles, family))
+        .collect()
 }
 
 /// A run of a balloon's own text: `text` in the properties `props`.

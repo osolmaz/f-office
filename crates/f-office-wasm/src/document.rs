@@ -348,9 +348,10 @@ impl Renderer {
             .collect())
     }
 
-    /// Returns the fonts that a DOCX file asks for under the target of `options`, for its text
-    /// and for the pieces without text that set the heights of its lines, such as paragraph
-    /// marks, each once, with the families that the target tries for each. It scans the parsed
+    /// Returns the fonts that a DOCX file asks for under the target of `options`, for its text,
+    /// for the pieces without text that set the heights of its lines, such as paragraph marks,
+    /// and for the text that the layout writes into the balloons of its comments and changes in
+    /// any markup mode, each once, with the families that the target tries for each. It scans the parsed
     /// document directly without running a dummy layout pass and needs no fonts of the renderer:
     /// a caller fetches the fonts, adds them, and then opens the document.
     ///

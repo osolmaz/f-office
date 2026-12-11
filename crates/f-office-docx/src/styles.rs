@@ -195,6 +195,37 @@ impl TableStyle {
             .map(|(_, style)| style)
     }
 
+    /// The paragraph and run properties, the fill, the vertical alignment and the cell margins
+    /// that the style gives a cell in `regions`, the regions that format the cell in the order in
+    /// which they apply ([`crate::table::style_regions`]): the style's own, then each region's.
+    pub(crate) fn for_regions(&self, regions: &[Region]) -> Self {
+        let mut style = Self {
+            para: self.para.clone(),
+            run: self.run.clone(),
+            shading: self.shading,
+            align: self.align,
+            cell_margins: self.cell_margins,
+            ..Self::default()
+        };
+        for region in regions {
+            if let Some(region) = self.region(*region) {
+                style.para.apply(&region.para);
+                style.run.apply(&region.run);
+                if region.para.alignment.is_some() {
+                    style.region_alignment = region.para.alignment;
+                }
+                if region.shading.is_some() {
+                    style.shading = region.shading;
+                }
+                if region.align.is_some() {
+                    style.align = region.align;
+                }
+                style.cell_margins.apply(&region.margins);
+            }
+        }
+        style
+    }
+
     fn add_regions(&mut self, regions: &[(Region, RegionStyle)]) {
         for (region, style) in regions {
             if let Some((_, own)) = self.regions.iter_mut().find(|(r, _)| r == region) {
@@ -646,6 +677,15 @@ impl Styles {
     pub(crate) fn paragraph_style_name(&self, id: Option<&str>) -> Option<&str> {
         id.filter(|id| self.by_id.contains_key(*id))
             .or(self.default_paragraph_style.as_deref())
+            .and_then(|id| self.name_of(id))
+    }
+
+    /// The name, as the part writes it, of the table style that a table whose `w:tblStyle`
+    /// names `id` takes, as [`Self::table`] chooses it: that style where the part defines it,
+    /// and else the default table style.
+    pub(crate) fn table_style_name(&self, id: Option<&str>) -> Option<&str> {
+        id.filter(|id| self.by_id.contains_key(*id))
+            .or(self.default_table_style.as_deref())
             .and_then(|id| self.name_of(id))
     }
 

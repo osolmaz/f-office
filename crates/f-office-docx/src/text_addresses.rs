@@ -48,7 +48,7 @@ pub(crate) fn story_paragraphs(
 /// The parts of the stories that `stories` gives of each of `sections`, each once, in the order
 /// in which the sections first name them: in each section the one for most pages, then the one
 /// for the first page and the one for even pages.
-fn named_parts(
+pub(crate) fn named_parts(
     sections: &Sections<SectionLayout>,
     stories: fn(&SectionLayout) -> &Stories,
 ) -> Vec<&PartStory> {

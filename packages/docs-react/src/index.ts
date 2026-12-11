@@ -67,6 +67,13 @@ export {
 } from "./review-actions.js";
 export type { DocsReviewState, ReviewOptions } from "./use-docs-review.js";
 export { DocsMenuBar } from "./menus.js";
+export {
+  DocsName,
+  shownName,
+  typedName,
+  type RenameOptions,
+  type RenameProp,
+} from "./doc-name.js";
 export { DocsStart } from "./start.js";
 export {
   zoomOptions,

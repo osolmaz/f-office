@@ -8,7 +8,7 @@
 use std::fmt;
 
 mod blank;
-mod block_paths;
+mod block_formats;
 pub mod edit;
 mod export;
 mod fidelity;
@@ -25,7 +25,7 @@ pub mod suite;
 mod unlaid;
 
 pub use blank::{BlankDocument, BlankError, PageSize, blank_document};
-pub use block_paths::text_block_paths;
+pub use block_formats::block_formats;
 pub use fidelity::{
     FidelityLevel, FidelityReport, FontMatchKind, FontStatus, MissingGlyphGroup, Omission,
     OmissionDetail, OmissionKind,
@@ -59,6 +59,12 @@ pub use f_office_docx::{
     HyphenationPatterns, LineTextEnd, LineTurn, LinkTarget, NumberSeparators,
     NumberSeparatorsError, StoryBookmark, StoryLink, StoryParagraph, Target, TextBlock,
     TextBlockKind, TextCluster, TextLine, TextStory,
+};
+pub use f_office_docx::{
+    Alignment, BlockFormat, BlockFormats, BorderLine, BorderSide, BorderStyle, CellFormat,
+    DashStyle, Depth, FieldKind, FontLook, FormattedBlock, Gap, HighlightColor, Indent,
+    LineSpacing, LineStyle, ListItem, Merge, ParagraphFormat, ParagraphLook, Relief, Spacing,
+    Strike, TableFormat, TextSpan, Underline, VerticalAlign,
 };
 pub use f_office_fonts::FontDb as FontDatabase;
 pub use f_office_opc::{CompoundFile, Error as PackageError, Limits, RandomAccessRead, XmlLimits};

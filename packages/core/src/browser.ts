@@ -49,6 +49,7 @@ export {
   type ToolCallOptions,
   type ToolCallResult,
   type ToolFile,
+  type ToolLayoutNeed,
   type ToolNeeds,
   type TrackChangesOptions,
   type WasmInitSource,

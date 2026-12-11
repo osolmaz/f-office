@@ -41,6 +41,7 @@ import {
   type ViewerFiles,
 } from "@f-office/docs/chrome";
 import type { ChromeCalls, ChromeState, ShownDialog } from "./chrome.js";
+import type { RenameProp } from "./doc-name.js";
 import { browserSlots, Keeper, type Kept } from "./keep.js";
 import {
   resolveReportFidelity,
@@ -100,10 +101,19 @@ function zoomValue(view: View): string {
   return view.zoom === "fixed" ? fixedValue(view.factor) : view.zoom;
 }
 
-function fontsNote(error: unknown): string {
-  const why = error instanceof Error ? error.message : String(error);
-  return `The installed fonts cannot be read (${why}), so the pages use the open fonts.`;
+function reasonOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
+
+function fontsNote(error: unknown): string {
+  return `The installed fonts cannot be read (${reasonOf(error)}), so the pages use the open fonts.`;
+}
+
+/** The title of a problem with a file that does not open, or with an export or a review. */
+const FILE_PROBLEM = "The file cannot be opened";
+
+/** The title of a rename whose `onRename` failed. */
+const RENAME_PROBLEM = "The new name was not saved";
 
 export type DocsProviderProps = {
   children: ReactNode;
@@ -141,6 +151,11 @@ export type DocsProviderProps = {
   reportFidelity?: ReportFidelityProp;
   /** Opt-in tracked-changes & comments review toolbar and sidebar (disabled by default). */
   review?: ReviewOptions;
+  /**
+   * Whether the user can rename the open doc in the title and through File > Rename: `true` (the
+   * default), `false` for a doc that the user may only read, or options with `onRename`.
+   */
+  rename?: RenameProp;
   className?: string;
 };
 
@@ -161,6 +176,11 @@ export type DocsContextValue = {
   readonly reportFidelityEnabled: boolean;
   readonly openReportDialog: () => void;
   readonly review: DocsReviewState;
+  /** Whether the user can rename the open doc: the provider's `rename` is not `false`. */
+  readonly renameEnabled: boolean;
+  /** Whether the title shows the open doc's name as a text field, for a rename. */
+  readonly renaming: boolean;
+  readonly setRenaming: (renaming: boolean) => void;
 };
 
 /** Internal wiring shared between {@link DocsProvider} and {@link DocsCanvas}. */
@@ -221,6 +241,7 @@ export function DocsProvider({
   initialUrl,
   reportFidelity: reportFidelityProp,
   review: reviewProp,
+  rename: renameProp,
   className,
 }: DocsProviderProps) {
   defineFOfficeDocsElement();
@@ -256,17 +277,58 @@ export function DocsProvider({
   });
 
   const showProblem = useCallback((problem: string) => {
-    setDialog({ problem });
+    setDialog({ title: FILE_PROBLEM, problem });
   }, []);
 
-  const { file, note, setNote, generation, openFile, replaceBytes, closeFile } =
-    useDocsPersistence({
-      keeper,
-      readUrlParams,
-      initialFile,
-      initialUrl,
-      onProblem: showProblem,
-    });
+  const {
+    file,
+    note,
+    setNote,
+    generation,
+    openFile,
+    replaceBytes,
+    rename,
+    closeFile,
+  } = useDocsPersistence({
+    keeper,
+    readUrlParams,
+    initialFile,
+    initialUrl,
+    onProblem: showProblem,
+  });
+
+  const renameEnabled = renameProp !== false;
+  const onRename =
+    typeof renameProp === "object" ? renameProp.onRename : undefined;
+  const docKey = file?.docKey ?? null;
+  // The rename belongs to one doc: a new doc ends it, and a new version of the same doc keeps it.
+  const [renamingKey, setRenamingKey] = useState<number | null>(null);
+  const renaming = renameEnabled && docKey !== null && renamingKey === docKey;
+  const setRenaming = useCallback(
+    (on: boolean) => {
+      setRenamingKey(on ? docKey : null);
+    },
+    [docKey],
+  );
+  const renameFile = useCallback(
+    (name: string) => {
+      const next = name.trim();
+      const undo = next ? rename(next) : null;
+      if (!undo || !onRename) {
+        return;
+      }
+      void (async () => {
+        await onRename(next);
+      })().catch((error: unknown) => {
+        undo();
+        setDialog({
+          title: RENAME_PROBLEM,
+          problem: `${reasonOf(error)} The document keeps its old name.`,
+        });
+      });
+    },
+    [rename, onRename],
+  );
 
   const review = useDocsReview({
     options: reviewProp,
@@ -434,13 +496,18 @@ export function DocsProvider({
     };
   }, [mountId]);
 
-  const fidelityScope = `${String(generation)}:${target}:${fonts}:${file?.name ?? ""}`;
+  const fidelityScope = `${String(generation)}:${target}:${fonts}:${String(docKey)}`;
   const fidelityOpen =
     file !== null &&
     fidelityOpenState.scope === fidelityScope &&
     fidelityOpenState.open;
   const fidelityBannerDismissed = dismissedBannerScope === fidelityScope;
 
+  // The viewer opens the doc when its bytes change, with the name that it has then: a new name
+  // alone opens nothing again.
+  const bytes = file?.bytes ?? null;
+  const view = file?.view ?? null;
+  const nameToOpen = useEffectEvent(() => file?.name ?? "");
   useEffect(() => {
     const el = elementRef.current;
     if (!el || (fonts === "installed" && !installed)) {
@@ -448,13 +515,12 @@ export function DocsProvider({
     }
     el.target = target;
     el.fontSource = resolvedFontSource;
-    if (!file) {
+    if (!bytes) {
       return;
     }
     let cancelled = false;
-    const { view } = file;
     const openDocument = () => {
-      void el.open(file.bytes, file.name).then(
+      void el.open(bytes, nameToOpen()).then(
         () => {
           if (cancelled) {
             return;
@@ -477,7 +543,16 @@ export function DocsProvider({
     return () => {
       cancelled = true;
     };
-  }, [mountId, target, file, generation, fonts, installed, resolvedFontSource]);
+  }, [
+    mountId,
+    target,
+    bytes,
+    view,
+    generation,
+    fonts,
+    installed,
+    resolvedFontSource,
+  ]);
 
   useEffect(() => {
     if (!syncDocumentTitle) return;
@@ -498,6 +573,11 @@ export function DocsProvider({
     exportDocument,
     closeFile,
     setDialog,
+    startRename: () => {
+      if (renameEnabled) {
+        setRenaming(true);
+      }
+    },
   });
 
   const setTarget = useCallback(
@@ -578,8 +658,9 @@ export function DocsProvider({
       focusPages: () => {
         elementRef.current?.focus();
       },
+      rename: renameFile,
     }),
-    [run, setTheme, readUrlParams, setNote],
+    [run, setTheme, readUrlParams, setNote, renameFile],
   );
 
   const state = useMemo<ChromeState>(
@@ -613,6 +694,9 @@ export function DocsProvider({
         reportFidelityEnabled: resolvedReportFidelity !== null,
         openReportDialog,
         review,
+        renameEnabled,
+        renaming,
+        setRenaming,
       },
       internal: {
         file,
@@ -639,6 +723,9 @@ export function DocsProvider({
       resolvedReportFidelity,
       openReportDialog,
       review,
+      renameEnabled,
+      renaming,
+      setRenaming,
       file,
       dragging,
       generation,

@@ -25,6 +25,7 @@ use crate::output::Notes;
 use crate::read::{self, ReadRequest};
 use crate::redline::{self, RedlineRequest};
 use crate::report::{self, DEFAULT_ENDPOINT, ReportReply, ReportRequest};
+use crate::tool_host::LayoutNeed;
 
 /// The most bytes of one result as a front end sends it: its text, its structured content and
 /// its images after base64.
@@ -143,8 +144,9 @@ pub(crate) struct NewArguments {
 pub(crate) struct ReadArguments {
     /// The DOCX file.
     file: PathBuf,
-    /// Only the block at this address and the blocks in it, such as p12, t2 or t2/r4. With
-    /// part, a path in that part from its root element, such as w:document/w:body/w:tbl/w:tr or
+    /// Only the block at this address and the blocks in it, such as p12, t2 or t2/r4, or h1/p1
+    /// for a header's first paragraph. With part, a path in that part from its root element,
+    /// such as w:document/w:body/w:tbl/w:tr or
     /// w:document/w:body/w:p/w:pPr/w:jc/@w:val, which may match several nodes: a step without
     /// `[N]` or `[@name='value']` matches every child of its name, and // in place of / matches
     /// at any depth, such as w:document//w:drawing.
@@ -191,7 +193,8 @@ pub(crate) struct EditArguments {
     /// `track_changes.author` in the edit list).
     #[serde(default)]
     track_changes: bool,
-    /// Optional ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) for tracked revisions.
+    /// ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) of tracked revisions and of each comment of
+    /// the list that names none. The time of the call when not given.
     date: Option<String>,
     /// Ensure `<w:trackRevisions/>` is enabled in `word/settings.xml`.
     #[serde(default)]
@@ -481,7 +484,8 @@ pub(crate) fn new(
     Answer::of(done, blocks)
 }
 
-/// `read`: the blocks of the body, or the nodes of a part that a path matches.
+/// `read`: the blocks of the body, the headers and the footers with their formatting, or the
+/// nodes of a part that a path matches.
 pub(crate) fn read(
     arguments: ReadArguments,
     context: &Context,
@@ -894,28 +898,57 @@ fn folder_of(path: &Path) -> PathBuf {
 }
 
 impl DocumentTool {
-    /// Whether a call of the tool with `arguments` needs the layout of the pages, and so the
-    /// fonts: `convert` and `diff` draw pages, `read` with `pages` finds the blocks of the pages,
-    /// and `edit` with `refresh_fields` takes the values of fields from the layout. The other
-    /// calls run on a host without fonts.
+    /// How a call of the tool with `arguments` stands to the layout of the pages, and so to the
+    /// fonts. `convert` and `diff` draw pages, `read` with `pages` finds the blocks of the pages,
+    /// and `edit` with `refresh_fields` takes the values of fields from the layout: they need
+    /// it. `read` of the body, of its revisions or of its comments gives their pages and boxes,
+    /// `edit` the pages that the edits changed, `redline` the page count of its file and
+    /// `report` the page count that it sends, each only with the layout. `new`, `check` and
+    /// `read` of the nodes of a part read no layout.
     ///
     /// # Errors
     ///
     /// When `arguments` are not the arguments of the tool, so that the call fails too.
-    pub(crate) fn needs_layout(
+    pub(crate) fn layout_need(
         self,
         arguments: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<bool, serde_json::Error> {
+    ) -> Result<LayoutNeed, serde_json::Error> {
+        let needed = |required: bool| {
+            if required {
+                LayoutNeed::Required
+            } else {
+                LayoutNeed::Optional
+            }
+        };
         Ok(match self {
-            Self::New => NewArguments::deserialize(arguments).map(|_| false)?,
-            Self::Read => ReadArguments::deserialize(arguments)?.pages.is_some(),
-            Self::Edit => EditArguments::deserialize(arguments)?.refresh_fields,
-            Self::Redline => RedlineArguments::deserialize(arguments).map(|_| false)?,
-            Self::Check => CheckArguments::deserialize(arguments).map(|_| false)?,
-            Self::Diff => DiffArguments::deserialize(arguments).map(|_| true)?,
-            Self::Convert => ConvertArguments::deserialize(arguments).map(|_| true)?,
-            Self::Report => ReportArguments::deserialize(arguments).map(|_| false)?,
+            Self::New => NewArguments::deserialize(arguments).map(|_| LayoutNeed::None)?,
+            Self::Read => {
+                let arguments = ReadArguments::deserialize(arguments)?;
+                if arguments.part.is_some() {
+                    LayoutNeed::None
+                } else {
+                    needed(arguments.pages.is_some())
+                }
+            }
+            Self::Edit => needed(EditArguments::deserialize(arguments)?.refresh_fields),
+            Self::Redline => {
+                RedlineArguments::deserialize(arguments).map(|_| LayoutNeed::Optional)?
+            }
+            Self::Check => CheckArguments::deserialize(arguments).map(|_| LayoutNeed::None)?,
+            Self::Diff => DiffArguments::deserialize(arguments).map(|_| LayoutNeed::Required)?,
+            Self::Convert => {
+                ConvertArguments::deserialize(arguments).map(|_| LayoutNeed::Required)?
+            }
+            Self::Report => {
+                ReportArguments::deserialize(arguments).map(|_| LayoutNeed::Optional)?
+            }
         })
+    }
+
+    /// Whether a call of the tool sends HTTP requests: `report` sends its file to Fidelity
+    /// Check, and no other tool sends any.
+    pub(crate) const fn sends_requests(self) -> bool {
+        matches!(self, Self::Report)
     }
 
     /// The paths of a call of the tool with `arguments`.
@@ -1009,27 +1042,54 @@ impl Block {
 pub(crate) struct WarningLine {
     /// The warning's kind, such as `font-substituted`.
     kind: String,
+    /// The input file that the warning is about, in a call that reads several, such as
+    /// `convert` of a folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<PathBuf>,
     /// What happened.
     message: String,
-    /// How many times it came.
+    /// How many times it came, in the file when it names one.
     count: u32,
 }
 
 impl WarningLine {
-    /// The warning of `kind` that `text` says, which came `count` times.
-    pub(crate) fn new(kind: &str, text: &dyn std::fmt::Display, count: u32) -> Self {
+    /// The warning of `kind` that `text` says about `file`, which came `count` times.
+    pub(crate) fn new(
+        kind: &str,
+        file: Option<&Path>,
+        text: &dyn std::fmt::Display,
+        count: u32,
+    ) -> Self {
         Self {
             kind: kind.to_owned(),
+            file: file.map(Path::to_path_buf),
             message: text.to_string(),
             count,
         }
     }
 }
 
-/// The warnings of a call, in order, as the notes of a front end that shows no progress.
+/// The warnings of a call, in the order in which each first came, as the notes of a front end
+/// that shows no progress: a warning that came before, of the same kind, file and text, adds its
+/// count to that one.
 impl Notes for Vec<WarningLine> {
     fn warning(&mut self, kind: &str, text: &dyn std::fmt::Display, count: u32) {
-        self.push(WarningLine::new(kind, text, count));
+        add_warning(self, WarningLine::new(kind, None, text, count));
+    }
+
+    fn file_warning(&mut self, file: &Path, kind: &str, text: &dyn std::fmt::Display, count: u32) {
+        add_warning(self, WarningLine::new(kind, Some(file), text, count));
+    }
+}
+
+/// Adds `line` to `lines`, or its count to the line of the same kind, file and text.
+fn add_warning(lines: &mut Vec<WarningLine>, line: WarningLine) {
+    let same = |known: &&mut WarningLine| {
+        known.kind == line.kind && known.file == line.file && known.message == line.message
+    };
+    match lines.iter_mut().find(same) {
+        Some(known) => known.count = known.count.saturating_add(line.count),
+        None => lines.push(line),
     }
 }
 

@@ -255,22 +255,54 @@ assert.ok(
   "expected the tool list of foffice mcp",
 );
 assert.deepEqual(toolNeeds("read", { file: "/Drafts/a.docx" }), {
-  layout: false,
+  layout: "optional",
+  network: false,
   reads: ["Drafts/a.docx"],
   folderReads: [],
   folderExtensions: [],
   folders: [],
 });
 assert.deepEqual(toolNeeds("convert", { file: "Drafts", to: "pdf", outdir: "PDF" }), {
-  layout: true,
+  layout: "required",
+  network: false,
   reads: ["Drafts"],
   folderReads: ["Drafts"],
   folderExtensions: ["docx", "dotx", "docm"],
   folders: ["PDF"],
 });
+assert.equal(toolNeeds("new", { file: "a.docx" }).layout, "none");
+assert.equal(toolNeeds("report", { file: "a.docx" }).network, true);
 const made = await callTool("new", { file: "Drafts/blank.docx" });
 assert.equal(made.failed, false, made.text);
 assert.deepEqual(made.written.map((file) => file.path), ["Drafts/blank.docx"]);
+// A comment that names no date takes the time of the call, which the host gives.
+const commented = await callTool(
+  "edit",
+  {
+    file: "Drafts/blank.docx",
+    out: "Drafts/commented.docx",
+    author: "Ann",
+    edits: [{ op: "add", at: "p1", comment: { value: "Check." } }],
+  },
+  { files: made.written },
+  { now: new Date("2026-12-11T12:00:00Z") },
+);
+assert.equal(commented.failed, false, commented.text);
+const comments = await callTool(
+  "read",
+  { file: "Drafts/commented.docx", comments: true },
+  { files: commented.written },
+);
+assert.deepEqual(
+  JSON.parse(comments.text).comments.map((comment) => comment.date),
+  ["2026-12-11T12:00:00Z"],
+);
+// The labels of the comment's balloon, which the layout writes in Segoe UI on Word for Windows
+// with all markup, need their font also where the file is read without markup.
+assert.ok(
+  Renderer.fontsNeeded(commented.written[0].bytes).some((need) => need.family === "Segoe UI"),
+  "a file with a comment needs the font of its balloons",
+);
 const unlaid = await callTool(
   "convert",
   { file: "Drafts/blank.docx", to: "png" },

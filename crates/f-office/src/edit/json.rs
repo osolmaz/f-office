@@ -178,7 +178,7 @@ const COMMENT_FIELDS: &[Field] = &[
         name: "date",
         value: FieldType::Text,
         required: false,
-        meaning: "The date, such as 2026-12-04T10:00:00Z.",
+        meaning: "The date, such as 2026-12-04T10:00:00Z; without it, the date that the caller gives for the list, such as the time of the call.",
     },
     Field {
         name: "value",
@@ -375,15 +375,20 @@ pub struct ListContext<'c> {
     /// The author of each comment without an `author` field, such as the value of
     /// `foffice edit --author`; with none, such a comment is refused.
     pub author: Option<&'c str>,
+    /// The date of each comment without a `date` field, such as the value of
+    /// `foffice edit --date` or the time of the call, as Word writes a date on every comment;
+    /// with none, such a comment has no date.
+    pub date: Option<&'c str>,
     /// Reads the file that a `file` field names, or gives why it does not read.
     pub read_file: &'c dyn Fn(&str) -> Result<Vec<u8>, String>,
 }
 
 impl Default for ListContext<'_> {
-    /// No author and no files.
+    /// No author, no date and no files.
     fn default() -> Self {
         Self {
             author: None,
+            date: None,
             read_file: &no_files,
         }
     }
@@ -398,6 +403,7 @@ impl fmt::Debug for ListContext<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ListContext")
             .field("author", &self.author)
+            .field("date", &self.date)
             .finish_non_exhaustive()
     }
 }
@@ -821,7 +827,7 @@ fn looks_like_address(value: &str) -> bool {
     })
 }
 
-/// A comment, by its author or else the caller's.
+/// A comment, by its author or else the caller's, with its date or else the caller's.
 fn comment(fields: &Map<String, Value>, context: &ListContext<'_>) -> Result<Comment, EntryFault> {
     let object = Some("comment");
     let author = optional_text(fields, "author", object)?
@@ -830,7 +836,9 @@ fn comment(fields: &Map<String, Value>, context: &ListContext<'_>) -> Result<Com
         .ok_or(EntryFault::NoAuthor)?;
     let mut comment = Comment::new(author.to_owned(), text(fields, "value", object)?.to_owned());
     comment.initials = optional_text(fields, "initials", object)?.map(str::to_owned);
-    comment.date = optional_text(fields, "date", object)?.map(str::to_owned);
+    comment.date = (optional_text(fields, "date", object)?)
+        .or(context.date)
+        .map(str::to_owned);
     Ok(comment)
 }
 

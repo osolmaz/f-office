@@ -4,7 +4,7 @@ use f_office_fonts::{FamilyName, FontId};
 use f_office_paint::{DisplayList, FillRule, Item, Page, PathCommand, PathItem, Point, Rgb};
 use f_office_units::Length;
 
-use super::{CellFloor, Sides, align, band, heavier, row_height};
+use super::{CellFloor, Sides, align, heavier, row_height};
 use crate::body::Sections;
 use crate::grid::DOT;
 use crate::layout::testing::{
@@ -16,7 +16,7 @@ use crate::numbering::Numbering;
 use crate::props::{Border, BorderParts, Color};
 use crate::quirks::{ExactRowMargin, RightToLeftEdge};
 use crate::styles::{FontTable, Settings, Styles, Theme};
-use crate::table::{HeightRule, Region, VerticalAlign};
+use crate::table::{HeightRule, Region, VerticalAlign, band_region};
 use crate::tests::{HEADER_REFERENCE, package};
 use crate::text::{Shaper, ShaperSettings};
 use crate::{ChosenFace, Fonts};
@@ -971,7 +971,7 @@ fn moves_content_down_for_its_alignment() {
     ]
     .map(|(a, free)| align(a, Length::from_units(free)).units());
     assert_eq!(shifts, [4, 9, 0, 0, 0, 0]);
-    let bands = [0, 1, 3].map(|i| band(i, Region::Band1Horz, Region::Band2Horz));
+    let bands = [0, 1, 3].map(|i| band_region(i, Region::Band1Horz, Region::Band2Horz));
     assert_eq!(
         bands,
         [Region::Band1Horz, Region::Band2Horz, Region::Band2Horz]

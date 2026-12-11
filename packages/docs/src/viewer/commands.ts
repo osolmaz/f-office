@@ -8,6 +8,7 @@
 /** A command of the viewer. */
 export type CommandId =
   | "open"
+  | "rename"
   | "print"
   | "download"
   | "export-pdf"
@@ -75,6 +76,7 @@ export const COMMANDS: Readonly<Record<CommandId, Command>> = {
     taker: "page",
     needs: "nothing",
   },
+  rename: { name: "Rename", keys: [], taker: "page", needs: "file" },
   print: { name: "Print…", keys: [command("p")], taker: "page", needs: "file" },
   download: {
     name: "Download (.docx)",

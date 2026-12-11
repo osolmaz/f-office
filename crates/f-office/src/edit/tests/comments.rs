@@ -45,6 +45,7 @@ fn apply_json(bytes: &[u8], json: &str, author: Option<&str>) -> Vec<u8> {
     let doc = open_win(bytes);
     let ctx = ListContext {
         author,
+        date: None,
         read_file: &|_| Err("no files".to_owned()),
     };
     let parsed = parse(json.as_bytes(), &EditLimits::default(), &ctx).unwrap();
@@ -189,6 +190,7 @@ fn combined_tracked_changes_and_threaded_comments_roundtrip() {
 fn json_parser_covers_comment_targets_and_resolved() {
     let ctx = ListContext {
         author: Some("Default"),
+        date: None,
         read_file: &|_| Err("no files".to_owned()),
     };
     let parsed = parse(
@@ -212,6 +214,7 @@ fn json_parser_covers_comment_targets_and_resolved() {
 fn json_schema_and_two_payload_check_cover_resolved() {
     let ctx = ListContext {
         author: Some("Default"),
+        date: None,
         read_file: &|_| Err("no files".to_owned()),
     };
     let err = parse(

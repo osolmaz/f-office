@@ -25,9 +25,7 @@ use crate::body::Block;
 use crate::props::{Anchor, Border, Color};
 use crate::quirks::Quirks;
 use crate::styles::TableStyle;
-use crate::table::{
-    Cell, HeightRule, Region, Row, Table, TableAlignment, TablePlacement, VerticalAlign,
-};
+use crate::table::{Cell, HeightRule, Row, Table, TableAlignment, TablePlacement, VerticalAlign};
 pub(super) use clips::CellClips;
 use keeps::Around;
 use merges::{FirstPart, Merges};
@@ -394,11 +392,6 @@ fn width(border: Option<Border>) -> Length {
 /// zero when there is no line.
 fn line_room(border: Option<Border>) -> Length {
     border.map_or(Length::ZERO, |b| b.width + b.space)
-}
-
-/// The first or the second kind of band, for a band index from 0.
-fn band(index: usize, odd: Region, even: Region) -> Region {
-    if index.is_multiple_of(2) { odd } else { even }
 }
 
 /// Where two cells meet, the wider of their two lines is drawn. A line wins over no line.

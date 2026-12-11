@@ -119,13 +119,15 @@ fn read_two_pages(format: &str) -> Ran {
 #[test]
 fn reads_the_blocks_as_tab_separated_values_with_pages_from_1() {
     let agent = read_two_pages("agent");
+    // Each paragraph's one run names Carlito, which its styles do not: the font of all of its
+    // text.
     let expected = [
-        "address\tpath\tkind\tpages\tstyle\ttext",
-        "p1\tw:document/w:body/w:p[1]\tparagraph\t1\tHeading1\tTitle",
-        "p2\tw:document/w:body/w:p[2]\tparagraph\t1\t\tFees\\ta\\\\b",
-        "p3\tw:document/w:body/w:p[3]\tparagraph\t2\t\tSecond page",
-        "t1\tw:document/w:body/w:tbl\ttable\t2\t\t1 rows",
-        "t1/r1/c1/p1\tw:document/w:body/w:tbl/w:tr/w:tc/w:p\tparagraph\t2\t\tIn a cell",
+        "address\tpath\tkind\tpages\tstyle\ttext\tpart\tformat",
+        "p1\tw:document/w:body/w:p[1]\tparagraph\t1\tHeading1\tTitle\t\tname=Carlito",
+        "p2\tw:document/w:body/w:p[2]\tparagraph\t1\t\tFees\\ta\\\\b\t\tname=Carlito",
+        "p3\tw:document/w:body/w:p[3]\tparagraph\t2\t\tSecond page\t\tname=Carlito; page_break_before=true",
+        "t1\tw:document/w:body/w:tbl\ttable\t2\t\t1 rows\t\t",
+        "t1/r1/c1/p1\tw:document/w:body/w:tbl/w:tr/w:tc/w:p\tparagraph\t2\t\tIn a cell\t\tname=Carlito",
     ];
     assert_eq!(agent.stdout.lines().collect::<Vec<_>>(), expected);
     has(&agent.stderr, "next: foffice convert ");
@@ -144,7 +146,10 @@ fn reads_the_blocks_in_columns_for_a_person() {
     let human = read_two_pages("human");
     let first = human.stdout.lines().next().unwrap();
     assert!(first.starts_with("p1 "), "{first}");
-    assert!(first.ends_with("Heading1  Title"), "{first}");
+    assert!(
+        first.ends_with("Heading1  Title  [name=Carlito]"),
+        "{first}"
+    );
     has(&human.stdout, "[table, 1 rows]");
 }
 
@@ -178,6 +183,77 @@ fn reads_the_blocks_as_one_json_value() {
     );
     // JSON output has no hints.
     assert_eq!(ran.stderr, "");
+}
+
+/// A DOCX file in `folder` whose centered paragraph has a plain and a bold run in Carlito, and
+/// whose header shows the page number, with the JSON that `foffice read` gives of it.
+fn read_with_a_header(folder: &Path) -> (PathBuf, serde_json::Value) {
+    let body = format!(
+        r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r>{CARLITO_RUN}<w:t xml:space="preserve">plain </w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="Carlito" w:hAnsi="Carlito"/><w:b/></w:rPr><w:t>bold</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="h1"/></w:sectPr>"#
+    );
+    let header = format!(
+        r#"<w:p><w:fldSimple w:instr=" PAGE "><w:r>{CARLITO_RUN}<w:t>1</w:t></w:r></w:fldSimple></w:p>"#
+    );
+    let bytes = (testing::docx(&body).plain_styles())
+        .word_part("h1", "header", "header1.xml", "hdr", &header)
+        .zip()
+        .unwrap();
+    let file = folder.join("doc.docx");
+    std::fs::write(&file, bytes).unwrap();
+    let ran = foffice(&["read", text(&file), "--format", "json"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let value = serde_json::from_str(&ran.stdout).unwrap();
+    (file, value)
+}
+
+#[test]
+fn reads_the_formatting_of_each_block_where_it_differs_from_the_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, value) = read_with_a_header(dir.path());
+    // The defaults are in full; a block gives what differs from them, and a run what differs
+    // from its paragraph's font.
+    let defaults = &value["defaults"];
+    assert_eq!(
+        (
+            &defaults["font"]["size_pt"],
+            &defaults["paragraph"]["alignment"]
+        ),
+        (&serde_json::json!(10.0), &serde_json::json!("left"))
+    );
+    let first = &value["blocks"][0];
+    assert_eq!(
+        (&first["paragraph"], &first["runs"]),
+        (
+            &serde_json::json!({"alignment": "centered"}),
+            &serde_json::json!([
+                {"text": "plain ", "name": "Carlito"},
+                {"text": "bold", "name": "Carlito", "bold": true}
+            ])
+        )
+    );
+}
+
+#[test]
+fn reads_the_blocks_of_a_header_with_their_part_and_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, value) = read_with_a_header(dir.path());
+    // The page number that Word computes takes the format of the field's code, not of the run
+    // that holds its stored result: a simple field's code has none.
+    assert_eq!(
+        value["blocks"][1],
+        serde_json::json!({
+            "kind": "paragraph",
+            "address": "h1/p1",
+            "part": "word/header1.xml",
+            "path": "w:hdr/w:p",
+            "pages": {"first": 1, "last": 1},
+            "style": null,
+            "text": "{PAGE}",
+            "runs": [{"text": "{PAGE}", "field": "PAGE"}]
+        })
+    );
+    let at = foffice(&["read", text(&file), "--at", "h1/p1", "--format", "quiet"]);
+    assert_eq!(at.stdout, "h1/p1\n", "{}", at.stderr);
 }
 
 #[test]
@@ -547,7 +623,7 @@ fn chooses_agent_output_when_an_agent_runs_it() {
     );
     assert_eq!(
         ran.stdout.lines().next(),
-        Some("address\tpath\tkind\tpages\tstyle\ttext")
+        Some("address\tpath\tkind\tpages\tstyle\ttext\tpart\tformat")
     );
     // --format chooses another.
     let human = run_with(

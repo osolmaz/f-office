@@ -53,10 +53,10 @@ function About() {
   );
 }
 
-function FileProblem({ why }: { why: string }) {
+function Problem({ title, why }: { title: string; why: string }) {
   return (
     <>
-      <DialogTitle>The file cannot be opened</DialogTitle>
+      <DialogTitle>{title}</DialogTitle>
       <DialogDescription>{why}</DialogDescription>
     </>
   );
@@ -319,7 +319,7 @@ export function DocsDialogs() {
           <ReportFidelity config={reportFidelity} closeDialog={closeDialog} />
         )}
         {typeof dialog === "object" && dialog !== null && (
-          <FileProblem why={dialog.problem} />
+          <Problem title={dialog.title} why={dialog.problem} />
         )}
       </DialogContent>
     </Dialog>

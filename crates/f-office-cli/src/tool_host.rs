@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use f_office::{FontDatabase, HyphenationPatterns};
 
@@ -85,13 +86,42 @@ impl ToolFiles {
     }
 }
 
+/// How a call stands to the layout of the pages, which needs the fonts (**Layout need**).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LayoutNeed {
+    /// The call lays out pages and fails without the fonts, with the error kind `no-fonts`: a
+    /// host without fonts sends it to a host that has them.
+    Required,
+    /// The call runs without the layout, and its reply gives what only the layout gives, such
+    /// as the pages of the blocks of `read`, only with it: a host that can reach fonts runs it
+    /// there.
+    Optional,
+    /// The call runs without the layout and gains nothing from it.
+    None,
+}
+
+impl LayoutNeed {
+    /// The need as a word: `required`, `optional` or `none`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+            Self::None => "none",
+        }
+    }
+}
+
 /// What a call needs of its host, as its arguments name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ToolNeeds {
-    /// Whether the call lays out pages, and so needs the fonts: a host without fonts sends it
-    /// to a host that has them.
-    pub layout: bool,
+    /// How the call stands to the layout of the pages.
+    pub layout: LayoutNeed,
+    /// Whether the call sends HTTP requests through the host ([`ToolCall::Waiting`]), as
+    /// `report` sends its file to Fidelity Check.
+    pub network: bool,
     /// The files that the call reads, by their paths in the store. A path of `folder_reads` may
     /// name a folder instead.
     pub reads: Vec<String>,
@@ -246,15 +276,16 @@ impl fmt::Display for ToolCallError {
 
 impl Error for ToolCallError {}
 
-/// What a call of the tool `name` with `arguments`, a JSON object, needs of its host: whether
-/// it lays out pages, the files that it reads and the folders that it may write into.
+/// What a call of the tool `name` with `arguments`, a JSON object, needs of its host: how it
+/// stands to the layout of the pages, whether it sends HTTP requests, the files that it reads
+/// and the folders that it may write into.
 ///
 /// # Errors
 ///
 /// When no tool is named `name`, or `arguments` are not its arguments.
 pub fn tool_needs(name: &str, arguments: &str) -> Result<ToolNeeds, ToolCallError> {
     let (tool, arguments) = parse(name, arguments)?;
-    let layout = tool.needs_layout(&arguments).map_err(arguments_error)?;
+    let layout = tool.layout_need(&arguments).map_err(arguments_error)?;
     let paths = tool.paths(&arguments).map_err(arguments_error)?;
     let files = |paths: &[PathBuf]| {
         (paths.iter())
@@ -263,6 +294,7 @@ pub fn tool_needs(name: &str, arguments: &str) -> Result<ToolNeeds, ToolCallErro
     };
     Ok(ToolNeeds {
         layout,
+        network: tool.sends_requests(),
         reads: files(&paths.reads)?,
         folder_reads: files(&paths.folder_reads)?,
         folder_extensions: (paths.folder_extensions.iter())
@@ -275,9 +307,12 @@ pub fn tool_needs(name: &str, arguments: &str) -> Result<ToolNeeds, ToolCallErro
 }
 
 /// Runs a call of the tool `name` with `arguments`, a JSON object, on the files `files`, laid out
-/// with `layout` when the host has it. A call that needs the layout fails without it, with the
-/// error kind `no-fonts`. A call that needs the network, `report`, waits for the responses of the
-/// HTTP requests that it gives the host to send ([`ToolCall::Waiting`]).
+/// with `layout` when the host has it, at the time `now`, which `edit` writes as the date of the
+/// comments and the tracked changes that the call gives none. A call whose layout need is
+/// [`LayoutNeed::Required`] fails without the layout, with the error kind `no-fonts`, and one
+/// whose need is [`LayoutNeed::Optional`] gives no pages. A call that needs the network,
+/// `report`, waits for the responses of the HTTP requests that it gives the host to send
+/// ([`ToolCall::Waiting`]).
 ///
 /// # Errors
 ///
@@ -289,6 +324,7 @@ pub fn call_tool(
     arguments: &str,
     files: ToolFiles,
     layout: Option<ToolLayout>,
+    now: SystemTime,
 ) -> Result<ToolCall, ToolCallError> {
     let (tool, arguments) = parse(name, arguments)?;
     let mut store = MemoryFiles::default();
@@ -304,7 +340,7 @@ pub fn call_tool(
     let store = Arc::new(store);
     let shared: Arc<dyn FileStore> = Arc::clone(&store) as Arc<dyn FileStore>;
     let layout = layout.map(|layout| (layout.fonts, layout.hyphenation_patterns));
-    let context = Context::for_host(shared, layout);
+    let context = Context::for_host(shared, layout, now);
     // A host sees no progress and cancels no call: its notes are the call's warnings.
     let mut warnings = Vec::<WarningLine>::new();
     let called = tools::call(tool, &arguments, &context, &mut warnings).map_err(arguments_error)?;

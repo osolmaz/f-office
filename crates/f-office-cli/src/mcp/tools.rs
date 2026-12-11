@@ -47,9 +47,12 @@ impl Server {
         .await
     }
 
-    /// Lists the paragraphs and tables of the body of a DOCX file with their addresses, the
-    /// paths of their elements in the main document part, kinds, pages, styles and text, or
-    /// gives each node of a part that a path matches, with its own path.
+    /// Lists the paragraphs and tables of the body, the headers and the footers of a DOCX file
+    /// with their addresses, the parts and paths of their elements, kinds, pages, styles, text
+    /// and formatting as Word's formatting panes report it (alignment, indents, spacing,
+    /// breaks, fonts, runs, list labels, table styles, borders, merges and fills), each only
+    /// where it differs from the document's defaults, which the reply gives in full; or gives
+    /// each node of a part that a path matches, with its own path.
     #[tool(
         name = "read",
         title = "Read a DOCX file",
@@ -176,7 +179,9 @@ impl Server {
 
     /// Writes a PDF file of every page of a DOCX file, or a PNG file of each page; or, without
     /// out and outdir, draws pages as PNG images and returns them in the result, with no file
-    /// written.
+    /// written. With a folder for file, it writes the files of each Word file under the folder
+    /// into the same folder under outdir, and each warning names the Word file that it is about
+    /// in its file field, once for each file.
     #[tool(
         name = "convert",
         title = "Convert a DOCX file",

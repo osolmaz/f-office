@@ -10,13 +10,26 @@ export type UseDocsPersistenceOptions = {
   onProblem: (why: string) => void;
 };
 
+/**
+ * The open doc: the kept file, and its doc key, which tells it apart from other docs. A file that
+ * opens under the open doc's name, such as a new version that a host loads, keeps the key, and so
+ * does a new name; the state that belongs to one doc, such as a dismissed banner, keys on it.
+ */
+export type OpenFile = Kept & { readonly docKey: number };
+
 export type UseDocsPersistenceResult = {
-  file: Kept | null;
+  file: OpenFile | null;
   note: string | null;
   setNote: (note: string | null) => void;
   generation: number;
   openFile: (picked: File | undefined) => void;
   replaceBytes: (bytes: ArrayBuffer) => void;
+  /**
+   * Gives the open doc the file name `name`, and keeps its bytes, its view and its doc key.
+   * Returns a call that gives the old name back while the doc still has `name`, or `null` when
+   * no doc is open or it has that name already.
+   */
+  rename: (name: string) => (() => void) | null;
   closeFile: () => void;
 };
 
@@ -40,13 +53,24 @@ export function useDocsPersistence({
       ? urlFile.askedFile(window.location.search, window.location.href)
       : null;
   });
-  const [file, setFile] = useState<Kept | null>(null);
+  const [file, setFile] = useState<OpenFile | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
+  const docKeys = useRef(0);
+  const latest = useRef<OpenFile | null>(null);
+  useEffect(() => {
+    latest.current = file;
+  }, [file]);
 
   const take = useCallback(
     ({ name, bytes }: urlFile.FetchedFile) => {
-      setFile({ name, bytes, view: null });
+      const fresh = ++docKeys.current;
+      setFile((current) => ({
+        name,
+        bytes,
+        view: null,
+        docKey: current?.name === name ? current.docKey : fresh,
+      }));
       setNote(null);
       if (keeper) {
         void keeper.keep(name, bytes).then((result) => {
@@ -76,7 +100,8 @@ export function useDocsPersistence({
     if (!keeper) return;
     void keeper.load().then((kept) => {
       if (kept && asked?.kind !== "address" && !initialFile) {
-        setFile((opened) => opened ?? kept);
+        const docKey = ++docKeys.current;
+        setFile((opened) => opened ?? { ...kept, docKey });
         setNote((before) => before ?? KEEP_NOTES.kept);
       }
     });
@@ -123,6 +148,31 @@ export function useDocsPersistence({
     [keeper],
   );
 
+  const rename = useCallback(
+    (name: string) => {
+      const before = latest.current;
+      if (!before || before.name === name) {
+        return null;
+      }
+      const named = (from: string, to: string) => {
+        setFile((current) =>
+          current?.docKey === before.docKey && current.name === from
+            ? { ...current, name: to }
+            : current,
+        );
+        void keeper?.rename(to);
+      };
+      named(before.name, name);
+      return () => {
+        const now = latest.current;
+        if (now?.docKey === before.docKey && now.name === name) {
+          named(name, before.name);
+        }
+      };
+    },
+    [keeper],
+  );
+
   const closeFile = useCallback(() => {
     if (readUrlParams) {
       urlFile.dropFileParameter();
@@ -133,5 +183,14 @@ export function useDocsPersistence({
     setGeneration((count) => count + 1);
   }, [keeper, readUrlParams]);
 
-  return { file, note, setNote, generation, openFile, replaceBytes, closeFile };
+  return {
+    file,
+    note,
+    setNote,
+    generation,
+    openFile,
+    replaceBytes,
+    rename,
+    closeFile,
+  };
 }

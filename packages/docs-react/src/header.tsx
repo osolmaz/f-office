@@ -2,6 +2,7 @@ import { ListIcon, MessageSquareDiffIcon } from "lucide-react";
 import { DocsMark } from "./brand.js";
 import { zoomOptions } from "./chrome.js";
 import { PageControls, ThemeButton } from "./controls.js";
+import { DocsName } from "./doc-name.js";
 import { useDocs } from "./docs-provider.js";
 import { DocsFidelityPill } from "./fidelity.js";
 import { MarkupModeSwitcher } from "./markup-mode-switcher.js";
@@ -34,7 +35,10 @@ export function DocsOutlineButton({ className }: { className?: string }) {
   );
 }
 
-/** Document title heading + {@link DocsFidelityPill} + {@link DocsMenuBar}, bound to {@link useDocs}. */
+/**
+ * The open doc's name ({@link DocsName}, which renames it in place where the rename is on) +
+ * {@link DocsFidelityPill} + {@link DocsMenuBar}, bound to {@link useDocs}.
+ */
 export function DocsTitle({
   fallback = "F-Office Docs",
   className,
@@ -46,7 +50,11 @@ export function DocsTitle({
   return (
     <div className={cn("min-w-0 flex-1", className)}>
       <div className="flex min-w-0 items-center gap-2">
-        <h1 className="truncate text-lg leading-6">{state.name ?? fallback}</h1>
+        {state.name === null ? (
+          <h1 className="truncate text-lg leading-6">{fallback}</h1>
+        ) : (
+          <DocsName />
+        )}
         <DocsFidelityPill />
       </div>
       <DocsMenuBar />
@@ -89,14 +97,15 @@ export function DocsThemeButton({ className }: { className?: string }) {
   );
 }
 
-/** Primary button triggering the local DOCX file picker via {@link useDocs}. */
+/** Primary button triggering the local DOCX file picker via {@link useDocs}: a text button of the
+ * header, 36 pixels high with 12 pixels at each side. */
 export function DocsOpenButton({ className }: { className?: string }) {
   const { calls } = useDocs();
   return (
     <button
       type="button"
       className={cn(
-        "h-10 shrink-0 rounded-full bg-primary px-4 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:px-5",
+        "h-9 shrink-0 rounded-full bg-primary px-3 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
         className,
       )}
       aria-label="Open a DOCX file"

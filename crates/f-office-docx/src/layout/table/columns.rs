@@ -330,21 +330,6 @@ fn sub_capped_remainder(takes: &mut [i64], mut rem: i64) {
     }
 }
 
-/// Number of grid columns in `table` (across `w:tblGrid` or all rows when `w:tblGrid` is absent).
-fn table_column_count(table: &Table) -> usize {
-    if !table.grid.is_empty() {
-        return table.grid.len();
-    }
-    table
-        .rows
-        .iter()
-        .map(|row| {
-            row.grid_before + row.cells.iter().map(|c| c.span.get()).sum::<usize>() + row.grid_after
-        })
-        .max()
-        .unwrap_or(0)
-}
-
 /// Extra width that `w:tblCellSpacing` adds to column `col` of `ncols`.
 fn spacing_for_column(col: usize, ncols: usize, spacing: Option<Length>) -> Length {
     let Some(s) = spacing else {
@@ -533,7 +518,7 @@ pub(super) fn intrinsic_table_bounds(
 ) -> CellContent {
     let mut props = style.table.clone();
     props.apply(&table.props);
-    let ncols = table_column_count(table);
+    let ncols = table.column_count();
     if ncols == 0 {
         return CellContent::default();
     }

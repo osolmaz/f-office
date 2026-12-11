@@ -46,7 +46,9 @@ struct BatchJob {
     pdf_path: Option<PathBuf>,
 }
 
-/// Captured per-job stderr warnings so parallel threads never interleave output.
+/// The warnings of one job, which reads one file, kept until the batch ends so that parallel
+/// threads never interleave output: each warning once, in the order in which it first came, with
+/// the counts of its repeats, such as those of the pages of the file, added up.
 #[derive(Default)]
 struct BufferedNotes {
     warnings: Vec<(String, String, u32)>,
@@ -54,13 +56,21 @@ struct BufferedNotes {
 
 impl Notes for BufferedNotes {
     fn warning(&mut self, kind: &str, text: &dyn Display, count: u32) {
-        self.warnings
-            .push((kind.to_owned(), text.to_string(), count));
+        let text = text.to_string();
+        let same = |(known_kind, known_text, _): &&mut (String, String, u32)| {
+            known_kind == kind && *known_text == text
+        };
+        match self.warnings.iter_mut().find(same) {
+            Some((_, _, known)) => *known = known.saturating_add(count),
+            None => self.warnings.push((kind.to_owned(), text, count)),
+        }
     }
 }
 
 /// Completed outcome of one batch job.
 struct JobOutcome {
+    /// The file that the job read.
+    input: PathBuf,
     notes: BufferedNotes,
     result: Result<(usize, Vec<WrittenFile>), Failure>,
 }
@@ -375,7 +385,11 @@ fn execute_jobs_parallel(
 fn run_one_job(job: &BatchJob, options: &BatchOptions<'_>, context: &Context) -> JobOutcome {
     let mut notes = BufferedNotes::default();
     let result = convert_one_job(job, options, context, &mut notes);
-    JobOutcome { notes, result }
+    JobOutcome {
+        input: job.input.clone(),
+        notes,
+        result,
+    }
 }
 
 fn convert_one_job(
@@ -428,7 +442,7 @@ fn collect_outcomes(
 
     for outcome in outcomes {
         for (kind, text, count) in &outcome.notes.warnings {
-            notes.warning(kind, text, *count);
+            notes.file_warning(&outcome.input, kind, text, *count);
         }
         match outcome.result {
             Ok((pages, files)) => {

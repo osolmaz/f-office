@@ -107,11 +107,15 @@ function ExportMenu(props: MenuProps & { choice: Choice }) {
   );
 }
 
-function FileMenu(props: MenuProps & { choice: Choice }) {
+function FileMenu({
+  renameEnabled,
+  ...props
+}: MenuProps & { choice: Choice; renameEnabled: boolean }) {
   const { state } = props;
   return (
     <Menu title="File" calls={props.calls} choice={props.choice}>
       <Item id="open" {...props} />
+      {renameEnabled && <Item id="rename" {...props} />}
       <Item id="download" {...props} />
       <ExportMenu {...props} />
       <Item id="print" {...props} />
@@ -269,6 +273,7 @@ export function DocsMenuBar({ className }: { className?: string }) {
     setFidelityOpen,
     reportFidelityEnabled,
     openReportDialog,
+    renameEnabled,
   } = useDocs();
   const chosen = useRef<(() => void) | null>(null);
   const choice: Choice = {
@@ -284,7 +289,7 @@ export function DocsMenuBar({ className }: { className?: string }) {
   const props = { state, calls, choice };
   return (
     <Menubar aria-label="Menus" className={className ?? "-ml-1.5"}>
-      <FileMenu {...props} />
+      <FileMenu {...props} renameEnabled={renameEnabled} />
       <EditMenu {...props} />
       <ViewMenu
         {...props}

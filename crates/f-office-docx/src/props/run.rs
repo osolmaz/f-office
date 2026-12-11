@@ -1111,6 +1111,7 @@ impl MathScript {
 
 /// The `w:vertAlign` of a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VerticalAlign {
     /// On the baseline.
     Baseline,
@@ -1118,6 +1119,19 @@ pub enum VerticalAlign {
     Superscript,
     /// Smaller and lowered.
     Subscript,
+}
+
+impl VerticalAlign {
+    /// The name of the place in `ST_VerticalAlignRun`: `baseline`, `superscript` or
+    /// `subscript`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Superscript => "superscript",
+            Self::Subscript => "subscript",
+        }
+    }
 }
 
 /// The properties that a page number, page count, style reference or file name that Word
@@ -1818,6 +1832,7 @@ fn font_ref(reader: &mut PartReader, node: NodeId, slot: &str) -> Option<FontRef
 /// `UnderlineForms` is `ByKind` draws each kind in its own form; the others draw every kind
 /// but `None` as a single underline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Underline {
     /// No underline.
     #[default]
@@ -1885,6 +1900,7 @@ pub(crate) const UNDERLINE: &Values<Underline> = &Values::new(&[
 
 /// The line through a run's text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Strike {
     /// No line.
     #[default]
@@ -1896,7 +1912,25 @@ pub enum Strike {
     Double,
 }
 
+impl Underline {
+    /// The name of the underline in `ST_Underline`, such as `single` or `dotted`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        UNDERLINE.names_of(&self).next().unwrap_or("single")
+    }
+}
+
 impl Strike {
+    /// The name of the line: `none`, `single` (`w:strike`) or `double` (`w:dstrike`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Single => "single",
+            Self::Double => "double",
+        }
+    }
+
     /// `kind` when the property is on, else no line.
     const fn of(kind: Self, on: bool) -> Self {
         if on { kind } else { Self::None }

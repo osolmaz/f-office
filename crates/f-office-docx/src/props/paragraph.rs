@@ -1440,7 +1440,7 @@ impl SpacingLines {
     }
 
     /// Returns the positive hundredths-of-a-line count, or `None` when absent or `0`.
-    const fn positive(self) -> Option<i32> {
+    pub(crate) const fn positive(self) -> Option<i32> {
         if self.0 > 1 {
             Some((self.0 - 1) as i32)
         } else {

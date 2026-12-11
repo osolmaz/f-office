@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use f_office::edit::EditLimits;
 use f_office::{FontDatabase, HyphenationPatterns, Target};
@@ -36,10 +37,21 @@ pub(crate) struct GlobalOptions {
     pub(crate) allow: Vec<PathBuf>,
 }
 
+/// Where the time of a call comes from.
+#[derive(Clone, Copy, Debug)]
+enum Clock {
+    /// The clock of the system, read when a call asks for the time.
+    System,
+    /// The time that a tool host gives its call, which may have no clock of the system, as a
+    /// page in a browser has none that Rust's standard library reads.
+    At(SystemTime),
+}
+
 /// What every call of one process shares: the options, the configuration, the fonts, the limits
-/// of edit lists and the file store. A host without fonts runs only the calls that need no
-/// layout, and its replies leave out what only the layout gives. A host without a file system
-/// (**Tool host**) gives its file store, its fonts and its hyphenation patterns.
+/// of edit lists, the file store and the clock. A host without fonts runs only the calls that
+/// need no layout, and its replies leave out what only the layout gives. A host without a file
+/// system (**Tool host**) gives its file store, its fonts and its hyphenation patterns, and the
+/// time of its call.
 #[derive(Debug)]
 pub(crate) struct Context {
     /// The global options.
@@ -61,6 +73,8 @@ pub(crate) struct Context {
     files: Arc<dyn FileStore>,
     /// The HTTP `User-Agent` value identifying `foffice` and any detected agent harness.
     user_agent: String,
+    /// Where the time of a call comes from.
+    clock: Clock,
 }
 
 // The MCP server shares one context between the threads of its calls.
@@ -88,16 +102,19 @@ impl Context {
             limits: EditLimits::default(),
             files,
             user_agent: http::user_agent(environment.agent_name.as_deref()),
+            clock: Clock::System,
         })
     }
 
     /// The context of a host without a file system: its calls read and write the files of
     /// `files`, lay out with `layout`, its fonts and its hyphenation patterns, when it has them,
-    /// and else run only the calls that need no layout. The host reads no configuration file
-    /// and no font folder, so the target is the default one.
+    /// and else run only the calls that need no layout, and take `now` as the time of the call.
+    /// The host reads no configuration file and no font folder, so the target is the default
+    /// one.
     pub(crate) fn for_host(
         files: Arc<dyn FileStore>,
         layout: Option<(FontDatabase, HyphenationPatterns)>,
+        now: SystemTime,
     ) -> Self {
         let (fonts, hyphenation_patterns) = match layout {
             Some((fonts, patterns)) => (OnceLock::from(fonts), Some(patterns)),
@@ -113,6 +130,15 @@ impl Context {
             limits: EditLimits::default(),
             files,
             user_agent: http::user_agent(None),
+            clock: Clock::At(now),
+        }
+    }
+
+    /// The time of the call: that of the system's clock, or that which the tool host gave.
+    pub(crate) fn now(&self) -> SystemTime {
+        match self.clock {
+            Clock::System => SystemTime::now(),
+            Clock::At(now) => now,
         }
     }
 

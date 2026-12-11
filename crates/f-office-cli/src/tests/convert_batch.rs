@@ -177,3 +177,56 @@ fn rejects_out_in_batch_mode_and_enforces_overwrite_protection() {
     ]);
     assert_eq!(none_found.code, ErrorKind::InputUnreadable.code());
 }
+
+#[test]
+fn names_the_file_of_each_warning_once_for_each_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("reports");
+    fs::create_dir_all(folder.join("q4")).unwrap();
+    let body = format!(
+        r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Nonesuch Sans" w:hAnsi="Nonesuch Sans"/></w:rPr><w:t>Total</w:t></w:r></w:p>{}"#,
+        two_pages()
+    );
+    let first = write_docx(&folder, "a.docx", &body);
+    let second = write_docx(&folder.join("q4"), "b.docx", &body);
+    let outdir = dir.path().join("pages");
+    let ran = foffice(&[
+        "convert",
+        text(&folder),
+        "--to",
+        "png",
+        "--dpi",
+        "24",
+        "--outdir",
+        text(&outdir),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let warnings: Vec<serde_json::Value> = (ran.stderr.lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|line: &serde_json::Value| line.get("file").is_some())
+        .collect();
+    for file in [&first, &second] {
+        let own: Vec<&serde_json::Value> = (warnings.iter())
+            .filter(|warning| warning["file"] == text(file))
+            .collect();
+        assert!(
+            (own.iter()).any(|warning| (warning["message"].as_str())
+                .is_some_and(|message| message.contains("Nonesuch Sans"))),
+            "{}",
+            ran.stderr
+        );
+        let mut seen = std::collections::HashSet::new();
+        for warning in own {
+            assert!(
+                seen.insert((
+                    warning["warning"].to_string(),
+                    warning["message"].to_string()
+                )),
+                "{}",
+                ran.stderr
+            );
+        }
+    }
+}

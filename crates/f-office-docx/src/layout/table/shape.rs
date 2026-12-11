@@ -3,22 +3,21 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::num::NonZeroUsize;
 
 use f_office_units::Length;
 
 use super::borders::SideLines;
 use super::columns::CellContent;
 use super::{
-    ClosingStart, Gaps, MergeAbove, Sides, Slot, Span, TopPart, band, drawn_line, heavier,
-    line_room, width,
+    ClosingStart, Gaps, MergeAbove, Sides, Slot, Span, TopPart, drawn_line, heavier, line_room,
+    width,
 };
 use crate::layout::Column;
 use crate::layout::decisions::TableRules;
 use crate::mode::ModeRules;
 use crate::props::{Border, Color};
 use crate::styles::TableStyle;
-use crate::table::{Look, Merge, Region, Side, Table, TableAlignment, TableBorders, TableProps};
+use crate::table::{Merge, Region, Side, Table, TableAlignment, TableBorders, TableProps};
 
 /// Where a row stands at a page break. A row that starts a page, below no row of its table,
 /// takes the line of the table's top edge; a row below the header rows that repeat at the top
@@ -1067,75 +1066,17 @@ impl<'t> TableGrid<'t> {
             .collect()
     }
 
-    /// The regions of the table style that format a cell, in the order in which they apply:
-    /// the whole table, the column bands, the row bands, the first and last column, the first
-    /// and last row, and the corner cells. The table's look turns regions on and off. Bands
-    /// leave out the first and last rows and columns that have their own formatting.
+    /// The regions of the table style that format a cell, in the order in which they apply
+    /// ([`crate::table::style_regions`]).
     fn regions(&self, row: usize, span: Span) -> Vec<Region> {
-        let look = self.props.look.unwrap_or_default();
-        let first_row = look.has(Look::FIRST_ROW) && row == 0;
-        let last_row = look.has(Look::LAST_ROW) && row + 1 == self.table.rows.len();
-        let first_col = look.has(Look::FIRST_COLUMN) && span.first == 0;
-        let last_col = look.has(Look::LAST_COLUMN) && span.end >= self.columns;
-        let mut out = vec![Region::WholeTable];
-        if !look.has(Look::NO_COLUMN_BANDS) && !first_col && !last_col {
-            let size = self.props.column_band.unwrap_or(NonZeroUsize::MIN);
-            let skip = usize::from(look.has(Look::FIRST_COLUMN));
-            let index = span.first.saturating_sub(skip) / size;
-            out.push(band(index, Region::Band1Vert, Region::Band2Vert));
-        }
-        if !look.has(Look::NO_ROW_BANDS) && !first_row && !last_row {
-            let size = self.props.row_band.unwrap_or(NonZeroUsize::MIN);
-            let index = row.saturating_sub(usize::from(look.has(Look::FIRST_ROW))) / size;
-            out.push(band(index, Region::Band1Horz, Region::Band2Horz));
-        }
-        let flags = [
-            (first_col, Region::FirstCol),
-            (last_col, Region::LastCol),
-            (first_row, Region::FirstRow),
-            (last_row, Region::LastRow),
-            (first_row && first_col, Region::NwCell),
-            (first_row && last_col, Region::NeCell),
-            (last_row && first_col, Region::SwCell),
-            (last_row && last_col, Region::SeCell),
-        ];
-        out.extend(
-            flags
-                .iter()
-                .filter(|(on, _)| *on)
-                .map(|(_, region)| *region),
-        );
-        out
+        let size = (self.table.rows.len(), self.columns);
+        crate::table::style_regions(&self.props, size, row, (span.first, span.end))
     }
 
     /// The paragraph and run properties that the table style gives a cell, with the
-    /// formatting of its regions.
+    /// formatting of its regions ([`TableStyle::for_regions`]).
     fn region_style(&self, row: usize, span: Span) -> TableStyle {
-        let mut style = TableStyle {
-            para: self.style.para.clone(),
-            run: self.style.run.clone(),
-            shading: self.style.shading,
-            align: self.style.align,
-            cell_margins: self.style.cell_margins,
-            ..TableStyle::default()
-        };
-        for region in self.regions(row, span) {
-            if let Some(region) = self.style.region(region) {
-                style.para.apply(&region.para);
-                style.run.apply(&region.run);
-                if region.para.alignment.is_some() {
-                    style.region_alignment = region.para.alignment;
-                }
-                if region.shading.is_some() {
-                    style.shading = region.shading;
-                }
-                if region.align.is_some() {
-                    style.align = region.align;
-                }
-                style.cell_margins.apply(&region.margins);
-            }
-        }
-        style
+        self.style.for_regions(&self.regions(row, span))
     }
 
     /// Whether the cell, table style, row, table, or target default sets the cell's left margin.

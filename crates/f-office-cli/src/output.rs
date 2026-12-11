@@ -125,6 +125,13 @@ pub(crate) trait Notes {
     /// Takes a warning of `kind` that came `count` times.
     fn warning(&mut self, kind: &str, text: &dyn Display, count: u32);
 
+    /// Takes a warning of `kind` about the input file `file` of a call that reads several, such
+    /// as `convert` of a folder, which came `count` times in that file. A front end without a
+    /// place for the file writes it before the text.
+    fn file_warning(&mut self, file: &Path, kind: &str, text: &dyn Display, count: u32) {
+        self.warning(kind, &format_args!("{}: {text}", file.display()), count);
+    }
+
     /// Takes each warning of `warnings`, each distinct warning once with its count.
     fn warnings(&mut self, warnings: &f_office::Warnings) {
         note_each(self, warnings.iter(), f_office::Warning::kind);
@@ -199,6 +206,22 @@ impl Notes for Out<'_> {
                     p.dim(times)
                 );
             }
+        }
+    }
+
+    /// Writes the warning with its file to stderr, except in quiet output: in JSON output, as a
+    /// field of its own.
+    fn file_warning(&mut self, file: &Path, kind: &str, text: &dyn Display, count: u32) {
+        if self.format == Format::Json {
+            let line = json!({
+                "warning": kind,
+                "file": file.to_string_lossy(),
+                "message": text.to_string(),
+                "count": count,
+            });
+            let _ = writeln!(self.stderr, "{line}");
+        } else {
+            self.warning(kind, &format_args!("{}: {text}", file.display()), count);
         }
     }
 }
