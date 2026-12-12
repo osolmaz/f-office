@@ -117,3 +117,57 @@ fn carries_a_rest_into_whole_half_emus() {
     assert_eq!(place.rest, -REST_PARTS / 2 + 1);
     assert_eq!(ExactPlace::carried(at, -REST_PARTS / 2).at, at);
 }
+
+#[test]
+fn keeps_the_baseline_of_a_bordered_low_line_at_most_a_dot_below_its_smaller_part() {
+    use super::{LineBox, Ties, low_room_baseline};
+    use crate::layout::testing::plain_line_box;
+    use crate::quirks::BorderRoomBaseline;
+
+    let device =
+        |variant: BorderRoomBaseline| Device::per_inch_with(600, |p| p.with_variant(variant));
+    let (within, larger) = (
+        device(BorderRoomBaseline::WithinOneDot),
+        device(BorderRoomBaseline::Larger),
+    );
+    let dot = within.dots(1).units();
+    // `dots` whole dots and `hundredths` of one.
+    let at = |dots: i64, hundredths: i64| Length::from_units(dots * dot + hundredths * dot / 100);
+    // A line of 0.9 lines whose text is 9 dots above its baseline and 3 below, with its
+    // baseline `baseline` below its top, the part `below` under it, the bottom border's room
+    // `after` and the frame's bottom `reach`.
+    let size =
+        |(baseline, below, after): (Length, Length, Length), reach: Option<Length>| LineBox {
+            multiple: true,
+            after,
+            reach,
+            ..plain_line_box((at(9, 0), at(3, 0)), baseline + below, baseline)
+        };
+    // The baseline's dot below dot 1,000, the box's rounded top, of the line below the space
+    // `before`.
+    let baseline = |device: &Device, before: Length, size: &LineBox| {
+        let top = ExactPlace::carried(at(1_000, 0) + before, 0);
+        let (at_dot, _) = low_room_baseline(device, (top, before), size, Ties::AwayFromTop)
+            .expect("a line below single spacing with a bottom room");
+        (at_dot - at(1_000, 0)).units() / dot
+    };
+    // Each part a little past half a dot: the ascent part, 11 and 9 dots, lies two dots below
+    // the descent part, 34 dots of the box less 13 and 3.
+    let past = (at(8, 55), at(2, 55), at(12, 55));
+    assert_eq!(baseline(&larger, at(10, 55), &size(past, None)), 20);
+    assert_eq!(baseline(&within, at(10, 55), &size(past, None)), 19);
+    // Each part a little short of half a dot: the descent part, 34 dots of the box less 12 and
+    // 2, lies two dots below the ascent part, 10 and 8 dots.
+    let short = (at(8, 45), at(2, 45), at(12, 45));
+    assert_eq!(baseline(&larger, at(10, 45), &size(short, None)), 20);
+    assert_eq!(baseline(&within, at(10, 45), &size(short, None)), 19);
+    // On a frame's last line whose box reaches 30.3 dots below it, the descent part takes the
+    // box down to there, 52 dots less 30 and 3, one dot above the ascent part.
+    let line_bottom = at(1_000, 0) + at(10, 55) + at(11, 10);
+    let reach = Some(line_bottom + at(30, 30));
+    assert_eq!(baseline(&within, at(10, 55), &size(past, reach)), 20);
+    assert_eq!(baseline(&larger, at(10, 55), &size(past, reach)), 20);
+    // A frame's bottom above the end of the bottom border's room leaves the box at that room.
+    let above = Some(line_bottom + at(12, 0));
+    assert_eq!(baseline(&within, at(10, 55), &size(past, above)), 19);
+}

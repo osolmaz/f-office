@@ -1,6 +1,7 @@
 import type { ComponentProps } from "react";
 import { ContextMenu as MenuPrimitive } from "radix-ui";
 import { cn } from "./utils.js";
+import { themeAttribute } from "../theme.js";
 import { usePortalTheme } from "./portal-theme.js";
 
 const ITEM =
@@ -21,7 +22,7 @@ function ContextMenuContent({
     <MenuPrimitive.Portal>
       <MenuPrimitive.Content
         data-slot="context-menu-content"
-        data-f-office-theme={theme}
+        data-f-office-theme={themeAttribute(theme)}
         className={cn(PANEL, className)}
         {...props}
       />

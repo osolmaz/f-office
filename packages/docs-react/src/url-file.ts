@@ -86,15 +86,19 @@ function sentence(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Fetches `asked` once (using React 19 `useEffectEvent` so callbacks need not be memoized). */
+/**
+ * Fetches the file that `readAsked` gives, once, after the first render (using React 19
+ * `useEffectEvent` so callbacks need not be memoized).
+ */
 export function useAskedFile(
-  asked: AskedFile | null,
+  readAsked: () => AskedFile | null,
   take: (file: FetchedFile) => void,
   refuse: (why: string) => void,
 ): void {
   const onTake = useEffectEvent(take);
   const onRefuse = useEffectEvent(refuse);
   useEffect(() => {
+    const asked = readAsked();
     if (asked?.kind === "refused") {
       onRefuse(asked.why);
     }
@@ -115,5 +119,5 @@ export function useAskedFile(
     return () => {
       stop.abort();
     };
-  }, [asked]);
+  }, [readAsked]);
 }

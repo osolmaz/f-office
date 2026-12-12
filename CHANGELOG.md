@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-12
+
+### Added
+
+- **A class for the page around the viewer (`@f-office/docs-react`)**: The class `f-office-docs-page` gives a page that holds the viewer, such as its `<body>`, the viewer's background, text color and font in both themes, so that a page that renders the viewer on a server is never white before its script runs. The README says how to set the page's `data-theme` from the kept theme before the first paint.
+
+### Changed
+
+- **The classes of the logo's two images (`@f-office/docs-react`)**: The images of the logo for the light and the dark theme take the classes `f-office-light-only` and `f-office-dark-only`, which were `f-office-logo-light` and `f-office-logo-dark`.
+
+### Fixed
+
+- **A line below single spacing at the foot of a page (`f-office-docx`)**: On Word for Windows, a line of automatic spacing below single spacing stays at the foot of a page when its box, its single line scaled by the spacing with the rooms of its borders, fits above the bottom margin; its text may reach into the margin. F-Office had moved such a line to the next page unless its whole single line fit.
+- **Rendering the viewer on a server (`@f-office/docs-react`)**: The first render of `<DocsApp />` and `<DocsProvider>` reads nothing of the browser, so that they render in Node or at build time and hydrate in the browser without a mismatch. Before, it read the kept theme, `?target=`, `?fonts=` and `?file=`, and a render without `window` failed. They take the kept theme, `?target=` and `?fonts=` after the render that hydrates, where a choice made in the viewer wins over them, and `?file=` once. Until the kept theme is read, the viewer leaves the page's `data-theme` alone, and the system theme sets no `data-f-office-theme`, so that the colors follow the page's `data-theme` and then the system setting.
+- **The page of a merged cell's later rows in `read` (`f-office-cli`)**: A paragraph or table in a cell that goes on with the merged cell above it (`w:vMerge` continue) has no line of its own, since Word shows a merged cell's content from its first cell. `read` gave it no pages; it now gives it the pages of its row, so that `pages` lists it and the address of such a block leads to its page.
+- **The count of blocks in the error of a missing address (`f-office-cli`)**: The `address-not-found` error of `read` says "1 table (t1)" and "1 paragraph (p1)" where it said "1 tables", gives the range of the tables as it gives that of the paragraphs, and says "no tables" for a body without one.
+- **The baseline of a bordered line below single spacing (`f-office-docx`)**: On Word for Windows, a line below single spacing whose paragraph has a bottom border keeps its baseline at most one dot below the smaller of the two rounded parts of its box, and on the last line of a frame whose last paragraph reaches down to the frame's bottom, the box ends at that bottom. F-Office had put such a baseline one dot lower where the two parts round two dots apart.
+- **The box of a frame's last paragraph (`f-office-docx`)**: On Word for Windows, the box of the last paragraph of a frame whose height is given, exactly or at least, reaches down to the frame's bottom when the frame's paragraphs end above it: the bottom border lies on the frame's bottom, and the side borders and the fill reach it. F-Office had ended the box below the paragraph's last line.
+- **Line heights of East Asian fonts (`f-office-docx`)**: The lines of fonts of 256 or 1,024 units per em, such as SimSun, SimHei, MS Mincho, MS Gothic, KaiTi, FangSong, Batang, Gulim and MingLiU, take the heights in whole 1/4,096 pt that Word for Windows gives them, as the lines of fonts of 2,048 units per em already did, so that a line far down a page no longer lies one dot from Word's place.
+
 ## [0.7.0] - 2026-12-12
 
 ### Added
@@ -267,7 +287,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - CLI commands `foffice convert` (PDF and PNG), `foffice read` (paragraph/table addresses and page spans), `foffice edit` (atomic JSON edit lists), and `foffice diff` (cropped changed regions), bundling metric-compatible open fonts from Compatifont (`OFL-1.1`).
 - Prebuilt binaries for macOS (`aarch64`, `x86_64`), Linux (`x86_64`, `aarch64`), and Windows (`x86_64`) with `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/osolmaz/f-office/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/osolmaz/f-office/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/osolmaz/f-office/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/osolmaz/f-office/compare/v0.5.1...v0.5.2

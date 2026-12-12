@@ -1054,6 +1054,11 @@ enum StoryKind {
         /// The frame's box on the page, outside which its inline pictures show nothing on a
         /// target that cuts them; `None` while the frame is measured.
         inside: Option<f_office_units::Edges<Length>>,
+        /// The frame's last paragraph and the frame's bottom, down to which the box of that
+        /// paragraph reaches when the frame's paragraphs end above it
+        /// ([`decisions::frame_last_box_bottom`]); `None` while the frame is measured and where
+        /// the box ends below the paragraph's last line.
+        last_box: Option<(ParagraphId, Length)>,
     },
     /// The text of a text box or a shape.
     TextBox {
@@ -1644,6 +1649,10 @@ pub struct Layout<'a> {
     /// draws on each part of it that a page or a column holds: the end of a page or a column
     /// draws them for the part there ([`Self::close_frame_part`]). None otherwise.
     open_frame: Option<paragraph::PartFrame>,
+    /// The box of a frame's last paragraph that reaches down to the frame's bottom, which the
+    /// paragraph left open for the frame to close once the frame's last line has its place
+    /// ([`Self::close_frame_last_box`]). None otherwise.
+    open_last_box: Option<paragraph::OpenLastBox>,
     /// What the own space before of the paragraph being laid out does at the top of the next
     /// page: it stays for the first paragraph after a continuous section end.
     new_page_space: NewPageSpace,
@@ -1909,6 +1918,7 @@ impl<'a> Layout<'a> {
             held_borders: HeldBorders::NONE,
             drawings_under_fill: None,
             open_frame: None,
+            open_last_box: None,
             new_page_space: NewPageSpace::Goes,
             last_bar: None,
             text_part: ((0, 0), (0, 0)),

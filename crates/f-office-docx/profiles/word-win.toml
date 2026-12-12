@@ -878,6 +878,12 @@ value = "TwipLeft"
 [quirks.FrameLeft]
 value = "TwipLeft"
 
+# The box of the last paragraph of a frame with a height that its paragraphs do not fill reaches
+# down to the frame's bottom: its bottom line lies on that bottom, and its side lines and fill
+# reach it.
+[quirks.FrameLastBox]
+value = "ToFrameBottom"
+
 # A DrawingML text box keeps its text half its outline inside its left edge, that half cut
 # to whole twips.
 [quirks.BoxOutlineLeft]
@@ -1566,6 +1572,12 @@ value = "Blocks"
 [quirks.BorderSpace]
 value = "Held"
 
+# The baseline of a line below single spacing whose box holds its paragraph's bottom border room
+# lies at the larger of its ascent and descent parts, but at most one dot below the smaller, and
+# the box of the last line of a frame's last paragraph that reaches the frame's bottom ends there.
+[quirks.BorderRoomBaseline]
+value = "WithinOneDot"
+
 # A paragraph's top border line, in every story, that the rounded text edge does not place, above
 # a first line of exact spacing, lies with the paragraph's start and the border's room rounded
 # apart: the place before the paragraph's own space before at its nearest dot, plus that space
@@ -1733,6 +1745,12 @@ value = "ByMode"
 # the border's space and width fit above the end of the body.
 [quirks.FootBorderRoom]
 value = "Fits"
+
+# A line of automatic spacing below single spacing stays at the foot of a page when its box,
+# the single line scaled by the spacing, fits above the end of the body; its text may reach
+# below that end.
+[quirks.LowMultipleFoot]
+value = "Box"
 
 # A paragraph whose last line ends with a page break closes on the page of the break, under that
 # line; the page that the break starts holds nothing of it.

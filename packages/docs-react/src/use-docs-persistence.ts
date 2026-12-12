@@ -33,6 +33,22 @@ export type UseDocsPersistenceResult = {
   closeFile: () => void;
 };
 
+/** The file that `initialUrl` or the address's `?file=` asks for. */
+function askedOf(
+  initialUrl: string | undefined,
+  readUrlParams: boolean,
+): urlFile.AskedFile | null {
+  if (initialUrl) {
+    return urlFile.askedFile(
+      `?${urlFile.FILE_PARAMETER}=${encodeURIComponent(initialUrl)}`,
+      window.location.href,
+    );
+  }
+  return readUrlParams
+    ? urlFile.askedFile(window.location.search, window.location.href)
+    : null;
+}
+
 /** Owns the active document file, URL `?file=` loading, initialFile, and OPFS persistence. */
 export function useDocsPersistence({
   keeper,
@@ -42,16 +58,14 @@ export function useDocsPersistence({
   onProblem,
 }: UseDocsPersistenceOptions): UseDocsPersistenceResult {
   const openFileSeqRef = useRef(0);
-  const [asked] = useState<urlFile.AskedFile | null>(() => {
-    if (initialUrl) {
-      return urlFile.askedFile(
-        `?${urlFile.FILE_PARAMETER}=${encodeURIComponent(initialUrl)}`,
-        window.location.href,
-      );
-    }
-    return readUrlParams
-      ? urlFile.askedFile(window.location.search, window.location.href)
-      : null;
+  // The asked file is read once, after the first render: the address is the browser's, and the
+  // first render must give the same HTML as a render on a server.
+  const [readAsked] = useState(() => {
+    let read: { readonly asked: urlFile.AskedFile | null } | undefined;
+    return (): urlFile.AskedFile | null => {
+      read ??= { asked: askedOf(initialUrl, readUrlParams) };
+      return read.asked;
+    };
   });
   const [file, setFile] = useState<OpenFile | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -81,7 +95,7 @@ export function useDocsPersistence({
     [keeper],
   );
 
-  urlFile.useAskedFile(asked, take, onProblem);
+  urlFile.useAskedFile(readAsked, take, onProblem);
 
   useEffect(() => {
     if (!initialFile) return;
@@ -99,7 +113,7 @@ export function useDocsPersistence({
   useEffect(() => {
     if (!keeper) return;
     void keeper.load().then((kept) => {
-      if (kept && asked?.kind !== "address" && !initialFile) {
+      if (kept && readAsked()?.kind !== "address" && !initialFile) {
         const docKey = ++docKeys.current;
         setFile((opened) => opened ?? { ...kept, docKey });
         setNote((before) => before ?? KEEP_NOTES.kept);
@@ -110,7 +124,7 @@ export function useDocsPersistence({
     return () => {
       window.removeEventListener("pagehide", flush);
     };
-  }, [keeper, asked, initialFile]);
+  }, [keeper, readAsked, initialFile]);
 
   const openFile = useCallback(
     (picked: File | undefined) => {

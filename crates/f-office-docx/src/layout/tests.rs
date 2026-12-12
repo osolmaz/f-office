@@ -1694,34 +1694,83 @@ fn text_beside_a_taller_object_keeps_its_descent_and_the_extra_of_multiple_spaci
 }
 
 #[test]
+fn text_ends_below_single_spacing() {
+    let u = Length::from_units;
+    let none = Length::ZERO;
+    // Below single spacing, a target that keeps the line by its box needs only the box, the
+    // single line scaled by the spacing; the other needs the whole single line.
+    assert_eq!(
+        text_end(
+            (u(80), u(20), Some(u(80))),
+            LineSpacing::Auto(192),
+            none,
+            u(64),
+            false
+        ),
+        u(80)
+    );
+    assert_eq!(
+        text_end(
+            (u(80), u(20), None),
+            LineSpacing::Auto(192),
+            none,
+            u(64),
+            false
+        ),
+        u(100)
+    );
+}
+
+#[test]
 fn text_ends() {
     let u = Length::from_units;
     let none = Length::ZERO;
     // With automatic spacing the text is the single line, wherever the baseline is.
     assert_eq!(
-        text_end(u(80), u(20), LineSpacing::Auto(276), none, u(81), false),
+        text_end(
+            (u(80), u(20), None),
+            LineSpacing::Auto(276),
+            none,
+            u(81),
+            false
+        ),
         u(100)
     );
     // Under a taller object with text, the text ends a descent below the baseline.
     assert_eq!(
-        text_end(u(80), u(20), LineSpacing::Auto(240), u(200), u(300), false),
+        text_end(
+            (u(80), u(20), None),
+            LineSpacing::Auto(240),
+            u(200),
+            u(300),
+            false
+        ),
         u(320)
     );
     // A line of exact height needs its whole height: also when the font reaches below the
     // line, and also when its text ends above the line's bottom.
     let exact = LineSpacing::Exact(u(60));
-    assert_eq!(text_end(u(80), u(20), exact, none, u(40), false), u(60));
-    assert_eq!(text_end(u(40), u(30), exact, none, u(48), false), u(60));
-    assert_eq!(text_end(u(40), u(8), exact, none, u(48), false), u(60));
+    assert_eq!(
+        text_end((u(80), u(20), None), exact, none, u(40), false),
+        u(60)
+    );
+    assert_eq!(
+        text_end((u(40), u(30), None), exact, none, u(48), false),
+        u(60)
+    );
+    assert_eq!(
+        text_end((u(40), u(8), None), exact, none, u(48), false),
+        u(60)
+    );
     // A minimum below the single line leaves a single line, and one above it puts the extra
     // space above the text.
     let at_least = |h: i64| LineSpacing::AtLeast(u(h));
     assert_eq!(
-        text_end(u(80), u(20), at_least(60), none, u(81), false),
+        text_end((u(80), u(20), None), at_least(60), none, u(81), false),
         u(100)
     );
     assert_eq!(
-        text_end(u(80), u(20), at_least(130), none, u(110), false),
+        text_end((u(80), u(20), None), at_least(130), none, u(110), false),
         u(130)
     );
 }
@@ -1733,17 +1782,28 @@ fn text_ends_for_object_alone() {
     // font descent, under both automatic spacing and a smaller at-least minimum; a minimum
     // larger than the object keeps its full minimum height.
     assert_eq!(
-        text_end(u(80), u(20), LineSpacing::Auto(240), u(200), u(300), true),
-        u(300)
-    );
-    assert_eq!(
-        text_end(u(80), u(20), LineSpacing::Auto(360), u(200), u(300), true),
+        text_end(
+            (u(80), u(20), None),
+            LineSpacing::Auto(240),
+            u(200),
+            u(300),
+            true
+        ),
         u(300)
     );
     assert_eq!(
         text_end(
-            u(80),
-            u(20),
+            (u(80), u(20), None),
+            LineSpacing::Auto(360),
+            u(200),
+            u(300),
+            true
+        ),
+        u(300)
+    );
+    assert_eq!(
+        text_end(
+            (u(80), u(20), None),
             LineSpacing::AtLeast(u(150)),
             u(200),
             u(300),
@@ -1753,8 +1813,7 @@ fn text_ends_for_object_alone() {
     );
     assert_eq!(
         text_end(
-            u(80),
-            u(20),
+            (u(80), u(20), None),
             LineSpacing::AtLeast(u(350)),
             u(200),
             u(330),

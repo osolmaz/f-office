@@ -1,5 +1,5 @@
 import { CheckIcon, MonitorIcon, MoonIcon, SunIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { THEME_NAMES, type Theme } from "./theme.js";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover.js";
 import { cn } from "./ui/utils.js";
@@ -13,37 +13,6 @@ const THEME_OPTIONS: readonly {
   { value: "dark", label: THEME_NAMES.dark, Icon: MoonIcon },
   { value: "system", label: THEME_NAMES.system, Icon: MonitorIcon },
 ];
-
-function useSystemPrefersDark(): boolean {
-  const [prefersDark, setPrefersDark] = useState(() => {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    ) {
-      return false;
-    }
-    return window.matchMedia("(prefers-color-scheme: dark)").matches;
-  });
-
-  useEffect(() => {
-    if (
-      typeof window === "undefined" ||
-      typeof window.matchMedia !== "function"
-    ) {
-      return;
-    }
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = (event: MediaQueryListEvent) => {
-      setPrefersDark(event.matches);
-    };
-    media.addEventListener("change", onChange);
-    return () => {
-      media.removeEventListener("change", onChange);
-    };
-  }, []);
-
-  return prefersDark;
-}
 
 export interface NumericZoomOption {
   readonly value: string;
@@ -124,6 +93,9 @@ export interface ThemeButtonProps {
 /**
  * Theme switcher showing the active appearance (Sun in light mode, Moon in dark mode — never a
  * monitor icon) with a compact 3-way popover for Light, Dark, and System.
+ *
+ * The page's style chooses the icon from the theme of the F-Office Docs root around the button,
+ * so that a page rendered on a server shows the right icon before its script runs.
  */
 export function ThemeButton({
   theme,
@@ -131,9 +103,6 @@ export function ThemeButton({
   className,
 }: ThemeButtonProps) {
   const [open, setOpen] = useState(false);
-  const systemDark = useSystemPrefersDark();
-  const isDark = theme === "dark" || (theme === "system" && systemDark);
-  const ActiveIcon = isDark ? MoonIcon : SunIcon;
   const label = `Theme: ${THEME_NAMES[theme]}`;
 
   return (
@@ -150,7 +119,8 @@ export function ThemeButton({
           aria-haspopup="menu"
           title={label}
         >
-          <ActiveIcon className="size-5" aria-hidden="true" />
+          <SunIcon className="f-office-light-only size-5" aria-hidden="true" />
+          <MoonIcon className="f-office-dark-only size-5" aria-hidden="true" />
         </button>
       </PopoverTrigger>
       <PopoverContent align="end" sideOffset={8} className="w-36 p-1">

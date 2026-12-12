@@ -315,14 +315,74 @@ fn reads_the_blocks_at_an_address_and_names_the_fix_of_one_that_is_not_there() {
 
     let missing = foffice(&["read", text(&file), "--at", "p9"]);
     assert_eq!(missing.code, ErrorKind::AddressNotFound.code());
-    assert!(
-        missing.stderr.contains("error[address-not-found]: the body has no block at p9: it has 3 paragraphs (p1 to p3) and 1 tables"),
-        "{}",
-        missing.stderr
+    has(
+        &missing.stderr,
+        "error[address-not-found]: the body has no block at p9: it has 3 paragraphs (p1 to p3) and 1 table (t1) at its top;",
+    );
+    let one = write_docx(dir.path(), "one.docx", &paragraph("", "Alone"));
+    let missing = foffice(&["read", text(&one), "--at", "p2"]);
+    assert_eq!(missing.code, ErrorKind::AddressNotFound.code());
+    has(
+        &missing.stderr,
+        "error[address-not-found]: the body has no block at p2: it has 1 paragraph (p1) and no tables at its top;",
     );
     let bad = foffice(&["read", text(&file), "--at", "t1/p1"]);
     assert_eq!(bad.code, ErrorKind::Usage.code());
     assert!(bad.stderr.contains("as in t2/r4/c1/p1"), "{}", bad.stderr);
+}
+
+/// A cell of a vertical merge (`w:vMerge` with the value `merge`) holding `body`.
+fn merged_cell(merge: &str, body: &str) -> String {
+    format!(r#"<w:tc><w:tcPr><w:vMerge w:val="{merge}"/></w:tcPr>{body}</w:tc>"#)
+}
+
+#[test]
+fn gives_a_block_of_a_cell_that_goes_on_with_a_merged_cell_the_pages_of_its_row() {
+    // A table on the second page whose first column is one cell merged over two rows. Word
+    // shows the merged cell's content from its first cell, so the layout places no line of the
+    // empty paragraph of the second row's first cell.
+    let cell = |text: &str| format!("<w:tc>{}</w:tc>", paragraph("", text));
+    let body = format!(
+        r#"{}{}<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}</w:tr><w:tr>{}{}</w:tr></w:tbl>"#,
+        paragraph("", "First page"),
+        paragraph("<w:pageBreakBefore/>", "Second page"),
+        merged_cell("restart", &paragraph("", "Merged")),
+        cell("Beside"),
+        merged_cell("continue", "<w:p/>"),
+        cell("Below"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_docx(dir.path(), "doc.docx", &body);
+    let ran = foffice(&["read", text(&file), "--format", "json"]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    let pages: Vec<(&str, &serde_json::Value)> = (value["blocks"].as_array().unwrap().iter())
+        .map(|block| (block["address"].as_str().unwrap(), &block["pages"]))
+        .collect();
+    let second = serde_json::json!({"first": 2, "last": 2});
+    let expected = [
+        ("p1", &serde_json::json!({"first": 1, "last": 1})),
+        ("p2", &second),
+        ("t1", &second),
+        ("t1/r1/c1/p1", &second),
+        ("t1/r1/c2/p1", &second),
+        ("t1/r2/c1/p1", &second),
+        ("t1/r2/c2/p1", &second),
+    ];
+    assert_eq!(pages, expected);
+
+    // The focus of a tab scrolls to the first page that `read` at the block's address gives.
+    let at = foffice(&[
+        "read",
+        text(&file),
+        "--at",
+        "t1/r2/c1/p1",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(at.code, 0, "{}", at.stderr);
+    let value: serde_json::Value = serde_json::from_str(&at.stdout).unwrap();
+    assert_eq!(value["blocks"][0]["pages"], second);
 }
 
 #[test]

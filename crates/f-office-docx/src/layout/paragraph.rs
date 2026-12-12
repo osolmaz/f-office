@@ -31,9 +31,11 @@ use crate::params::BORDER_REACH;
 use crate::params::WIDOW_LINES;
 
 pub(in crate::layout) mod box_corners;
+mod frame_boxes;
 mod part_frames;
 mod run_on;
 
+pub(super) use frame_boxes::OpenLastBox;
 pub(super) use part_frames::PartFrame;
 pub(super) use run_on::{RunOn, run_base};
 
@@ -126,6 +128,10 @@ pub(super) struct HeldBorders {
     /// foot of a page, and below each line's text in the modes where every line needs it
     /// ([`super::decisions::foot_border_room`]).
     pub(super) foot: Length,
+    /// The frame's bottom, down to which the box of the last line reaches when the paragraph is
+    /// the last of a frame whose last paragraph's box reaches down to its bottom
+    /// ([`super::decisions::frame_last_box_bottom`]).
+    pub(super) reach: Option<Length>,
 }
 
 impl HeldBorders {
@@ -134,6 +140,7 @@ impl HeldBorders {
         top: Length::ZERO,
         bottom: Length::ZERO,
         foot: Length::ZERO,
+        reach: None,
     };
 }
 
@@ -2307,7 +2314,9 @@ impl Layout<'_> {
         dropped
     }
 
-    /// Closes a paragraph's bottom border, side lines, fill and trailing spacing state.
+    /// Closes a paragraph's bottom border, side lines, fill and trailing spacing state. The box
+    /// of a frame's last paragraph that reaches down to the frame's bottom stays open for the
+    /// frame to close ([`Self::leave_frame_last_box_open`]).
     fn finish_paragraph_frame(
         &mut self,
         (lines, mark_face): (&[Line], Option<FaceIndex>),
@@ -2315,12 +2324,17 @@ impl Layout<'_> {
         (sides_from, fill_from): (SidesFrom, FillFrom),
         (dropped_end, paragraph_id): (bool, crate::body::ParagraphId),
     ) {
+        self.held_borders = HeldBorders::NONE;
+        if self.leave_frame_last_box_open((paragraph_id, props, bottom), (sides_from, fill_from)) {
+            self.last_bar = None;
+            self.finish_paragraph_spacing(lines, props, dropped_end, paragraph_id);
+            return;
+        }
         // The last line's box as the page placed it, with the room of the bottom border that it
         // holds.
         let last = lines
             .last()
             .map(|line| self.line_box_of(line, (mark_face, true), props));
-        self.held_borders = HeldBorders::NONE;
         let bottom_inner = bottom.map(|border| {
             let entry = self.open_box_line();
             let inner = self.bottom_border(props, border, last);
@@ -3649,13 +3663,19 @@ impl Layout<'_> {
             .collect()
     }
 
-    /// The rooms of a paragraph's top border, `top` (its width and space), and of its bottom
-    /// border, `bottom`, that the boxes of its first and its last line hold as space before and
-    /// after: both under `BorderSpace::Held` outside table cells, and none otherwise
-    /// ([`crate::grid::Device::held_border_room`]); and the room that the last line needs for the
-    /// bottom border at the foot of a page outside table cells
-    /// ([`super::decisions::foot_border_room`]).
-    fn held_borders_of(&self, (top, border): (Length, Option<Border>)) -> HeldBorders {
+    /// The rooms of the top border, `top` (its width and space), and of the bottom border,
+    /// `bottom`, of the paragraph `paragraph` that the boxes of its first and its last line hold
+    /// as space before and after: both under `BorderSpace::Held` outside table cells, and none
+    /// otherwise ([`crate::grid::Device::held_border_room`]); the room that the last line needs
+    /// for the bottom border at the foot of a page outside table cells
+    /// ([`super::decisions::foot_border_room`]); and the frame's bottom, down to which the box of
+    /// its last line reaches when it is the last paragraph of a frame whose last paragraph's box
+    /// reaches there.
+    fn held_borders_of(
+        &self,
+        paragraph: crate::body::ParagraphId,
+        (top, border): (Length, Option<Border>),
+    ) -> HeldBorders {
         let in_cell = self.column.cell.is_some();
         let (top, bottom) = self.device.held_border_room(in_cell, (top, border));
         // A table's rows, not its paragraphs' lines, find the page in a cell.
@@ -3664,7 +3684,19 @@ impl Layout<'_> {
         } else {
             super::decisions::foot_border_room(&self.context.quirks, border)
         };
-        HeldBorders { top, bottom, foot }
+        let reach = match self.story.as_ref().map(|story| &story.kind) {
+            Some(StoryKind::Frame {
+                last_box: Some((last, reach)),
+                ..
+            }) if *last == paragraph => Some(*reach),
+            _ => None,
+        };
+        HeldBorders {
+            top,
+            bottom,
+            foot,
+            reach,
+        }
     }
 
     /// The top, bottom and between lines that a paragraph with `props` of the group `group`
@@ -3688,7 +3720,7 @@ impl Layout<'_> {
         let (top, bottom) = group.lines(props);
         let between = group.between(props);
         let room = top.map_or(Length::ZERO, |b| b.total_width() + b.space);
-        self.held_borders = self.held_borders_of((room, bottom));
+        self.held_borders = self.held_borders_of(paragraph.id, (room, bottom));
         self.clear_reserve();
         let between_room = between.map_or(Length::ZERO, |b| b.total_width() + b.space + b.space);
         self.first_leaves_page(

@@ -51,14 +51,14 @@ use crate::quirks::{
     AlignedEffectTop, AlignedTextPastEnd, AreaShare, BandHeight, BetweenBorders, BlockedLines,
     BorderSides, BottomBorderSpaceAfter, BoxCorners, BoxLastLine, BoxOutlineLeft, BoxTextTop,
     CellLineTies, ColumnBalanceBefore15, ColumnSeparator, ColumnTopSpace, ColumnWidths,
-    ContinuousSectionEnd, DeletedTableTop, FootBorderRoom, FrameFittedWidth, FrameLeft, FromLine,
-    HiddenHeaderFooterEnd, HiddenMarkBorders, KashidaJustification, LastPageBalance,
-    LeadingBreakBorders, LeadingBreakSpace, LineWrapBand, LonePageBreakBorders, MovedBoxTop,
-    MultipleBottomBorder, MultipleTopBorder, PageBreakBeforeSpace, PageBreakEnd, PolygonPlace,
-    PolygonWrap, RestartSide, RightToLeftEdge, RightToLeftEndSpace, RightToLeftSectionColumns,
-    SeenKashidas, SeparatorSpaceAfter, ShareSize, SmartArtLowSpacing, StepEnd,
-    StyleRefNoBreakSpace, StyleRefTrailingSpaces, TabPastEndBefore15, TableJoints, TextBoxClip,
-    TextBoxColumns, TurnedAcrossDots, UnsetCellMargins, VmlBoxOutline, WidowForecast,
+    ContinuousSectionEnd, DeletedTableTop, FootBorderRoom, FrameFittedWidth, FrameLastBox,
+    FrameLeft, FromLine, HiddenHeaderFooterEnd, HiddenMarkBorders, KashidaJustification,
+    LastPageBalance, LeadingBreakBorders, LeadingBreakSpace, LineWrapBand, LonePageBreakBorders,
+    LowMultipleFoot, MovedBoxTop, MultipleBottomBorder, MultipleTopBorder, PageBreakBeforeSpace,
+    PageBreakEnd, PolygonPlace, PolygonWrap, RestartSide, RightToLeftEdge, RightToLeftEndSpace,
+    RightToLeftSectionColumns, SeenKashidas, SeparatorSpaceAfter, ShareSize, SmartArtLowSpacing,
+    StepEnd, StyleRefNoBreakSpace, StyleRefTrailingSpaces, TabPastEndBefore15, TableJoints,
+    TextBoxClip, TextBoxColumns, TurnedAcrossDots, UnsetCellMargins, VmlBoxOutline, WidowForecast,
     WordPerfectJustification,
 };
 use crate::quirks::{
@@ -2672,6 +2672,21 @@ pub(in crate::layout) fn frame_shift_left(quirks: &Quirks) -> Length {
     }
 }
 
+/// The bottom down to which the box of a frame's last paragraph reaches when the frame's
+/// paragraphs end above it: under `FrameLastBox::ToFrameBottom`, `height_bottom`, the frame's top
+/// plus its height, for a frame with a height, exact or at least; none under
+/// `FrameLastBox::ToLastLine`, where the box ends below the paragraph's last line.
+pub(in crate::layout) fn frame_last_box_bottom(
+    quirks: &Quirks,
+    height_bottom: Option<Length>,
+) -> Option<Length> {
+    match quirks.frame_last_box {
+        // quirk: FrameLastBox::ToFrameBottom (src/quirks.rs)
+        FrameLastBox::ToFrameBottom => height_bottom,
+        FrameLastBox::ToLastLine => None,
+    }
+}
+
 /// How much wider than its line a frame without a width that holds one line is: half a twip
 /// under `FrameFittedWidth::HalfTwipWider`.
 pub(in crate::layout) fn frame_fitted_room(quirks: &Quirks) -> Length {
@@ -3089,6 +3104,18 @@ pub(in crate::layout) fn foot_border_room(quirks: &Quirks, bottom: Option<Border
         // quirk: FootBorderRoom::Fits (src/quirks.rs)
         (FootBorderRoom::Fits, Some(border)) => border.space + border.total_width(),
         (FootBorderRoom::Fits, None) | (FootBorderRoom::Hangs, _) => Length::ZERO,
+    }
+}
+
+/// How far below its top a line of automatic spacing below single spacing, off a document grid,
+/// of height `height` must end above the end of the body to stay at the foot of a page: its box
+/// (`LowMultipleFoot::Box`), so that its text may reach below that end, or none, where it needs
+/// its whole single line, as a line of single spacing (`LowMultipleFoot::SingleLine`).
+pub(in crate::layout) fn low_multiple_foot(quirks: &Quirks, height: Length) -> Option<Length> {
+    match quirks.low_multiple_foot {
+        // quirk: LowMultipleFoot::Box (src/quirks.rs)
+        LowMultipleFoot::Box => Some(height),
+        LowMultipleFoot::SingleLine => None,
     }
 }
 

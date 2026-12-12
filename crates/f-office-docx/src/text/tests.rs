@@ -7258,8 +7258,14 @@ fn east_asian_stand_in_rounds_line_room_whole_line_and_bold_unit_on_target_em_gr
             "upem={target_em}"
         );
         assert_eq!(stand_in.descent(), native.descent(), "upem={target_em}");
-        assert_eq!(stand_in.whole_line(), None, "upem={target_em}");
-        assert_eq!(native.whole_line(), None, "upem={target_em}");
+        // A face whose units per em divide 2,048 holds its single line in whole 1/4,096 pt at
+        // every size in half points, and the stand-in holds it on the target's em grid too.
+        assert!(native.whole_line().is_some(), "upem={target_em}");
+        assert_eq!(
+            stand_in.whole_line(),
+            native.whole_line(),
+            "upem={target_em}"
+        );
 
         let settings = ShaperSettings::of(
             &crate::Settings::default(),

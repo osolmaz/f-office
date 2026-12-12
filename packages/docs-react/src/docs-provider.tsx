@@ -35,6 +35,7 @@ import {
   readZoom,
   setUrlTarget,
   setUrlValue,
+  TARGETS,
   urlTarget,
   type MenuRequest,
   type View,
@@ -48,7 +49,12 @@ import {
   type ReportFidelityProp,
   type ResolvedReportFidelity,
 } from "./report-fidelity.js";
-import { DEFAULT_THEME_STORAGE_KEY, type Theme } from "./theme.js";
+import { useBrowserValue } from "./browser-value.js";
+import {
+  DEFAULT_THEME_STORAGE_KEY,
+  themeAttribute,
+  type Theme,
+} from "./theme.js";
 import { cn } from "./ui/utils.js";
 import { PortalThemeContext } from "./ui/portal-theme.js";
 import { useDocsCommands } from "./use-docs-commands.js";
@@ -114,6 +120,9 @@ const FILE_PROBLEM = "The file cannot be opened";
 
 /** The title of a rename whose `onRename` failed. */
 const RENAME_PROBLEM = "The new name was not saved";
+
+/** The target that the viewer draws for when the address names none. */
+const DEFAULT_TARGET = TARGETS[0].id;
 
 export type DocsProviderProps = {
   children: ReactNode;
@@ -249,14 +258,22 @@ export function DocsProvider({
   const picker = useRef<HTMLInputElement>(null);
   const elementRef = useRef<FOfficeDocsElement | null>(null);
 
-  const [target, setTargetState] = useState(() =>
-    readUrlParams ? urlTarget(window.location.search) : "word-win",
+  // The address's `?target=` and `?fonts=` are read after the first render, so that the first
+  // render gives the same HTML as a render on a server. A choice made here wins over them.
+  const addressTarget = useBrowserValue(
+    () => (readUrlParams ? urlTarget(window.location.search) : DEFAULT_TARGET),
+    DEFAULT_TARGET,
   );
+  const [chosenTarget, setChosenTarget] = useState<string | null>(null);
+  const target = chosenTarget ?? addressTarget;
   const [dragging, setDragging] = useState(false);
   const [dialog, setDialog] = useState<ShownDialog | null>(null);
-  const [fonts, setFonts] = useState<FontMode>(() =>
-    readUrlParams ? urlFontMode(window.location.search) : "open",
+  const addressFonts = useBrowserValue<FontMode>(
+    () => (readUrlParams ? urlFontMode(window.location.search) : "open"),
+    "open",
   );
+  const [chosenFonts, setFonts] = useState<FontMode | null>(null);
+  const fonts = chosenFonts ?? addressFonts;
   const [installed, setInstalled] = useState<readonly LocalFont[] | null>(null);
   const [shown, setShown] = useState<Shown>(NOTHING_SHOWN);
   const [menu, setMenu] = useState<MenuRequest | null>(null);
@@ -582,7 +599,7 @@ export function DocsProvider({
 
   const setTarget = useCallback(
     (id: string) => {
-      setTargetState(id);
+      setChosenTarget(id);
       if (readUrlParams) {
         setUrlTarget(id);
       }
@@ -745,7 +762,7 @@ export function DocsProvider({
     <DocsContext value={store}>
       <PortalThemeContext value={theme}>
         <div
-          data-f-office-theme={theme}
+          data-f-office-theme={themeAttribute(theme)}
           className={cn(
             "f-office-docs-root flex h-full min-h-0 flex-col bg-background text-foreground",
             className,

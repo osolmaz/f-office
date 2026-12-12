@@ -59,6 +59,16 @@ export function applyTheme(
   }
 }
 
+/**
+ * The value of `data-f-office-theme` for `theme`: none for `"system"`, so that the colors follow
+ * the page's `data-theme` and, without it, the system setting.
+ */
+export function themeAttribute(
+  theme: Theme | undefined,
+): "light" | "dark" | undefined {
+  return theme === "system" ? undefined : theme;
+}
+
 /** Cycles to the next theme: system -> light -> dark -> system. */
 export function nextTheme(theme: Theme): Theme {
   return THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length] ?? "system";

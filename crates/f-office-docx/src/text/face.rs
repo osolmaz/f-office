@@ -490,12 +490,14 @@ impl Face {
 
     /// The face's ascent and descent at the line size, as [`Self::ascent`] and
     /// [`Self::descent`] give them, in whole parts of `params::HEIGHT_PARTS_PER_POINT` of a point
-    /// instead of half-EMUs, for a face of `params::WHOLE_HEIGHT_UNITS_PER_EM` units per em
-    /// whose run is neither raised nor lowered and whose shadow takes no room; `None` for
-    /// another face, or where the parts are not whole, which a size in half points never gives.
+    /// instead of half-EMUs, for a face whose units per em divide
+    /// `params::WHOLE_HEIGHT_UNITS_PER_EM` (such as 256, 1,024 and 2,048) whose run is neither
+    /// raised nor lowered and whose shadow takes no room; `None` for another face, or where the
+    /// parts are not whole, which a size in half points never gives.
     #[must_use]
     pub fn whole_line(&self) -> Option<(i64, i64)> {
-        if self.metrics.layout_units_per_em() != crate::params::WHOLE_HEIGHT_UNITS_PER_EM
+        if !crate::params::WHOLE_HEIGHT_UNITS_PER_EM
+            .is_multiple_of(self.metrics.layout_units_per_em())
             || self.raised != Length::ZERO
             || !self.shadow_room.is_none()
         {

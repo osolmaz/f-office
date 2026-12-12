@@ -973,6 +973,7 @@ pub(super) fn plain_line_box(
         from_bottom: FromBottom::No,
         multiple: false,
         after: Length::ZERO,
+        reach: None,
         top_room: Length::ZERO,
         rest: 0,
         twips: None,

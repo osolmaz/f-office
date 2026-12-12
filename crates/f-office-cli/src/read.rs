@@ -4,14 +4,14 @@
 
 mod formats;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use f_office::edit;
 use f_office::{
     Address, AddressStep, BlockFormat, BlockFormats, CommentInfo, FormattedBlock, MarkupMode,
-    PageBox, ParagraphFormat, Revision, TextBlockKind, TextStory,
+    Merge, PageBox, ParagraphFormat, Revision, TextBlockKind, TextStory,
 };
 use serde::Serialize;
 
@@ -207,7 +207,8 @@ pub(crate) enum Block {
         /// The path of its element in its part, such as `w:document/w:body/w:p[12]`, as a
         /// patch operation and `read` with `part` take it, or none when it has none.
         path: Option<String>,
-        /// The pages that its lines lie on, from 1, or none.
+        /// The pages that its lines lie on, from 1, or none; in a cell that goes on with a
+        /// merged cell (merge continue), which shows no line of its own, those of its row.
         pages: Option<PageRange>,
         /// The ID of its paragraph style (w:styleId), if it names one.
         style: Option<String>,
@@ -245,7 +246,8 @@ pub(crate) enum Block {
         /// The path of its element in its part, such as `w:document/w:body/w:tbl`, as a patch
         /// operation and `read` with `part` take it, or none when it has none.
         path: Option<String>,
-        /// The pages that the lines of its cells lie on, from 1, or none.
+        /// The pages that the lines of its cells lie on, from 1, or none; in a cell that goes on
+        /// with a merged cell (merge continue), which shows no line of its own, those of its row.
         pages: Option<PageRange>,
         /// The number of its rows.
         rows: usize,
@@ -446,7 +448,7 @@ pub(crate) fn execute(
         None => document::open_for_text(&request.file, MarkupMode::NoMarkup, context, notes)?,
     };
     let formats = document::block_formats(&request.file, context)?;
-    let pages = block_pages(&document);
+    let pages = block_pages(&document, &formats);
     let all: Vec<(&FormattedBlock, Option<PageRange>)> = (formats.blocks.iter())
         .map(|block| {
             let indices = pages.get(&block.block.address.to_string());
@@ -504,24 +506,97 @@ fn overlaps(pages: PageRange, span: &RangeInclusive<usize>) -> bool {
 
 /// The pages, from 0, that the lines of each block of `document` lie on, by the block's
 /// address: of the body's blocks, and in a laid out document of the blocks of the headers and
-/// footers, each from the first to the last page that shows it.
-fn block_pages(document: &Opened) -> HashMap<String, RangeInclusive<usize>> {
+/// footers, each from the first to the last page that shows it; and the pages of the row of a
+/// block in a cell that goes on with a merged cell, which has no line of its own
+/// ([`add_merged_cell_pages`]). `formats` gives the cells of the tables.
+fn block_pages(
+    document: &Opened,
+    formats: &BlockFormats,
+) -> HashMap<String, RangeInclusive<usize>> {
     let mut pages: HashMap<String, RangeInclusive<usize>> = (document.text_blocks().iter())
         .filter_map(|block| Some((block.address.to_string(), block.page_indices.clone()?)))
         .collect();
-    let Opened::Laid(laid) = document else {
-        return pages;
-    };
-    for page in 0..laid.pages().len() {
-        let stories = [TextStory::Header { page }, TextStory::Footer { page }];
-        for paragraph in stories.into_iter().flat_map(|story| laid.story_text(story)) {
-            for address in paragraph.address.iter().flat_map(blocks_holding) {
-                let span = pages.entry(address).or_insert(page..=page);
-                *span = (*span.start()).min(page)..=(*span.end()).max(page);
+    if let Opened::Laid(laid) = document {
+        for page in 0..laid.pages().len() {
+            let stories = [TextStory::Header { page }, TextStory::Footer { page }];
+            for paragraph in stories.into_iter().flat_map(|story| laid.story_text(story)) {
+                for address in paragraph.address.iter().flat_map(blocks_holding) {
+                    let span = pages.entry(address).or_insert(page..=page);
+                    *span = widen(span, &(page..=page));
+                }
             }
         }
     }
+    add_merged_cell_pages(&mut pages, formats);
     pages
+}
+
+/// Gives each block that has no pages in `pages` and lies in a cell that goes on with the
+/// merged cell above it (`w:vMerge` continue) the pages of that cell's row. Word draws the
+/// content of merged cells from their first cell, so the layout places no line of such a
+/// block; the block lies where its row lies, on the pages of the lines of the row's cells. A
+/// block of a row none of whose cells has a line keeps no pages.
+fn add_merged_cell_pages(
+    pages: &mut HashMap<String, RangeInclusive<usize>>,
+    formats: &BlockFormats,
+) {
+    let continuing: HashSet<&Address> = (formats.blocks.iter())
+        .filter_map(|block| match &block.format {
+            BlockFormat::Table(table) => Some(&table.cells),
+            _ => None,
+        })
+        .flatten()
+        .filter(|cell| cell.merge == Some(Merge::Continue))
+        .map(|cell| &cell.address)
+        .collect();
+    if continuing.is_empty() {
+        return;
+    }
+    let mut rows: HashMap<Address, RangeInclusive<usize>> = HashMap::new();
+    for block in &formats.blocks {
+        let Some(span) = pages.get(&block.block.address.to_string()) else {
+            continue;
+        };
+        for (row, _) in cells_holding(&block.block.address) {
+            let row_span = rows.entry(row).or_insert_with(|| span.clone());
+            *row_span = widen(row_span, span);
+        }
+    }
+    for block in &formats.blocks {
+        let address = block.block.address.to_string();
+        if pages.contains_key(&address) {
+            continue;
+        }
+        let row = (cells_holding(&block.block.address).into_iter().rev())
+            .find_map(|(row, cell)| continuing.contains(&cell).then_some(row));
+        if let Some(span) = row.and_then(|row| rows.get(&row)) {
+            pages.insert(address, span.clone());
+        }
+    }
+}
+
+/// The pages from the first of `pages` and `more` to the last of them.
+fn widen(pages: &RangeInclusive<usize>, more: &RangeInclusive<usize>) -> RangeInclusive<usize> {
+    (*pages.start()).min(*more.start())..=(*pages.end()).max(*more.end())
+}
+
+/// The cells that hold the block at `address`, from the outermost, each with the row that
+/// holds it.
+fn cells_holding(address: &Address) -> Vec<(Address, Address)> {
+    let mut out = Vec::new();
+    let mut steps = address.steps().iter().copied();
+    let Some(first) = steps.next() else {
+        return out;
+    };
+    let mut at = Address::top(first);
+    for step in steps {
+        let row = at.clone();
+        at = at.then(step);
+        if matches!(step, AddressStep::Cell(_)) {
+            out.push((row, at.clone()));
+        }
+    }
+    out
 }
 
 /// The addresses of the paragraph at `address` and of the tables that hold it.
@@ -852,8 +927,9 @@ fn not_found(at: &Address, formats: &BlockFormats, file: &Path) -> Failure {
     let tables = top(|kind| matches!(kind, TextBlockKind::Table { .. }));
     let missing = if at.in_body() {
         format!(
-            "the body has no block at {at}: it has {paragraphs} paragraphs (p1 to \
-             p{paragraphs}) and {tables} tables at its top; `"
+            "the body has no block at {at}: it has {} and {} at its top; `",
+            counted(paragraphs, "paragraph", 'p'),
+            counted(tables, "table", 't'),
         )
     } else {
         format!("the document has no block at {at}; `")
@@ -866,6 +942,16 @@ fn not_found(at: &Address, formats: &BlockFormats, file: &Path) -> Failure {
             text("` lists every address"),
         ],
     )
+}
+
+/// `count` blocks of the kind `noun`, with the range of their addresses, which start with
+/// `letter`: "no tables", "1 table (t1)" or "3 tables (t1 to t3)".
+fn counted(count: usize, noun: &str, letter: char) -> String {
+    match count {
+        0 => format!("no {noun}s"),
+        1 => format!("1 {noun} ({letter}1)"),
+        _ => format!("{count} {noun}s ({letter}1 to {letter}{count})"),
+    }
 }
 
 /// The fields of a block as text output writes them, each on one line.

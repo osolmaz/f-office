@@ -1543,6 +1543,57 @@ fn each_line_at_the_foot_needs_room_for_the_bottom_border_below_mode_15() {
     assert_eq!(foot_border_page(Fits, (Some(12), 12_520), two), 0);
 }
 
+/// The page of the line "L" of automatic spacing of 0.8 lines, without widow control, below a
+/// line "S" of exactly `spacer` twips at the top of a page 648 pt high, on a target with the
+/// variant `foot`.
+fn low_multiple_foot_page(foot: crate::quirks::LowMultipleFoot, spacer: u32) -> usize {
+    let page = r#"<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>"#;
+    let body = format!(
+        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{spacer}" w:lineRule="exact"/></w:pPr><w:r><w:t>S</w:t></w:r></w:p><w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:before="0" w:after="0" w:line="192" w:lineRule="auto"/></w:pPr><w:r><w:t>L</w:t></w:r></w:p><w:sectPr>{page}</w:sectPr>"#
+    );
+    let target = testing::on_base_with(|p| p.with_variant(foot));
+    let list = testing::pass_with(
+        &body,
+        (NORMAL, Some(15)),
+        None,
+        Numbering::default(),
+        target,
+    )
+    .list;
+    find(&list, 'L').0
+}
+
+#[test]
+fn a_line_below_single_spacing_stays_at_the_foot_when_its_box_fits_where_the_target_keeps_it_so() {
+    use crate::quirks::LowMultipleFoot;
+    let kept = |foot, room: u32| low_multiple_foot_page(foot, 12_960 - room) == 0;
+    // Rooms above the bottom margin from 4 pt to 20 pt, in steps of half a point.
+    let rooms: Vec<u32> = (8..=40).map(|half| half * 10).collect();
+    let by_box: Vec<bool> = rooms
+        .iter()
+        .map(|&r| kept(LowMultipleFoot::Box, r))
+        .collect();
+    let by_single: Vec<bool> = rooms
+        .iter()
+        .map(|&r| kept(LowMultipleFoot::SingleLine, r))
+        .collect();
+    // A room that holds the whole single line holds the box too.
+    assert!(by_box.iter().zip(&by_single).all(|(&b, &s)| b || !s));
+    // The box is a fifth shorter than the single line: some rooms hold only the box, and the
+    // target that keeps the line by its box keeps it there.
+    assert!(
+        by_box
+            .iter()
+            .zip(&by_single)
+            .filter(|&(&b, &s)| b && !s)
+            .count()
+            >= 2
+    );
+    // 4 pt hold neither, and 20 pt both.
+    assert_eq!((by_box[0], by_single[0]), (false, false));
+    assert_eq!((by_box[32], by_single[32]), (true, true));
+}
+
 #[test]
 fn the_empty_paragraph_that_ends_a_section_takes_part_in_the_spacing_without_a_line() {
     use crate::quirks::ContinuousSectionEnd::{KeepsSpacesWithoutLine, OnlyBlockKeepsLine};

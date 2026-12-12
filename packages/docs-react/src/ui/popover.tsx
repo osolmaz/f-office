@@ -1,6 +1,7 @@
 import type { ComponentProps } from "react";
 import { Popover as PopoverPrimitive } from "radix-ui";
 import { cn } from "./utils.js";
+import { themeAttribute } from "../theme.js";
 import { usePortalTheme } from "./portal-theme.js";
 
 const Popover = PopoverPrimitive.Root;
@@ -19,7 +20,7 @@ function PopoverContent({
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Content
         data-slot="popover-content"
-        data-f-office-theme={theme}
+        data-f-office-theme={themeAttribute(theme)}
         align={align}
         sideOffset={sideOffset}
         className={cn(

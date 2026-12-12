@@ -30,13 +30,13 @@ export function DocsWordmark({ className }: { className: string }) {
         src={logo}
         alt="F-Office"
         draggable={false}
-        className={cn("f-office-logo-light select-none", className)}
+        className={cn("f-office-light-only select-none", className)}
       />
       <img
         src={logoDark}
         alt="F-Office"
         draggable={false}
-        className={cn("f-office-logo-dark select-none", className)}
+        className={cn("f-office-dark-only select-none", className)}
       />
     </>
   );

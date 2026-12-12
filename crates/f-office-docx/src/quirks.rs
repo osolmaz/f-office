@@ -3200,6 +3200,26 @@ pub enum FrameLeft {
 }
 quirk!(FrameLeft: AtOffset, TwipLeft);
 
+/// How far down the box of the last paragraph of a frame (`w:framePr`) with a height, exact or
+/// at least, reaches when the frame's paragraphs end above the frame's bottom: the box's bottom
+/// line, its side lines and its fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameLastBox {
+    /// To the paragraph's end below its last line, as a paragraph's box anywhere else. This is
+    /// F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    ToLastLine,
+    /// Down to the frame's bottom: the bottom line lies inside the frame on its bottom, and the
+    /// side lines and the fill reach down to it.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    ToFrameBottom,
+}
+quirk!(FrameLastBox: ToLastLine, ToFrameBottom);
+
 /// How far inside the horizontal edges of a DrawingML text box's outline its text keeps its left
 /// and right insets: half the outline's width. The bottom inset keeps the exact half on every
 /// variant, the top inset takes the half that [`BoxTextTop`] says, and a VML text box keeps its
@@ -4275,7 +4295,8 @@ pub enum LineHeightUnit {
     /// - status: derived
     HalfEmus,
     /// Whole 1/4096 pt (`params::HEIGHT_PARTS_PER_POINT`) for a line whose ascent and descent
-    /// come from faces of `params::WHOLE_HEIGHT_UNITS_PER_EM` units per em: the exact single
+    /// come from faces whose units per em divide `params::WHOLE_HEIGHT_UNITS_PER_EM`, such as
+    /// 256, 1,024 and 2,048: the exact single
     /// line times the spacing in 240ths, rounded to a whole part, a half up, with the tops
     /// added exactly, so that a top rounds to its dot as the exact sum does. The rows of a
     /// table carry that sum from row to row, where their twips rest goes on: a row whose
@@ -6836,6 +6857,29 @@ pub enum BorderSpace {
 }
 quirk!(BorderSpace: Outside, Held);
 
+/// Where the baseline lies below the rounded top of the box of a line below single spacing of
+/// automatic spacing whose box holds its paragraph's bottom border room ([`BorderSpace::Held`]):
+/// from its ascent part, the rounded space before, with the top border's room, plus the rounded
+/// offset of the baseline below the line's top, and its descent part, the rounded box less the
+/// rounded room below the line and the rounded part of the line below the baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderRoomBaseline {
+    /// At the larger of the two parts, with the box ending the bottom border's room below the
+    /// line. This is F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Larger,
+    /// At the larger of the two parts, but at most one dot below the smaller. On the last line of
+    /// the last paragraph of a frame whose box reaches down to the frame's bottom
+    /// ([`FrameLastBox::ToFrameBottom`]), the box ends at that bottom.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    WithinOneDot,
+}
+quirk!(BorderRoomBaseline: Larger, WithinOneDot);
+
 /// Where the top border line of a paragraph lies down the page, in every story, on a paragraph
 /// whose first line has no extra room from an at-least minimum and whose line
 /// [`BorderTextEdge::Rounded`] does not place.
@@ -7618,6 +7662,27 @@ pub enum FootBorderRoom {
     Fits,
 }
 quirk!(FootBorderRoom: Hangs, Fits);
+
+/// How much of a line of automatic spacing below single spacing must fit above the end of the
+/// body for the line to stay at the foot of a page, and in the checks of widow control and of
+/// keeping lines and paragraphs together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LowMultipleFoot {
+    /// Its whole single line, the text's ascent and descent from the line's top, as for a line
+    /// of automatic spacing at or above single spacing. This is F-Office's earlier layout.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    SingleLine,
+    /// Its box: the line's height, the single line scaled by the spacing, so that the text may
+    /// reach below the end of the body by the part of its descent that the spacing takes away.
+    /// A line on a document grid keeps its single line.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    Box,
+}
+quirk!(LowMultipleFoot: SingleLine, Box);
 
 /// On which page a paragraph whose last line ends with a page break (`w:br w:type="page"`)
 /// closes: where its bottom border, the end of its side lines and the end of its shading stand.
@@ -8562,6 +8627,8 @@ pub struct Quirks {
     pub(crate) floating_table_left: FloatingTableLeft,
     /// See [`FrameLeft`].
     pub(crate) frame_left: FrameLeft,
+    /// See [`FrameLastBox`].
+    pub(crate) frame_last_box: FrameLastBox,
     /// See [`BoxOutlineLeft`].
     pub(crate) box_outline_left: BoxOutlineLeft,
     /// See [`BoxTextTop`].
@@ -8826,6 +8893,8 @@ pub struct Quirks {
     pub(crate) inline_room: InlineRoom,
     /// See [`BorderSpace`].
     pub(crate) border_space: BorderSpace,
+    /// See [`BorderRoomBaseline`].
+    pub(crate) border_room_baseline: BorderRoomBaseline,
     /// See [`TopBorderPlace`].
     pub(crate) top_border_place: TopBorderPlace,
     /// See [`BorderTextEdge`].
@@ -8896,6 +8965,8 @@ pub struct Quirks {
     pub(crate) deleted_table_top: DeletedTableTop,
     /// See [`FootBorderRoom`].
     pub(crate) foot_border_room: FootBorderRoom,
+    /// See [`LowMultipleFoot`].
+    pub(crate) low_multiple_foot: LowMultipleFoot,
     /// See [`PageBreakEnd`].
     pub(crate) page_break_end: PageBreakEnd,
     /// See [`MovedBoxTop`].
@@ -9105,7 +9176,7 @@ pub struct Quirks {
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 356] = [
+pub const NAMES: [&str; 359] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -9192,6 +9263,7 @@ pub const NAMES: [&str; 356] = [
     FloatingTableTop::NAME,
     FloatingTableLeft::NAME,
     FrameLeft::NAME,
+    FrameLastBox::NAME,
     BoxOutlineLeft::NAME,
     BoxTextTop::NAME,
     BoxLastLine::NAME,
@@ -9324,6 +9396,7 @@ pub const NAMES: [&str; 356] = [
     ChartPlotArea::NAME,
     InlineRoom::NAME,
     BorderSpace::NAME,
+    BorderRoomBaseline::NAME,
     TopBorderPlace::NAME,
     BorderTextEdge::NAME,
     MultipleTopBorder::NAME,
@@ -9359,6 +9432,7 @@ pub const NAMES: [&str; 356] = [
     ColumnTopSpace::NAME,
     DeletedTableTop::NAME,
     FootBorderRoom::NAME,
+    LowMultipleFoot::NAME,
     PageBreakEnd::NAME,
     MovedBoxTop::NAME,
     LonePageBreakBorders::NAME,
@@ -9593,6 +9667,7 @@ impl Quirks {
             floating_table_top: one(variant)?,
             floating_table_left: one(variant)?,
             frame_left: one(variant)?,
+            frame_last_box: one(variant)?,
             box_outline_left: one(variant)?,
             box_text_top: one(variant)?,
             box_last_line: one(variant)?,
@@ -9725,6 +9800,7 @@ impl Quirks {
             chart_plot_area: one(variant)?,
             inline_room: one(variant)?,
             border_space: one(variant)?,
+            border_room_baseline: one(variant)?,
             top_border_place: one(variant)?,
             border_text_edge: one(variant)?,
             multiple_top_border: one(variant)?,
@@ -9760,6 +9836,7 @@ impl Quirks {
             column_top_space: one(variant)?,
             deleted_table_top: one(variant)?,
             foot_border_room: one(variant)?,
+            low_multiple_foot: one(variant)?,
             page_break_end: one(variant)?,
             moved_box_top: one(variant)?,
             lone_page_break_borders: one(variant)?,
@@ -9962,6 +10039,7 @@ impl Quirks {
             chosen(self.floating_table_top),
             chosen(self.floating_table_left),
             chosen(self.frame_left),
+            chosen(self.frame_last_box),
             chosen(self.box_outline_left),
             chosen(self.box_text_top),
             chosen(self.box_last_line),
@@ -10094,6 +10172,7 @@ impl Quirks {
             chosen(self.chart_plot_area),
             chosen(self.inline_room),
             chosen(self.border_space),
+            chosen(self.border_room_baseline),
             chosen(self.top_border_place),
             chosen(self.border_text_edge),
             chosen(self.multiple_top_border),
@@ -10129,6 +10208,7 @@ impl Quirks {
             chosen(self.column_top_space),
             chosen(self.deleted_table_top),
             chosen(self.foot_border_room),
+            chosen(self.low_multiple_foot),
             chosen(self.page_break_end),
             chosen(self.moved_box_top),
             chosen(self.lone_page_break_borders),

@@ -73,7 +73,7 @@ impl Layout<'_> {
         place: Option<Length>,
     ) {
         let (section, story, (left, width), shift) = self.framed(paragraphs, resolved, frame);
-        let inner = self.frame_story(None);
+        let inner = self.frame_story(None, None);
         let part = std::rc::Rc::clone(&self.context.endnotes.part);
         self.warn_of_box_note_marks(paragraphs.iter().copied(), true, part.as_str());
         let height = |layout: &mut Self| {
@@ -99,7 +99,13 @@ impl Layout<'_> {
                 bottom,
             })
         });
-        let inner = self.frame_story(inside);
+        // The box of the frame's last paragraph reaches down to the frame's top plus its
+        // height, exact or at least, where the target draws it so.
+        let height_bottom = frame.height.map(|(h, _)| top + h);
+        let last_box = decisions::frame_last_box_bottom(&quirks, height_bottom)
+            .zip(paragraphs.last())
+            .map(|(bottom, last)| (last.id, bottom));
+        let inner = self.frame_story(inside, last_box);
         let (items, end, lines) = self.placed_story(&section, &story, top, inner);
         self.items.extend(items);
         // The records of the frame's lines join the records of the story that holds the frame.
@@ -173,7 +179,7 @@ impl Layout<'_> {
             return None;
         }
         let (section, story, ..) = self.framed(paragraphs, resolved, frame);
-        let inner = self.frame_story(None);
+        let inner = self.frame_story(None, None);
         let end = self.layout_without_warnings(|layout| {
             layout.story_in(&section, &story, Length::ZERO, inner).1
         });
@@ -181,13 +187,18 @@ impl Layout<'_> {
     }
 
     /// The story of a frame in this layout, whose box on the page is `inside` where it is
-    /// known: the page numbers of a story inside it ([`Self::inner_numbers`]), with the number
-    /// of the footnote that holds the frame. It copies the behavior from before the story
-    /// kinds: the endnote number does not pass on, so an endnote mark in a frame of an endnote
-    /// shows 1, an open case.
-    fn frame_story(&self, inside: Option<Edges<Length>>) -> super::Story {
+    /// known, and whose last paragraph's box reaches down to the frame's bottom as `last_box`
+    /// says ([`super::StoryKind::Frame`]): the page numbers of a story inside it
+    /// ([`Self::inner_numbers`]), with the number of the footnote that holds the frame. It
+    /// copies the behavior from before the story kinds: the endnote number does not pass on, so
+    /// an endnote mark in a frame of an endnote shows 1, an open case.
+    fn frame_story(
+        &self,
+        inside: Option<Edges<Length>>,
+        last_box: Option<(crate::body::ParagraphId, Length)>,
+    ) -> super::Story {
         super::Story {
-            kind: super::StoryKind::Frame { inside },
+            kind: super::StoryKind::Frame { inside, last_box },
             numbers: super::StoryNumbers {
                 note: self.footnote_label(),
                 ..self.inner_numbers()
@@ -544,7 +555,7 @@ impl Layout<'_> {
             return None;
         }
         let (section, story, (left, width), _) = self.framed(paragraphs, resolved, frame);
-        let inner = self.frame_story(None);
+        let inner = self.frame_story(None, None);
         let height = self.layout_without_warnings(|layout| {
             layout.story_in(&section, &story, Length::ZERO, inner).1
         });

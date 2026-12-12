@@ -922,7 +922,7 @@ impl Layout<'_> {
         let box_cut = decisions::inline_picture_cut(&self.context.quirks, || match story {
             Some(
                 crate::layout::StoryKind::TextBox { inside, .. }
-                | crate::layout::StoryKind::Frame { inside },
+                | crate::layout::StoryKind::Frame { inside, .. },
             ) => inside.map(|edges| PictureCut::Box(edges).snapped(device)),
             _ => None,
         });

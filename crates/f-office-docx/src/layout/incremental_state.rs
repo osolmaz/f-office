@@ -256,6 +256,10 @@ impl<'a> Layout<'a> {
 
     /// Rehydrates a [`Layout`] from borrowed pass inputs and a detached [`LayoutState`].
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one line for each field of the layout"
+    )]
     pub(crate) fn from_state(
         (context, stories): (&'a Context<'a>, &'a Context<'a>),
         sections: &'a Sections<SectionLayout>,
@@ -352,6 +356,9 @@ impl<'a> Layout<'a> {
             held_borders: state.held_borders,
             drawings_under_fill: state.drawings_under_fill,
             open_frame: state.open_frame,
+            // The frame that a frame's story lies in closes it as the story ends, so it holds
+            // nothing between the blocks of the body.
+            open_last_box: None,
             new_page_space: state.new_page_space,
             last_bar: state.last_bar,
             text_part: state.text_part,

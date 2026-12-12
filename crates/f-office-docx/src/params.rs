@@ -3627,18 +3627,18 @@ pub const DRAWING_LINE_SCALE: (i64, i64) = (6, 5);
 // Lines and paragraphs.
 
 /// The parts of a point in which Word for Windows holds the height of a line of automatic
-/// spacing at or above single spacing whose faces are of [`WHOLE_HEIGHT_UNITS_PER_EM`] units per
-/// em: the faces' single line times the spacing in 240ths, rounded to a whole part, a half up,
+/// spacing at or above single spacing whose faces' units per em divide
+/// [`WHOLE_HEIGHT_UNITS_PER_EM`]: the faces' single line times the spacing in 240ths, rounded to a whole part, a half up,
 /// with the tops of the lines added exactly (`LineHeightUnit::Whole4096ths`).
 ///
 /// - unit: parts of a point
 /// - status: measured
 pub const HEIGHT_PARTS_PER_POINT: i64 = 4096;
 
-/// The units per em of the faces whose lines Word for Windows holds in whole
-/// [`HEIGHT_PARTS_PER_POINT`]: at every size in half points, such a face's single line is a whole
-/// number of those parts. The lines of faces of other units per em, such as 1,000 and 4,096,
-/// keep F-Office's height.
+/// The units per em that the units per em of a face divide, such as 256, 1,024 and 2,048, whose
+/// lines Word for Windows holds in whole [`HEIGHT_PARTS_PER_POINT`]: at every size in half
+/// points, such a face's single line is a whole number of those parts. The lines of faces of
+/// other units per em, such as 1,000 and 4,096, keep F-Office's height.
 ///
 /// - unit: font units per em
 /// - status: measured

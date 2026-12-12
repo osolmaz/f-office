@@ -63,6 +63,13 @@ export function DocsRoute() {
 }
 ```
 
+## Rendering on a server
+
+`<DocsApp />` and `<DocsProvider>` render on a server, or at build time, and hydrate in the browser: their first render reads nothing of the browser. They read the kept theme and the address's `?file=`, `?target=` and `?fonts=` after hydration. For a first frame in the user's theme and the viewer's colors before your script runs:
+
+- Set `data-theme` on `<html>` from `localStorage["f-office-viewer:theme"]` (`"light"` or `"dark"`) in a small script in the page's head. The viewer follows it until it has read the kept theme itself.
+- Give the page's `<body>` the class `f-office-docs-page`, which gives it the viewer's background, text color and font in both themes.
+
 ## Headless React 19 wrapper (`<FOfficeDocs />`)
 
 For zero UI chrome (no header, menus, floating outline button, dialogs, or stylesheet required; pass `outlineButton` if you want the floating outline toggle), with optional `onProgress`, `onPagesChange`, and `onFidelityChange` callbacks:

@@ -51,6 +51,11 @@ pub(in crate::layout) struct LineBox {
     /// `MultipleBaseline::DescentAboveExtra`, and on such a line whose at-least minimum sets its
     /// height under `AtLeastSpaceAfter::Held`; otherwise 0 (see [`placed_baseline`]).
     pub(in crate::layout) after: Length,
+    /// The frame's bottom, down to which its box reaches on the last line of the last paragraph
+    /// of a frame whose last paragraph's box reaches there, which places the baseline of such a
+    /// line below single spacing with a bottom border's room under
+    /// `BorderRoomBaseline::WithinOneDot` ([`low_room_baseline`]); otherwise `None`.
+    pub(in crate::layout) reach: Option<Length>,
     /// The room of the paragraph's top border that its box holds above it, as part of the
     /// space before, on the paragraph's first line where the box holds that room; otherwise 0.
     pub(in crate::layout) top_room: Length,
@@ -529,6 +534,7 @@ impl Layout<'_> {
             from_bottom: self.bottom_kind(rule, (excess, text + drop), spaced),
             multiple,
             after: self.box_after(props, border, after_ok),
+            reach: self.held_reach(mark.1),
             // quirk: BorderSpace::Held (src/quirks.rs)
             top_room: self.held_borders.top,
             rest,
@@ -855,6 +861,13 @@ impl Layout<'_> {
         } else {
             Length::ZERO
         }
+    }
+
+    /// The frame's bottom, down to which the box of the paragraph's last line (`last`) reaches
+    /// when the paragraph is the last of a frame whose last paragraph's box reaches there
+    /// (`HeldBorders`), and `None` on its other lines.
+    fn held_reach(&self, last: bool) -> Option<Length> {
+        self.held_borders.reach.filter(|_| last)
     }
 
     /// The room of the paragraph's bottom border that a line needs below its text at the foot
@@ -1813,8 +1826,7 @@ impl Layout<'_> {
         };
         let text_bottom = reaching_below(
             text_end(
-                ascent,
-                descent,
+                (ascent, descent, self.low_multiple_box(rule, height)),
                 rule,
                 excess,
                 baseline,
@@ -1828,6 +1840,15 @@ impl Layout<'_> {
             && excess <= Length::ZERO
             && (drop <= Length::ZERO || !matches!(rule, LineSpacing::AtLeast(_)));
         (single, multiple, text_bottom, hold_after)
+    }
+
+    /// The box of height `height` of a line of automatic spacing below single spacing off a
+    /// document grid, where the target keeps such a line at the foot of a page when its box fits
+    /// ([`decisions::low_multiple_foot`]); none for any other line, which needs its text.
+    fn low_multiple_box(&self, rule: LineSpacing, height: Length) -> Option<Length> {
+        (matches!(rule, LineSpacing::Auto(n) if n < LINE) && self.grid_pitch.is_none())
+            .then(|| decisions::low_multiple_foot(&self.context.quirks, height))
+            .flatten()
     }
 
     /// The baseline offset for a SmartArt line whose automatic spacing is below or above single
@@ -2009,6 +2030,7 @@ impl Layout<'_> {
             from_bottom: FromBottom::No,
             multiple: false,
             after: self.box_after(props, border, !smartart_tall && spaced),
+            reach: self.held_reach(last),
             top_room: self.held_borders.top,
             rest: 0,
             twips: height_twips(&self.device, height, 0),
@@ -2139,20 +2161,20 @@ impl Layout<'_> {
 /// How far below the top of a line its text reaches, which must fit above the bottom margin.
 /// The extra space that multiple line spacing adds below the text may run into the margin.
 /// With automatic spacing, the text part is the single line, wherever the rounding puts the
-/// baseline in it. A line of exact height needs its whole height, whatever its font. On a line
-/// sized by a tall inline object alone without text or an underline (`object_alone`), the
+/// baseline in it, or `low_box`, the box of a line below single spacing whose target keeps such
+/// a line by its box. A line of exact height needs its whole height, whatever its font. On a
+/// line sized by a tall inline object alone without text or an underline (`object_alone`), the
 /// object's bottom at `baseline` ends the line without font descent. Otherwise the text ends a
 /// descent below the baseline.
 pub(in crate::layout) fn text_end(
-    ascent: Length,
-    descent: Length,
+    (ascent, descent, low_box): (Length, Length, Option<Length>),
     rule: LineSpacing,
     excess: Length,
     baseline: Length,
     object_alone: bool,
 ) -> Length {
     match rule {
-        LineSpacing::Auto(_) if excess == Length::ZERO => ascent + descent,
+        LineSpacing::Auto(_) if excess == Length::ZERO => low_box.unwrap_or(ascent + descent),
         LineSpacing::Auto(_) if excess > Length::ZERO && object_alone => baseline,
         LineSpacing::AtLeast(h) if excess <= Length::ZERO && h <= ascent + descent => {
             ascent + descent
@@ -2487,10 +2509,20 @@ fn low_room_baseline(
         return Some((at, BaselineForm::HeldSpaces));
     }
     let ascent = device.snap(before) + device.snap(size.baseline);
-    let descent = device.snap(before + size.height + size.after)
-        - device.snap(size.after)
-        - device.snap(size.height - size.baseline);
-    let at = place(device, top - before, ties) + ascent.max(descent);
+    let descent = |after: Length| {
+        device.snap(before + size.height + after)
+            - device.snap(after)
+            - device.snap(size.height - size.baseline)
+    };
+    // The room down to the frame's bottom, where the box reaches that far below the line.
+    let reach = size
+        .reach
+        .map(|reach| reach - (top.at + size.height))
+        .filter(|&room| room > size.after)
+        .map(descent);
+    // quirk: BorderRoomBaseline::WithinOneDot (src/quirks.rs)
+    let offset = device.border_room_baseline(ascent, (descent(size.after), reach));
+    let at = place(device, top - before, ties) + offset;
     Some((at, BaselineForm::HeldSpaces))
 }
 

@@ -37,7 +37,8 @@
 }
 
 .f-office-docs-root,
-.f-office-docs-portal {
+.f-office-docs-portal,
+.f-office-docs-page {
   color-scheme: light dark;
   font-family: var(--font-sans);
   --f-office-radius: 0.75rem;
@@ -87,6 +88,7 @@
   --f-office-paper-split: rgb(29 29 31 / 0.78);
 }
 
+:root[data-theme="light"] .f-office-docs-page,
 :root[data-theme="light"] .f-office-docs-root:not([data-f-office-theme]),
 :root[data-theme="light"] .f-office-docs-portal:not([data-f-office-theme]),
 .f-office-docs-root[data-f-office-theme="light"],
@@ -94,6 +96,7 @@
   color-scheme: light;
 }
 
+:root[data-theme="dark"] .f-office-docs-page,
 :root[data-theme="dark"] .f-office-docs-root:not([data-f-office-theme]),
 :root[data-theme="dark"] .f-office-docs-portal:not([data-f-office-theme]),
 .f-office-docs-root[data-f-office-theme="dark"],
@@ -101,36 +104,47 @@
   color-scheme: dark;
 }
 
-.f-office-logo-dark {
+/* The page around F-Office Docs, such as its <body>: the viewer's colors and font from the first
+   frame, also where the page scrolls past its edge. Its theme is the page's data-theme or, without
+   it, the system setting. */
+.f-office-docs-page {
+  background-color: var(--f-office-background);
+  color: var(--f-office-foreground);
+}
+
+/* Elements shown in one theme only, such as the logo and the icon of the theme button. The theme
+   is the root's data-f-office-theme or, without it, the page's data-theme or, without that, the
+   system setting, so that HTML rendered on a server shows the right one before its script runs. */
+.f-office-dark-only {
   display: none;
 }
 
 :root[data-theme="dark"]
   :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
-  .f-office-logo-light,
-[data-f-office-theme="dark"] .f-office-logo-light {
+  .f-office-light-only,
+[data-f-office-theme="dark"] .f-office-light-only {
   display: none;
 }
 
 :root[data-theme="dark"]
   :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
-  .f-office-logo-dark,
-[data-f-office-theme="dark"] .f-office-logo-dark {
+  .f-office-dark-only,
+[data-f-office-theme="dark"] .f-office-dark-only {
   display: block;
 }
 
 @media (prefers-color-scheme: dark) {
-  [data-f-office-theme="system"] .f-office-logo-light,
+  [data-f-office-theme="system"] .f-office-light-only,
   :root:not([data-theme="light"]):not([data-theme="dark"])
     :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
-    .f-office-logo-light {
+    .f-office-light-only {
     display: none;
   }
 
-  [data-f-office-theme="system"] .f-office-logo-dark,
+  [data-f-office-theme="system"] .f-office-dark-only,
   :root:not([data-theme="light"]):not([data-theme="dark"])
     :is(.f-office-docs-root, .f-office-docs-portal):not([data-f-office-theme])
-    .f-office-logo-dark {
+    .f-office-dark-only {
     display: block;
   }
 }

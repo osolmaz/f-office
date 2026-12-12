@@ -1693,7 +1693,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The pages that its lines lie on, from 1, or none."
+                    "description": "The pages that its lines lie on, from 1, or none; in a cell that goes on with a\nmerged cell (merge continue), which shows no line of its own, those of its row."
                   },
                   "paragraph": {
                     "$ref": "#/$defs/ParagraphReply",
@@ -1783,7 +1783,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The pages that the lines of its cells lie on, from 1, or none."
+                    "description": "The pages that the lines of its cells lie on, from 1, or none; in a cell that goes on\nwith a merged cell (merge continue), which shows no line of its own, those of its row."
                   },
                   "part": {
                     "description": "The part that holds it, when it is not the main document part.",

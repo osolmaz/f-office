@@ -7,9 +7,9 @@ use f_office_units::scale::LINE;
 use super::Device;
 use crate::props::LineSpacing;
 use crate::quirks::{
-    AtLeastSpaceAfter, CellSpaceAfter, DroppedSpaceBox, ExactBaseline, ExactBoxLength,
-    ExactFifthHalves, ExactSpacedBottom, GridPitchUnit, LineHeightUnit, LowMultipleBaseline,
-    MultipleBaseline, SpaceBeforeAscent, TwipLengthUnit,
+    AtLeastSpaceAfter, BorderRoomBaseline, CellSpaceAfter, DroppedSpaceBox, ExactBaseline,
+    ExactBoxLength, ExactFifthHalves, ExactSpacedBottom, GridPitchUnit, LineHeightUnit,
+    LowMultipleBaseline, MultipleBaseline, SpaceBeforeAscent, TwipLengthUnit,
 };
 
 /// Where the baseline of a line below single spacing goes, from a dot of its box
@@ -290,6 +290,27 @@ impl Device {
             // quirk: MultipleBaseline::DescentAboveExtraOneDot (src/quirks.rs)
             MultipleBaseline::DescentAboveExtraOneDot => {
                 ascent.max(descent.min(ascent + self.dots(1)))
+            }
+        }
+    }
+
+    /// The offset of the baseline below the rounded top of the box of a line below single
+    /// spacing that holds its paragraph's bottom border room, from its `ascent` part and its
+    /// descent part `own`, whose box ends the border's room below the line: the larger of the two,
+    /// and under `BorderRoomBaseline::WithinOneDot` at most one dot below the smaller, with the
+    /// descent part `reach` in place of `own` where the box reaches down to a frame's bottom.
+    #[must_use]
+    pub fn border_room_baseline(
+        self,
+        ascent: Length,
+        (own, reach): (Length, Option<Length>),
+    ) -> Length {
+        match self.quirks.border_room_baseline {
+            BorderRoomBaseline::Larger => ascent.max(own),
+            // quirk: BorderRoomBaseline::WithinOneDot (src/quirks.rs)
+            BorderRoomBaseline::WithinOneDot => {
+                let descent = reach.unwrap_or(own);
+                ascent.max(descent).min(ascent.min(descent) + self.dots(1))
             }
         }
     }

@@ -438,6 +438,9 @@ value = "AtOffset"
 [quirks.FrameLeft]
 value = "AtOffset"
 
+[quirks.FrameLastBox]
+value = "ToLastLine"
+
 [quirks.BoxOutlineLeft]
 value = "ExactHalf"
 
@@ -1340,6 +1343,11 @@ value = "Exact"
 [quirks.BorderSpace]
 value = "Outside"
 
+# The baseline of a line below single spacing whose box holds its paragraph's bottom border room
+# lies at the larger of its ascent and descent parts.
+[quirks.BorderRoomBaseline]
+value = "Larger"
+
 # A paragraph's top border line lies at the place before it, rounded to the nearest dot.
 [quirks.TopBorderPlace]
 value = "Nearest"
@@ -1483,6 +1491,11 @@ value = "AsTable"
 # and the border may reach below the end of the body.
 [quirks.FootBorderRoom]
 value = "Hangs"
+
+# A line of automatic spacing below single spacing stays at the foot of a page when its whole
+# single line fits above the end of the body.
+[quirks.LowMultipleFoot]
+value = "SingleLine"
 
 # A paragraph whose last line ends with a page break closes on the page that the break starts.
 [quirks.PageBreakEnd]
