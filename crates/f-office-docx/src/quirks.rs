@@ -24,6 +24,8 @@
 
 use std::fmt;
 
+use crate::props::{Strike, Underline};
+
 /// A quirk: an enum of the behaviors seen at one point.
 pub trait Quirk: Copy + Sized + 'static {
     /// The quirk's name in a profile: the name of its enum.
@@ -927,6 +929,35 @@ pub enum UnderlineForms {
     ByKind,
 }
 quirk!(UnderlineForms: AllSingle, ByKind);
+
+impl UnderlineForms {
+    /// The underline that the target draws for a run whose underline is `kind`: none for none,
+    /// and for each other kind a single underline, or the kind itself under `ByKind` but a wave,
+    /// which stays a single underline.
+    pub(crate) const fn under(self, kind: Underline) -> Underline {
+        match kind {
+            Underline::None => Underline::None,
+            Underline::Wave | Underline::WavyHeavy | Underline::WavyDouble => Underline::Single,
+            _ => match self {
+                Self::AllSingle => Underline::Single,
+                // quirk: UnderlineForms::ByKind (src/quirks.rs)
+                Self::ByKind => kind,
+            },
+        }
+    }
+
+    /// The line through the text that the target draws for a run whose line is `kind`: none
+    /// for none, and for a double line a single one, or the double line itself under `ByKind`.
+    pub(crate) const fn through(self, kind: Strike) -> Strike {
+        match kind {
+            Strike::None => Strike::None,
+            _ => match self {
+                Self::AllSingle => Strike::Single,
+                Self::ByKind => kind,
+            },
+        }
+    }
+}
 
 /// Where the target draws the line of a picture (`a:ln` of `pic:spPr`) that is single, solid
 /// and of one color.
@@ -3220,6 +3251,77 @@ pub enum FrameLastBox {
 }
 quirk!(FrameLastBox: ToLastLine, ToFrameBottom);
 
+/// Where a frame placed from the page or from the margin (`w:framePr` with `w:vAnchor` page or
+/// margin, and no `w:yAlign`) lies down the page: its top below its anchor. A frame placed from
+/// the text, or aligned down, keeps its place on every variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameTop {
+    /// At its offset (`w:y`) below its anchor. This is F-Office's layout before the rule of the
+    /// other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    AtOffset,
+    /// One twip above its offset below its anchor.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    TwipHigher,
+}
+quirk!(FrameTop: AtOffset, TwipHigher);
+
+/// Where the last line of a frame with a height (`w:framePr` with `w:h`, exactly or at least as
+/// tall) sits, when the frame's lines all lie outside tables in single spacing, or in at-least
+/// spacing whose minimum is at most their single height, without space before or after, and room
+/// lies between the last line's exact bottom and the frame's top plus
+/// `w:h`. A frame as tall as its content, and a frame whose lines are taller than `w:h`, keep
+/// every line at the place of its spacing on every variant, and so do the lines above the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameLastLine {
+    /// The place of its spacing, as every other line. This is F-Office's layout before the rule
+    /// of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Spaced,
+    /// As the last line of a DrawingML text box under [`BoxLastLine::RoomBelow`], with the room
+    /// running to the frame's top plus `w:h`: below its rounded top by the larger of
+    /// its exact ascent, rounded, and its bottom less its rounded descent, where its bottom lies
+    /// the rounded sum of its exact height and the room below it, less that room rounded, below
+    /// its top. A line that this puts lower than its spacing does moves only where the frame's
+    /// top plus `w:h`, rounded to the nearest dot, lies at least a dot below the line's bottom on
+    /// the dots: its rounded top plus its rounded height where that height rounds down, else its
+    /// exact bottom rounded. With less room it keeps the place of its spacing. A line that this
+    /// puts higher moves.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    RoomOnDots,
+}
+quirk!(FrameLastLine: Spaced, RoomOnDots);
+
+/// Whether the top of a frame (`w:framePr`) starts the cursor's twips rest, the part by which
+/// the target adds lengths of whole twips past their exact sum (`TwipLengthUnit`), so that a
+/// line of the frame whose place lies exactly on half a dot takes the dot on the side of the
+/// rest of the frame's top. A frame whose top lies at no whole twips from the page's top starts
+/// none on every variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameTwips {
+    /// Starts none: a line of the frame on half a dot takes the dot that a place without a rest
+    /// takes. This is F-Office's layout before the rule of the other variant.
+    ///
+    /// - class: undocumented
+    /// - status: derived
+    Unstarted,
+    /// Starts the rest of the top's length from the page's top, as the body's top at the top
+    /// margin does; lines whose heights are whole 1/4,096 pt keep it.
+    ///
+    /// - class: undocumented
+    /// - status: measured
+    FromTop,
+}
+quirk!(FrameTwips: Unstarted, FromTop);
+
 /// How far inside the horizontal edges of a DrawingML text box's outline its text keeps its left
 /// and right insets: half the outline's width. The bottom inset keeps the exact half on every
 /// variant, the top inset takes the half that [`BoxTextTop`] says, and a VML text box keeps its
@@ -3268,8 +3370,8 @@ quirk!(BoxTextTop: ExactTop, NearestTwipTop);
 
 /// Where the last line of a DrawingML text box's text sits, when the box lies outside drawing
 /// groups, its text starts at the box's top, does not fit the box to it, holds no table and only
-/// lines of single spacing without space before or after, and ends in a line with room below
-/// it. The other lines, and the last line of a VML text box, a SmartArt
+/// lines of single spacing, or of at-least spacing whose minimum is at most their single height,
+/// without space before or after, and ends in a line with room below it. The other lines, and the last line of a VML text box, a SmartArt
 /// box or a box whose text moves for its anchor, keep the place of their spacing on every
 /// variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8629,6 +8731,12 @@ pub struct Quirks {
     pub(crate) frame_left: FrameLeft,
     /// See [`FrameLastBox`].
     pub(crate) frame_last_box: FrameLastBox,
+    /// See [`FrameTop`].
+    pub(crate) frame_top: FrameTop,
+    /// See [`FrameLastLine`].
+    pub(crate) frame_last_line: FrameLastLine,
+    /// See [`FrameTwips`].
+    pub(crate) frame_twips: FrameTwips,
     /// See [`BoxOutlineLeft`].
     pub(crate) box_outline_left: BoxOutlineLeft,
     /// See [`BoxTextTop`].
@@ -9176,7 +9284,7 @@ pub struct Quirks {
 }
 
 /// The names of all quirks, as profiles name them.
-pub const NAMES: [&str; 359] = [
+pub const NAMES: [&str; 362] = [
     Markup::NAME,
     GridAdvances::NAME,
     PictureImage::NAME,
@@ -9264,6 +9372,9 @@ pub const NAMES: [&str; 359] = [
     FloatingTableLeft::NAME,
     FrameLeft::NAME,
     FrameLastBox::NAME,
+    FrameTop::NAME,
+    FrameLastLine::NAME,
+    FrameTwips::NAME,
     BoxOutlineLeft::NAME,
     BoxTextTop::NAME,
     BoxLastLine::NAME,
@@ -9668,6 +9779,9 @@ impl Quirks {
             floating_table_left: one(variant)?,
             frame_left: one(variant)?,
             frame_last_box: one(variant)?,
+            frame_top: one(variant)?,
+            frame_last_line: one(variant)?,
+            frame_twips: one(variant)?,
             box_outline_left: one(variant)?,
             box_text_top: one(variant)?,
             box_last_line: one(variant)?,
@@ -10040,6 +10154,9 @@ impl Quirks {
             chosen(self.floating_table_left),
             chosen(self.frame_left),
             chosen(self.frame_last_box),
+            chosen(self.frame_top),
+            chosen(self.frame_last_line),
+            chosen(self.frame_twips),
             chosen(self.box_outline_left),
             chosen(self.box_text_top),
             chosen(self.box_last_line),

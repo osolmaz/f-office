@@ -16,7 +16,8 @@ const SIDE_GAP: u32 = 16;
 const FRAME: [u8; 4] = [128, 128, 128, 255];
 /// White.
 const WHITE: [u8; 4] = [255, 255, 255, 255];
-/// The gray below which a pixel is ink, as page diffs count it.
+/// The gray below which a changed pixel takes the mark of its side: a lighter pixel, such as a
+/// light fill, keeps its own color, so that the marks show the changed text and lines.
 const INK_GRAY: u8 = 128;
 /// The color of ink that only the first file draws.
 const BEFORE_ONLY: [u8; 3] = [220, 30, 30];

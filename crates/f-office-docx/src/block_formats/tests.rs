@@ -188,6 +188,49 @@ fn gives_the_defaults_and_the_names_of_the_styles() {
 }
 
 #[test]
+fn names_the_style_whose_formatting_a_paragraph_takes() {
+    let styles = r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:spacing w:after="160"/></w:pPr></w:style><w:style w:type="character" w:styleId="Strong"><w:name w:val="Strong"/><w:rPr><w:b/></w:rPr></w:style><w:style w:type="table" w:styleId="Grid"><w:name w:val="Table Grid"/><w:pPr><w:spacing w:after="40"/></w:pPr></w:style>"#;
+    let named = |id: &str| {
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="{id}"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#)
+    };
+    let body = ["Strong", "Grid", "Missing"].map(named).concat();
+    let docx = styled(&body, styles);
+    let package = Package::open(&docx, &Limits::default()).unwrap();
+    // A target that refers paragraphs to paragraph styles only gives each of these paragraphs
+    // the default paragraph style, and one that takes any style gives it the named style, or
+    // no style for an ID that the part does not define.
+    let cases = [
+        (
+            "ParagraphStyle",
+            [Some("Normal"), Some("Normal"), Some("Normal")],
+        ),
+        ("AnyStyle", [Some("Strong"), Some("Table Grid"), None]),
+    ];
+    for (variant, names) in cases {
+        let options = Options {
+            overrides: crate::profile::Overrides::default()
+                .with_quirk("ParagraphStyleReference", variant),
+            ..Options::default()
+        };
+        let formats = read_block_formats(&package, &options).unwrap();
+        for (address, name) in ["p1", "p2", "p3"].into_iter().zip(names) {
+            assert_eq!(
+                paragraph(&formats, address).style_name.as_deref(),
+                name,
+                "{variant} {address}"
+            );
+        }
+        // The name goes with the formatting: only the default paragraph style gives the
+        // spacing after of the defaults.
+        assert_eq!(
+            paragraph(&formats, "p1").look.after == formats.defaults.look.after,
+            variant == "ParagraphStyle",
+            "{variant}"
+        );
+    }
+}
+
+#[test]
 fn numbers_the_lists_in_the_order_of_the_body_with_their_labels() {
     let bullet = '\u{F0B7}';
     let numbering = format!(

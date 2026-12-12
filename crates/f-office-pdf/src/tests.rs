@@ -2409,3 +2409,49 @@ fn empty_text_glyph_layer_wraps_in_empty_actual_text() {
         .sum();
     assert_eq!(spans, 1);
 }
+
+#[cfg(feature = "development")]
+#[test]
+fn feeds_each_place_target_and_title_of_the_navigation() {
+    use super::{PdfDestination, PdfLink, PdfLinkTarget, PdfNavigation, PdfOutlineItem, PdfRect};
+
+    struct Fed(Vec<u8>);
+    impl paint::ContentHasher for Fed {
+        fn update(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+        fn update_image_payload(&mut self, _: &paint::Image) {}
+    }
+    let fed = |navigation: &PdfNavigation| {
+        let mut fed = Fed(Vec::new());
+        navigation.feed_content(&mut fed);
+        fed.0
+    };
+    let at = |top: i64| PdfDestination::new(1, Some(Length::ZERO), Some(Length::from_units(top)));
+    let area = PdfRect::new(Length::ZERO, Length::ZERO, pt(10), pt(5));
+    let navigation = |top: i64, target: PdfLinkTarget, title: &str| {
+        PdfNavigation::new(
+            vec![PdfLink::new(0, area, target)],
+            vec![PdfOutlineItem::new(0, title.to_owned(), at(top))],
+        )
+    };
+    let inside = || PdfLinkTarget::Destination(at(100));
+    let base = fed(&navigation(100, inside(), "A"));
+    assert_eq!(base, fed(&navigation(100, inside(), "A")));
+    for other in [
+        navigation(101, inside(), "A"),
+        navigation(100, PdfLinkTarget::Destination(at(101)), "A"),
+        navigation(
+            100,
+            PdfLinkTarget::Uri("https://example.com/".to_owned()),
+            "A",
+        ),
+        navigation(100, inside(), "B"),
+        PdfNavigation::new(
+            Vec::new(),
+            vec![PdfOutlineItem::new(0, "A".to_owned(), at(100))],
+        ),
+    ] {
+        assert_ne!(base, fed(&other));
+    }
+}

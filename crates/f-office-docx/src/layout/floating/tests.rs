@@ -1327,6 +1327,9 @@ enum BoxLines {
     SpacedAfter,
     /// A line of 1.15 times single spacing above a line of single spacing.
     MultipleAbove,
+    /// One line, whose single line is 250 twips, of at-least spacing with the given minimum in
+    /// twips.
+    AtLeast(i64),
 }
 
 /// Where a text box whose height runs `twips` past 400 twips puts the baseline of its last line,
@@ -1339,6 +1342,9 @@ fn last_line(twips: i64, lines: BoxLines, rule: BoxLastLine) -> i64 {
     };
     let paragraph = |line: i64, after: i64, letter: char| sized(25, line, after, letter);
     let blocks = match lines {
+        BoxLines::AtLeast(minimum) => {
+            paragraph(minimum, 0, 'a').replace(r#"w:lineRule="auto""#, r#"w:lineRule="atLeast""#)
+        }
         BoxLines::Single => paragraph(240, 0, 'a'),
         BoxLines::SingleRoundsUp => sized(20, 240, 0, 'a'),
         BoxLines::SpacedAfter => paragraph(240, 120, 'a'),
@@ -1361,17 +1367,38 @@ fn last_line(twips: i64, lines: BoxLines, rule: BoxLastLine) -> i64 {
     find(&list, 'a').2
 }
 
+/// How many dots the last line of a text box with `lines` moves under `BoxLastLine::RoomBelow`
+/// against `BoxLastLine::Spaced`, for each height of 0 to 23 twips past 400 twips.
+fn box_moves(lines: BoxLines) -> Vec<i64> {
+    (0..24)
+        .map(|twips| {
+            last_line(twips, lines, BoxLastLine::RoomBelow)
+                - last_line(twips, lines, BoxLastLine::Spaced)
+        })
+        .collect()
+}
+
+#[test]
+fn moves_a_text_box_last_line_of_at_least_spacing_at_most_its_single_line_as_a_single_line() {
+    // A line of at-least spacing whose minimum lies at or below its single line is a single
+    // line, and moves as one; a line whose minimum lies above it keeps its place.
+    let single = box_moves(BoxLines::Single);
+    for minimum in [0, 200, 250] {
+        assert_eq!(box_moves(BoxLines::AtLeast(minimum)), single, "{minimum}");
+    }
+    assert!(
+        box_moves(BoxLines::AtLeast(300))
+            .iter()
+            .all(|&dots| dots == 0)
+    );
+}
+
 #[test]
 fn moves_a_text_box_last_line_down_by_the_room_below_it() {
     use BoxLastLine::{RoomBelow, Spaced};
     // Each twip of height moves the room below the line by a part of a dot: the line sits one
     // dot lower in some boxes and keeps its place in the others.
-    let moves: Vec<i64> = (0..24)
-        .map(|twips| {
-            last_line(twips, BoxLines::Single, RoomBelow)
-                - last_line(twips, BoxLines::Single, Spaced)
-        })
-        .collect();
+    let moves = box_moves(BoxLines::Single);
     let lower = moves.iter().filter(|&&dots| dots == 1).count();
     assert!((1..24).contains(&lower), "{moves:?}");
     assert!(

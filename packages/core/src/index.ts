@@ -8,6 +8,7 @@ export {
   Drawing,
   init,
   loadFontsFor,
+  loadFontsForCall,
   PageImage,
   redline,
   Renderer,

@@ -1,9 +1,8 @@
 //! Draws a display list as pixels.
 //!
 //! [`render_page`] draws one page into an RGBA8 [`Pixmap`] on a white background, and
-//! [`page_size`] returns the size of that image without drawing it. [`Pixmap::to_gray`]
-//! converts an image to 8-bit gray. In a browser, the page copies the pixmap
-//! onto a `<canvas>`. Glyphs are filled from their unhinted outlines and never with the text
+//! [`page_size`] returns the size of that image without drawing it. In a browser, the page
+//! copies the pixmap onto a `<canvas>`. Glyphs are filled from their unhinted outlines and never with the text
 //! functions of a platform, so the pixels are the same on every machine. Rectangles and paths
 //! are filled with the same anti-aliasing as glyphs. PNG, JPEG, GIF, BMP and TIFF images are
 //! decoded when they are drawn, scaled to their rectangle, and left out in every other format;
@@ -20,7 +19,7 @@ mod rect_clip;
 mod render;
 
 pub use crate::cache::DEFAULT_IMAGE_CACHE_BYTES;
-pub use crate::pixmap::{GrayPixmap, Pixmap, PixmapError, luma};
+pub use crate::pixmap::{Pixmap, PixmapError, luma};
 pub use crate::render::{
     MAX_PIXELS, PixelRegion, RasterError, Rasterizer, Warned, Warning, Warnings, page_size,
     render_page, render_region,

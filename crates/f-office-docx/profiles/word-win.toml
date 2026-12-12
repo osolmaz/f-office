@@ -884,6 +884,23 @@ value = "TwipLeft"
 [quirks.FrameLastBox]
 value = "ToFrameBottom"
 
+# A frame placed from the page or the margin lies one twip above its offset down.
+[quirks.FrameTop]
+value = "TwipHigher"
+
+# The last line of a frame with a height, exact or at least, whose lines are all of single
+# spacing, or of at-least spacing whose minimum is at most their single height, without space
+# before or after, sits by the room between it and the frame's top plus that height, as the last
+# line of a DrawingML text box, and moves down only with a dot of that room on the dots.
+[quirks.FrameLastLine]
+value = "RoomOnDots"
+
+# A frame's top at whole twips from the page's top starts the cursor's twips rest, as the body's
+# top at the top margin does, so that a line of the frame exactly on half a dot takes the dot on
+# the side of that rest.
+[quirks.FrameTwips]
+value = "FromTop"
+
 # A DrawingML text box keeps its text half its outline inside its left edge, that half cut
 # to whole twips.
 [quirks.BoxOutlineLeft]
@@ -895,7 +912,8 @@ value = "WholeTwipsHalf"
 value = "NearestTwipTop"
 
 # The last line of a DrawingML text box outside drawing groups whose text starts at its top, and
-# whose lines are all of single spacing without space before or after, sits below its rounded top
+# whose lines are all of single spacing, or of at-least spacing whose minimum is at most their
+# single height, without space before or after, sits below its rounded top
 # by the larger of its rounded ascent and its bottom less its rounded descent, its bottom counted
 # up from the box's inner bottom, with the box's height in whole twips, through the rounded room
 # below it.

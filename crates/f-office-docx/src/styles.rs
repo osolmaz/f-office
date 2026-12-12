@@ -502,9 +502,7 @@ impl Styles {
     /// default table style.
     #[must_use]
     pub fn table(&self, style: Option<&str>) -> TableStyle {
-        let id = style
-            .filter(|id| self.by_id.contains_key(*id))
-            .or(self.default_table_style.as_deref());
+        let id = self.table_style_id(style);
         let mut out = TableStyle {
             resolved: id.is_some(),
             ..TableStyle::default()
@@ -671,22 +669,24 @@ impl Styles {
         self.by_id.get(id)?.name.as_deref()
     }
 
-    /// The name, as the part writes it, of the paragraph style that a paragraph whose
-    /// `w:pStyle` names `id` shows: that style where the part defines it, and else the default
-    /// paragraph style.
+    /// The name, as the part writes it, of the style whose chain a paragraph whose `w:pStyle`
+    /// names `id` takes, as [`Self::paragraph_style_id`] chooses it.
     pub(crate) fn paragraph_style_name(&self, id: Option<&str>) -> Option<&str> {
-        id.filter(|id| self.by_id.contains_key(*id))
-            .or(self.default_paragraph_style.as_deref())
-            .and_then(|id| self.name_of(id))
+        self.paragraph_style_id(id).and_then(|id| self.name_of(id))
+    }
+
+    /// The style ID whose chain a table whose `w:tblStyle` names `style` takes: that ID where
+    /// the part defines it, and else the default table style.
+    fn table_style_id<'s>(&'s self, style: Option<&'s str>) -> Option<&'s str> {
+        style
+            .filter(|id| self.by_id.contains_key(*id))
+            .or(self.default_table_style.as_deref())
     }
 
     /// The name, as the part writes it, of the table style that a table whose `w:tblStyle`
-    /// names `id` takes, as [`Self::table`] chooses it: that style where the part defines it,
-    /// and else the default table style.
+    /// names `id` takes, as [`Self::table`] chooses it.
     pub(crate) fn table_style_name(&self, id: Option<&str>) -> Option<&str> {
-        id.filter(|id| self.by_id.contains_key(*id))
-            .or(self.default_table_style.as_deref())
-            .and_then(|id| self.name_of(id))
+        self.table_style_id(id).and_then(|id| self.name_of(id))
     }
 
     /// Returns the paragraph properties of a style with a list level's paragraph properties in

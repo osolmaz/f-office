@@ -9,7 +9,7 @@ use crate::params::{FRAME_NARROWEST_PIECE, NARROWEST_WRAP};
 use crate::props::{Align, Anchor, FramePr, FrameWrap};
 
 use super::floating::{Square, StartPastWrap};
-use super::{Layout, Previous, Resolved, decisions};
+use super::{Layout, PlacedLine, Previous, Resolved, decisions};
 
 /// A frame's content and its place across: the section of one column whose margins are the
 /// frame's sides, the frame's paragraphs as a story, the frame's left edge and width, and how
@@ -106,7 +106,14 @@ impl Layout<'_> {
             .zip(paragraphs.last())
             .map(|(bottom, last)| (last.id, bottom));
         let inner = self.frame_story(inside, last_box);
-        let (items, end, lines) = self.placed_story(&section, &story, top, inner);
+        // The last line of a frame with a height, exact or at least, sits by the room between
+        // it and the frame's top plus that height.
+        let device = self.device;
+        let drop = |lines: &[PlacedLine]| {
+            decisions::frame_last_line_drop(&quirks, &device, lines, height_bottom)
+        };
+        let (items, end, lines) =
+            self.placed_story_dropping_last(&section, &story, top, inner, drop);
         self.items.extend(items);
         // The records of the frame's lines join the records of the story that holds the frame.
         self.output.placed.extend(lines);
@@ -411,7 +418,7 @@ impl Layout<'_> {
     /// The top of a frame: `w:yAlign` puts it at the top, in the middle or at the bottom of
     /// its anchor area, the page or the margins, and otherwise `w:y` gives its distance from
     /// the anchor's top, for a frame at the text from `place` when the paragraph before it
-    /// held one.
+    /// held one; a frame from the page or the margin lies [`decisions::frame_rise`] above it.
     fn frame_top(
         &mut self,
         frame: FramePr,
@@ -433,9 +440,10 @@ impl Layout<'_> {
             };
         }
         let offset = frame.y.unwrap_or(Length::ZERO);
+        let rise = decisions::frame_rise(&self.context.quirks, v_anchor);
         match v_anchor {
-            Anchor::Page => offset,
-            Anchor::Margin => margin_top + offset,
+            Anchor::Page => offset - rise,
+            Anchor::Margin => margin_top + offset - rise,
             // A frame at the text starts below the space after the paragraph before it, or at
             // the place that it held before that paragraph went below its band.
             Anchor::Text => place.unwrap_or_else(|| self.frame_text_place()) + offset,

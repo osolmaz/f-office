@@ -310,11 +310,7 @@ impl Session {
         prepared: f_office::PreparedDocument,
         input: (OpenInput, Option<String>),
     ) -> String {
-        let needs: Vec<Value> = prepared
-            .font_needs()
-            .into_iter()
-            .map(|(family, tried)| json!({ "family": family, "tried": tried }))
-            .collect();
+        let needs: Vec<Value> = prepared.font_needs().iter().map(font_need).collect();
         self.staged = Some(prepared);
         self.staged_input = Some(input);
         Value::Array(needs).to_string()

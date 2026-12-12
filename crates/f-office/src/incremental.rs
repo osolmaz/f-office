@@ -9,7 +9,8 @@ use f_office_opc::Package;
 use f_office_paint::DisplayList;
 
 use crate::{
-    ArtPictures, Document, Error, Options, RandomAccessRead, Warned, Warning, Warnings, pictures,
+    ArtPictures, Document, Error, FontNeed, Options, RandomAccessRead, Warned, Warning, Warnings,
+    pictures,
 };
 
 /// Progress summary returned by [`Document::begin_open_prepared`] and [`LayoutContinuation::step`].
@@ -69,11 +70,16 @@ impl PreparedDocument {
         Ok(Self { inner })
     }
 
-    /// Quickly scans the parsed document for `(asked, tried)` font needs without running a dummy
-    /// full-document layout pass.
+    /// The fonts that the text asks for, for its runs, for the pieces without text that set the
+    /// heights of its lines, such as paragraph marks, and for the text that the layout writes
+    /// into the balloons of its comments and changes in any markup mode, each once: found by a
+    /// scan of the parsed document, without fonts and without a layout. A font that the file
+    /// embeds is no need.
     #[must_use]
-    pub fn font_needs(&self) -> Vec<(Option<String>, Vec<String>)> {
-        self.inner.font_needs()
+    pub fn font_needs(&self) -> Vec<FontNeed> {
+        (self.inner.font_needs().into_iter())
+            .map(|(family, tried)| FontNeed::new(family, tried))
+            .collect()
     }
 
     /// Number of top-level blocks in the document body.

@@ -12,7 +12,7 @@ use f_office::edit::{
     self, At, EditError, EditFault, ExpectedBlocks, ListContext, Operation, PatchFault,
     TrackChanges,
 };
-use f_office::{Document, MarkupMode, TextBlock, Warned, Warning, Warnings};
+use f_office::{Document, FontDatabase, MarkupMode, TextBlock, Warned, Warning, Warnings};
 use serde::Serialize;
 
 use crate::Done;
@@ -165,7 +165,6 @@ pub(crate) fn execute(
     };
     check_paths(request, context, target)?;
     let bytes = document::read(&request.file, context)?;
-    let limits = context.limits;
     let date = call_date(request, context);
     let parsed = parse_list(request, &date, context)?;
     let layered = context.layered()?;
@@ -177,32 +176,14 @@ pub(crate) fn execute(
     };
     let before = document::opened_bytes(&bytes, fonts, (layered, context), MarkupMode::NoMarkup);
     let blocks = blocks_before(&before, &parsed.operations)?;
-    let word = layered.configuration.target.unwrap_or_default();
-    let mut edit_options = edit::EditOptions::with_limits(limits);
-    edit_options.track_changes = resolve_track_changes(request, parsed.track_changes, &date)?;
-    let edited = edit::apply(&bytes, blocks, &parsed.operations, word, &edit_options)
-        .map_err(|error| failure_of_edit(&request.file, &error))?;
-    let mut final_docx = edited.value.docx;
-    let mut expected = edited.value.expected;
-    let mut edit_warnings = edited.warnings;
-    let refreshed_fields = if let (true, Some(fonts)) = (request.refresh_fields, fonts) {
-        let mut refresh_opts = f_office::Options::default();
-        refresh_opts.configuration = layered.configuration.clone();
-        refresh_opts.limits = limits.package;
-        let refreshed = Document::refresh_fields(&final_docx, fonts, &refresh_opts)
-            .map_err(|error| failure_of_edit(&request.file, &error))?;
-        let count = refreshed.value.report.total_updated();
-        if count > 0 {
-            final_docx = refreshed.value.docx;
-            expected = None;
-        }
-        for (warning, _) in refreshed.warnings {
-            edit_warnings.push(warning);
-        }
-        Some(count)
-    } else {
-        None
-    };
+    let edits = parsed.operations.len();
+    let made = make(request, &bytes, (blocks, parsed), &date, fonts, context)?;
+    let Made {
+        docx: final_docx,
+        expected,
+        warnings: edit_warnings,
+        refreshed_fields,
+    } = made;
     let before = before.ok();
     let after = document::opened_bytes(&final_docx, fonts, (layered, context), MarkupMode::NoMarkup).map_err(|error| {
         Failure::new(
@@ -246,12 +227,104 @@ pub(crate) fn execute(
         reply: EditReply {
             file: target.map(Path::to_path_buf),
             written: target.is_some(),
-            edits: parsed.operations.len(),
+            edits,
             pages,
             refreshed_fields,
         },
         next,
     })
+}
+
+/// What the edits of a request make of its file: the new package, the text blocks that the
+/// operations make where F-Office knows them, the warnings of the edits, and the number of fields
+/// that `refresh_fields` updated.
+struct Made {
+    /// The new package.
+    docx: Vec<u8>,
+    /// The text blocks that the operations make, none where F-Office does not know them.
+    expected: Option<ExpectedBlocks>,
+    /// The warnings of the operations and of the refresh of the fields.
+    warnings: Warnings,
+    /// The number of fields that the refresh updated, none without `refresh_fields`.
+    refreshed_fields: Option<usize>,
+}
+
+/// Makes the edits of `request` on `bytes`, the file before, whose text blocks `blocks` are: the
+/// operations of the list `parsed`, which date their comments and tracked changes with `date`
+/// where the request and the list give none, and then, with `refresh_fields` and the host's
+/// `fonts`, the refresh of the fields, whose values come from the layout.
+///
+/// # Errors
+///
+/// When the track changes need an author that the request and the list do not give, an
+/// operation does not fit the file, or the fields do not refresh.
+fn make(
+    request: &EditRequest,
+    bytes: &[u8],
+    (blocks, parsed): (&[TextBlock], edit::ParsedList),
+    date: &str,
+    fonts: Option<&FontDatabase>,
+    context: &Context,
+) -> Result<Made, Failure> {
+    let limits = context.limits;
+    let layered = context.layered()?;
+    let word = layered.configuration.target.unwrap_or_default();
+    let mut edit_options = edit::EditOptions::with_limits(limits);
+    edit_options.track_changes = resolve_track_changes(request, parsed.track_changes, date)?;
+    let edited = edit::apply(bytes, blocks, &parsed.operations, word, &edit_options)
+        .map_err(|error| failure_of_edit(&request.file, &error))?;
+    let mut made = Made {
+        docx: edited.value.docx,
+        expected: edited.value.expected,
+        warnings: edited.warnings,
+        refreshed_fields: None,
+    };
+    if let (true, Some(fonts)) = (request.refresh_fields, fonts) {
+        let mut refresh_opts = f_office::Options::default();
+        refresh_opts.configuration = layered.configuration.clone();
+        refresh_opts.limits = limits.package;
+        let refreshed = Document::refresh_fields(&made.docx, fonts, &refresh_opts)
+            .map_err(|error| failure_of_edit(&request.file, &error))?;
+        let count = refreshed.value.report.total_updated();
+        if count > 0 {
+            made.docx = refreshed.value.docx;
+            made.expected = None;
+        }
+        for (warning, _) in refreshed.warnings {
+            made.warnings.push(warning);
+        }
+        made.refreshed_fields = Some(count);
+    }
+    Ok(made)
+}
+
+/// The package that the edits of `request` make of its file, as the call lays it out after the
+/// edits, before the check and without writing it: so that a host can give the call the fonts
+/// that the new file needs. With `refresh_fields`, the fields take their values from a layout
+/// with the fonts of the context, whose warnings go on `notes`; the file before is read without
+/// the layout, for the blocks that the operations name.
+///
+/// # Errors
+///
+/// When the file or the list cannot be read, the fields need fonts that the context lacks, or
+/// the edits fail, as the call fails.
+pub(crate) fn edited(
+    request: &EditRequest,
+    context: &Context,
+    notes: &mut dyn Notes,
+) -> Result<Vec<u8>, Failure> {
+    let bytes = document::read(&request.file, context)?;
+    let date = call_date(request, context);
+    let parsed = parse_list(request, &date, context)?;
+    let layered = context.layered()?;
+    let fonts = if request.refresh_fields {
+        Some(context.fonts(notes)?)
+    } else {
+        None
+    };
+    let before = document::opened_bytes(&bytes, None, (layered, context), MarkupMode::NoMarkup);
+    let blocks = blocks_before(&before, &parsed.operations)?;
+    Ok(make(request, &bytes, (blocks, parsed), &date, fonts, context)?.docx)
 }
 
 /// The date that the call writes on the comments and the tracked changes that name none: the

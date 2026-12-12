@@ -66,13 +66,11 @@ fn painted(pixmap: &Pixmap) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Returns the number of pixels that count as ink: gray below 128.
+/// Returns the number of pixels that black covers more than half of: each of red, green and
+/// blue below half of white. The tests that count it draw in black.
 fn ink(pixmap: &Pixmap) -> usize {
-    pixmap
-        .to_gray()
-        .data()
-        .iter()
-        .filter(|&&gray| gray < 128)
+    (pixmap.data().as_chunks::<4>().0.iter())
+        .filter(|pixel| pixel[..3].iter().all(|&value| 2 * u16::from(value) < 255))
         .count()
 }
 
@@ -463,11 +461,9 @@ fn leans_each_glyph_of_a_slanted_run_about_its_origin() {
     // The slant keeps the area of the ink: the sum of each pixel's coverage, since a slanted
     // edge covers more pixels in part.
     let coverage = |pixmap: &Pixmap| -> u64 {
-        pixmap
-            .to_gray()
-            .data()
-            .iter()
-            .map(|&gray| u64::from(255 - gray))
+        (pixmap.data().as_chunks::<4>().0.iter())
+            .flat_map(|pixel| &pixel[..3])
+            .map(|&value| u64::from(255 - value))
             .sum()
     };
     let (before, after) = (coverage(&upright), coverage(&slanted));
@@ -806,16 +802,13 @@ fn fills_a_rect_like_its_path_where_an_edge_covers_half_a_row() {
         PathCommand::Close,
     ];
     let path = draw(path(corners, Rgb { r: 0, g: 0, b: 0 }, FillRule::EvenOdd));
-    let row = |pixmap: &Pixmap| -> Vec<u8> {
-        let gray = pixmap.to_gray();
-        (0..gray.width())
-            .map(|x| gray.data()[(698 * gray.width() + x) as usize])
-            .collect()
+    let row = |pixmap: &Pixmap| -> Vec<[u8; 4]> {
+        (0..pixmap.width()).map(|x| pixel(pixmap, x, 698)).collect()
     };
     let (rect_row, path_row) = (row(&rect), row(&path));
     assert_eq!(
         rect_row, path_row,
-        "row 698 at x 200: rect {} path {}",
+        "row 698 at x 200: rect {:?} path {:?}",
         rect_row[200], path_row[200]
     );
     assert_eq!(rect, path);

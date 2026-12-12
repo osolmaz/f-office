@@ -4367,12 +4367,11 @@ impl<'a> Shaper<'a> {
         let limits = self.fonts.math_limits(base_face.font)?;
         let em = i64::from(base_face.metrics.units_per_em.max(1));
         let base_y = self.settings.dot.snap(base_face.rise);
-        let min_h = if display {
-            limits.display_operator_min_height
-        } else {
-            0
-        };
-        let variant = self.covering_vertical_variant(&base_face, base, min_h, (low, high))?;
+        // A display grows its operator from the variant that it draws without growth.
+        let first = display
+            .then(|| self.fonts.display_variant(base_face.font, base))
+            .flatten();
+        let variant = self.covering_vertical_variant(&base_face, base, first, (low, high))?;
         if variant == base || variant == glyph.id {
             return None;
         }
@@ -4399,14 +4398,14 @@ impl<'a> Shaper<'a> {
         })
     }
 
-    /// Smallest vertical variant of `base` (at least `min_height` font units tall) whose ink at
+    /// Smallest vertical variant of `base`, from `first` on when it is given, whose ink at
     /// `face`'s baseline covers `(low, high)` within the font's limit-gap tolerance, or the
     /// tallest variant if none covers both bounds.
     fn covering_vertical_variant(
         &self,
         face: &Face,
         base: u32,
-        min_height: i32,
+        first: Option<u32>,
         (low, high): (Length, Length),
     ) -> Option<u32> {
         let base_y = self.settings.dot.snap(face.rise);
@@ -4419,10 +4418,14 @@ impl<'a> Shaper<'a> {
                         face.scale(i64::from(g.upper_limit_gap_min)),
                     )
                 });
-        let mut least = min_height;
+        let mut least = 0;
         let mut previous = None;
+        let mut first = first;
         loop {
-            let (variant, reached) = self.fonts.vertical_variant(face.font, base, least)?;
+            let (variant, reached) = match first.take() {
+                Some(variant) => (variant, true),
+                None => self.fonts.vertical_variant(face.font, base, least)?,
+            };
             if !reached || previous == Some(variant) {
                 return Some(variant);
             }

@@ -32,7 +32,7 @@ pub use crate::bindings::{
     JsDocument, JsEditResult, JsFontNeed, JsOutlineEntry, JsRenderer, JsSearchMatch, JsTextRun,
     PageImage, apply_edits, redline,
 };
-pub use crate::content::{FontNeed, OutlineEntry, RunGlyph, TextRun};
+pub use crate::content::{OutlineEntry, RunGlyph, TextRun};
 pub use crate::docs_bindings::{JsDrawing, JsSession};
 pub use crate::document::{Document, Error, Renderer, options, options_at, options_with_markup};
 pub use crate::review::{EditedDocx, comments_json, parse_markup_mode, revisions_json};
@@ -44,6 +44,9 @@ pub use crate::tool_bindings::{
     JsHttpRequest, JsToolBlock, JsToolCall, JsToolFile, JsToolFiles, JsToolNeeds, JsToolResult,
     call_tool, tool_needs,
 };
+/// The fonts that a document asks for and that the caller lacks, which
+/// [`Renderer::fonts_needed`] and [`Document::font_needs`] give.
+pub use f_office::FontNeed;
 /// Random-access byte source trait for opening DOCX archives without copying them into memory.
 pub use f_office::RandomAccessRead;
 /// The text map's types, which [`Document::text_map`] and [`Document::story_text`] give.

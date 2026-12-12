@@ -441,6 +441,15 @@ value = "AtOffset"
 [quirks.FrameLastBox]
 value = "ToLastLine"
 
+[quirks.FrameTop]
+value = "AtOffset"
+
+[quirks.FrameLastLine]
+value = "Spaced"
+
+[quirks.FrameTwips]
+value = "Unstarted"
+
 [quirks.BoxOutlineLeft]
 value = "ExactHalf"
 

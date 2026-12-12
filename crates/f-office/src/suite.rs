@@ -18,9 +18,20 @@ pub use f_office_docx::{
     PlacedLine, Step, StepsStart, StoryPart, TableColumns,
 };
 
+pub use f_office_pdf::{
+    PdfDestination, PdfLink, PdfLinkTarget, PdfNavigation, PdfOutlineItem, PdfRect,
+};
+
 use crate::{Document, Error, FontDb, Options, Warned};
 
 pub mod roundtrip;
+
+/// The links and the outline that [`Document::write_pdf`] writes into the PDF of `document`
+/// beside the pages of its display list.
+#[must_use]
+pub fn pdf_navigation(document: &Document) -> PdfNavigation {
+    crate::pdf_nav::build(document)
+}
 
 /// The exact place of every line of the body, the headers and the footers of `document`,
 /// including table cells.

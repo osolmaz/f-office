@@ -1731,7 +1731,7 @@
                     ]
                   },
                   "style_name": {
-                    "description": "The name of the style that it takes, as the styles part writes it (w:name), such as\n\"heading 1\", when it names a style: the default paragraph style's where the part\ndefines no style of that ID.",
+                    "description": "The name of the style whose formatting it takes, as the styles part writes it\n(w:name), such as \"heading 1\", when it names a style: the style of that ID, or the\ndefault paragraph style where the target takes that one for the ID, such as an ID of\nno paragraph style.",
                     "type": [
                       "string",
                       "null"
@@ -3160,14 +3160,6 @@
             },
             "type": "array"
           },
-          "ink_similarity": {
-            "description": "Overall ink similarity against Word (`0.0..=1.0`) when `--wait` finished.",
-            "format": "double",
-            "type": [
-              "number",
-              "null"
-            ]
-          },
           "manage_token": {
             "description": "Secret manage token for viewing private checks, editing notes, or erasing immediately.",
             "type": "string"
@@ -3175,6 +3167,14 @@
           "manage_url": {
             "description": "Manage URL carrying the manage token in the URL fragment (`/check/<id>#token=<token>`).",
             "type": "string"
+          },
+          "mean_page_similarity": {
+            "description": "The mean page similarity of the pages against Word's (`0.0..=1.0`) when `--wait`\nfinished.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "next": {
             "description": "The call that the server suggests next, as the tool's name and its arguments, such as\n`convert {\"file\": \"/a/report.docx\", \"to\": \"png\", \"pages\": {\"first\": 2, \"last\": 2}}`.",

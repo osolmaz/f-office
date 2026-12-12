@@ -429,9 +429,9 @@ impl FontDb {
         info.kern(GlyphId::new(glyph), corner)?.kerning(height)
     }
 
-    /// Returns the glyph that a display draws for an n-ary operator: the first of the
-    /// glyph's vertical variants in the font's `MATH` table whose height is at least the
-    /// table's `DisplayOperatorMinHeight`.
+    /// Returns the glyph that a display draws for an n-ary operator: the first of the glyph's
+    /// vertical variants in the font's `MATH` table whose height (its advance measurement) is
+    /// at least the table's `DelimitedSubFormulaMinHeight`.
     ///
     /// Returns `None` for an unknown face, a font without the table, and a glyph that has no
     /// such variant.
@@ -441,10 +441,11 @@ impl FontDb {
         let least = math
             .math_constants()
             .ok()?
-            .constant(MathConstant::DisplayOperatorMinHeight);
-        self.vertical_variant(id, glyph, least)
-            .filter(|&(_, reached)| reached)
-            .map(|(variant, _)| variant)
+            .constant(MathConstant::DelimitedSubFormulaMinHeight);
+        match self.vertical_variant(id, glyph, least)? {
+            (variant, true) => Some(variant),
+            (_, false) => None,
+        }
     }
 
     /// Returns the first of the glyph's vertical variants in the font's `MATH` table whose

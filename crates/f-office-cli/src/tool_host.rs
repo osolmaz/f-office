@@ -11,9 +11,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use f_office::{FontDatabase, HyphenationPatterns};
+use f_office::{FontDatabase, FontNeed, HyphenationPatterns};
 
 use crate::context::Context;
+use crate::document;
 use crate::failure::Failure;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::report;
@@ -138,6 +139,11 @@ pub struct ToolNeeds {
     /// The folders that the call may write files into, by their paths in the store; the root is
     /// the empty path.
     pub folders: Vec<String>,
+    /// The fonts that the layout of the call looks for and that the host's fonts lack, each
+    /// once: none when the call lays out no pages, when the host gives no layout, or while a
+    /// file of `reads` is missing from the host's files. The host adds a face of each that it
+    /// can get and asks again, until the answer names no family that it has not tried.
+    pub fonts: Vec<FontNeed>,
 }
 
 /// A block of the result of a call after its JSON, in order.
@@ -276,34 +282,137 @@ impl fmt::Display for ToolCallError {
 
 impl Error for ToolCallError {}
 
-/// What a call of the tool `name` with `arguments`, a JSON object, needs of its host: how it
-/// stands to the layout of the pages, whether it sends HTTP requests, the files that it reads
-/// and the folders that it may write into.
+/// What a call of the tool `name` with `arguments`, a JSON object, needs of its host, which gives
+/// it `files` and, when it has them, the fonts and the hyphenation patterns of `layout`: how it
+/// stands to the layout of the pages, whether it sends HTTP requests, the files that it reads,
+/// the folders that it may write into, and the fonts that its layout looks for and that the
+/// host lacks. The host asks, adds what is missing, and asks again until nothing that it can get
+/// is missing; then the call reads every file and draws with every font that it needs.
 ///
 /// # Errors
 ///
-/// When no tool is named `name`, or `arguments` are not its arguments.
-pub fn tool_needs(name: &str, arguments: &str) -> Result<ToolNeeds, ToolCallError> {
+/// When no tool is named `name`, `arguments` are not its arguments, or a file, a folder or a
+/// taken path of `files` has no path of the store.
+pub fn tool_needs(
+    name: &str,
+    arguments: &str,
+    files: &ToolFiles,
+    layout: Option<&ToolLayout>,
+) -> Result<ToolNeeds, ToolCallError> {
     let (tool, arguments) = parse(name, arguments)?;
-    let layout = tool.layout_need(&arguments).map_err(arguments_error)?;
+    let layout_need = tool.layout_need(&arguments).map_err(arguments_error)?;
     let paths = tool.paths(&arguments).map_err(arguments_error)?;
-    let files = |paths: &[PathBuf]| {
+    let texts = |paths: &[PathBuf]| {
         (paths.iter())
             .map(|path| Ok(store_text(&store_path(path).map_err(path_error)?)))
             .collect::<Result<Vec<_>, ToolCallError>>()
     };
+    let reads = texts(&paths.reads)?;
+    let fonts = match layout {
+        Some(layout) if layout_need != LayoutNeed::None && gives_all(files, &reads)? => {
+            fonts_lacking(tool, &arguments, files, layout)?
+        }
+        _ => Vec::new(),
+    };
     Ok(ToolNeeds {
-        layout,
+        layout: layout_need,
         network: tool.sends_requests(),
-        reads: files(&paths.reads)?,
-        folder_reads: files(&paths.folder_reads)?,
+        reads,
+        folder_reads: texts(&paths.folder_reads)?,
         folder_extensions: (paths.folder_extensions.iter())
             .map(|extension| (*extension).to_owned())
             .collect(),
         folders: (paths.folders.iter())
             .map(|folder| folder_text(folder))
             .collect::<Result<_, _>>()?,
+        fonts,
     })
+}
+
+/// Whether `files` holds each path of `reads`, as a file or as a folder.
+///
+/// # Errors
+///
+/// When a file or a folder of `files` has no path of the store.
+fn gives_all(files: &ToolFiles, reads: &[String]) -> Result<bool, ToolCallError> {
+    let given = (files.files.iter().map(|file| file.path.as_str()))
+        .chain(files.folders.iter().map(String::as_str))
+        .map(|path| {
+            Ok(store_text(
+                &store_path(Path::new(path)).map_err(files_error)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, ToolCallError>>()?;
+    Ok((reads.iter()).all(|read| given.contains(read)))
+}
+
+/// The fonts that a call of `tool` with `arguments` on `files` lays out with and that the fonts
+/// of `layout` lack, each once, in order: those of each Word file of `files`, then those of the
+/// package that the call makes, such as the file that `edit` makes. A file that does not open
+/// as a Word file needs no fonts, as the call reads it as another kind of file or fails on it;
+/// and when the call's package cannot be made, the call fails before its layout.
+///
+/// # Errors
+///
+/// When `arguments` are not those of the tool, or a file, a folder or a taken path of `files`
+/// has no path of the store.
+fn fonts_lacking(
+    tool: DocumentTool,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+    files: &ToolFiles,
+    layout: &ToolLayout,
+) -> Result<Vec<FontNeed>, ToolCallError> {
+    let (_, context) = host_context(files.clone(), Some(layout.clone()), SystemTime::UNIX_EPOCH)?;
+    // The configuration of a host is the default one, which always reads.
+    let Ok(layered) = context.layered() else {
+        return Ok(Vec::new());
+    };
+    let mut warnings = Vec::<WarningLine>::new();
+    let made = (tools::made_package(tool, arguments, &context, &mut warnings))
+        .map_err(arguments_error)?
+        .ok()
+        .flatten();
+    let packages = (files.files.iter().map(|file| file.bytes.as_slice())).chain(made.as_deref());
+    let mut needs = Vec::new();
+    for package in packages {
+        let Ok(lacking) = document::fonts_lacking(package, &layout.fonts, (layered, &context))
+        else {
+            continue;
+        };
+        for need in lacking {
+            if !needs.contains(&need) {
+                needs.push(need);
+            }
+        }
+    }
+    Ok(needs)
+}
+
+/// The store of the files `files` and the context of a call on it, laid out with `layout` when
+/// the host has it, at the time `now`.
+///
+/// # Errors
+///
+/// When a file, a folder or a taken path of `files` has no path of the store.
+fn host_context(
+    files: ToolFiles,
+    layout: Option<ToolLayout>,
+    now: SystemTime,
+) -> Result<(Arc<MemoryFiles>, Context), ToolCallError> {
+    let mut store = MemoryFiles::default();
+    for file in files.files {
+        (store.add_file(Path::new(&file.path), file.bytes)).map_err(files_error)?;
+    }
+    for folder in &files.folders {
+        store.add_folder(Path::new(folder)).map_err(files_error)?;
+    }
+    for path in &files.taken {
+        store.add_taken(Path::new(path)).map_err(files_error)?;
+    }
+    let store = Arc::new(store);
+    let shared: Arc<dyn FileStore> = Arc::clone(&store) as Arc<dyn FileStore>;
+    let layout = layout.map(|layout| (layout.fonts, layout.hyphenation_patterns));
+    Ok((store, Context::for_host(shared, layout, now)))
 }
 
 /// Runs a call of the tool `name` with `arguments`, a JSON object, on the files `files`, laid out
@@ -327,20 +436,7 @@ pub fn call_tool(
     now: SystemTime,
 ) -> Result<ToolCall, ToolCallError> {
     let (tool, arguments) = parse(name, arguments)?;
-    let mut store = MemoryFiles::default();
-    for file in files.files {
-        (store.add_file(Path::new(&file.path), file.bytes)).map_err(files_error)?;
-    }
-    for folder in &files.folders {
-        store.add_folder(Path::new(folder)).map_err(files_error)?;
-    }
-    for path in &files.taken {
-        store.add_taken(Path::new(path)).map_err(files_error)?;
-    }
-    let store = Arc::new(store);
-    let shared: Arc<dyn FileStore> = Arc::clone(&store) as Arc<dyn FileStore>;
-    let layout = layout.map(|layout| (layout.fonts, layout.hyphenation_patterns));
-    let context = Context::for_host(shared, layout, now);
+    let (store, context) = host_context(files, layout, now)?;
     // A host sees no progress and cancels no call: its notes are the call's warnings.
     let mut warnings = Vec::<WarningLine>::new();
     let called = tools::call(tool, &arguments, &context, &mut warnings).map_err(arguments_error)?;

@@ -1,46 +1,13 @@
-//! What a viewer reads from a document besides its drawn pages: the fonts that its text asks
-//! for, the text runs of a page and the first page of a paragraph. The outline of its headings
-//! comes from the engine ([`f_office::Document::outline`]).
+//! What a viewer reads from a document besides its drawn pages: the text runs of a page and the
+//! first page of a paragraph. The outline of its headings comes from the engine
+//! ([`f_office::Document::outline`]), and the fonts that its text asks for come from
+//! [`f_office::font_needs`].
 
 use std::ops::Range;
 
-use f_office::{Address, Page, TextBlock, Warning, Warnings};
+use f_office::{Address, Page, TextBlock};
 use f_office_fonts::FontDb;
 use f_office_paint::{GlyphRun, Painted};
-
-/// A font that a document asks for and that the fonts lack, for its text or for a piece without
-/// text that sets a line's height, such as a paragraph mark: the family that the document names
-/// and the families that the target tries for it, in order. A caller that adds a face of the
-/// first of them that it has gets the text drawn and the lines laid out as with all its fonts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FontNeed {
-    /// The family that the text asks for, none for text that names no font.
-    pub family: Option<String>,
-    /// The families that the layout tries for the text, in order, the asked family among them.
-    pub tried: Vec<String>,
-}
-
-/// The fonts that `warnings` say the document lacks, each once, in the order of the warnings.
-pub(crate) fn font_needs(warnings: &Warnings) -> Vec<FontNeed> {
-    let mut needs = Vec::new();
-    for (warning, _) in warnings.iter() {
-        let Warning::Docx(
-            f_office::docx::Warning::TextNotDrawn { asked, tried }
-            | f_office::docx::Warning::FontNotFound { asked, tried },
-        ) = warning
-        else {
-            continue;
-        };
-        let need = FontNeed {
-            family: asked.as_ref().map(ToString::to_string),
-            tried: tried.iter().map(ToString::to_string).collect(),
-        };
-        if !needs.contains(&need) {
-            needs.push(need);
-        }
-    }
-    needs
-}
 
 /// One glyph of a [`TextRun`]: the left edge and the advance of its cell, and the bytes of the
 /// run's text that it shows.

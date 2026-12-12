@@ -353,6 +353,7 @@ pub(crate) fn read_with<T>(
         .with_font_sizes(reading.settings.font_sizes())
         .with_text_children(reading.settings.text_children())
         .with_border_styles(reading.settings.border_styles())
+        .with_line_kinds(reading.settings.line_kinds())
         .with_turned_pictures(reading.settings.turned_pictures())
         .with_saved_date_picture(reading.settings.saved_date_picture())
         .with_missing_chart_flags(reading.settings.missing_chart_flags())

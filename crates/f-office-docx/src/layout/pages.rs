@@ -821,8 +821,14 @@ impl<'a> Layout<'a> {
         {
             layout.column.within = super::Within::TurnedFrame(false, turn, glyphs);
         }
+        let frame = matches!(story.kind, StoryKind::Frame { .. });
         layout.story = Some(story);
         layout.y_rest = rest;
+        // A frame's top at whole twips starts the cursor's twips rest, as the body's top at the
+        // top margin does, on a target whose frames start one.
+        if frame && decisions::frame_starts_twips(&layout.context.quirks) {
+            layout.start_twips(top);
+        }
         // The story's lines are written on its page, so the PDF writer offsets their text
         // objects by the steps of the page's size and orientation, not of the story page's
         // endless height.

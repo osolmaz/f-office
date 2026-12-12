@@ -20,7 +20,15 @@ assert.ok(
   "worker entrypoint must not reference node:fs",
 );
 
-const { init, Renderer, callTool, createMemorySource, toolNeeds, wasmMemoryBytes } = await import(
+const {
+  init,
+  Renderer,
+  callTool,
+  createMemorySource,
+  loadFontsForCall,
+  toolNeeds,
+  wasmMemoryBytes,
+} = await import(
   path.join(pkgDir, "dist", "node.js")
 );
 
@@ -261,6 +269,7 @@ assert.deepEqual(toolNeeds("read", { file: "/Drafts/a.docx" }), {
   folderReads: [],
   folderExtensions: [],
   folders: [],
+  fonts: [],
 });
 assert.deepEqual(toolNeeds("convert", { file: "Drafts", to: "pdf", outdir: "PDF" }), {
   layout: "required",
@@ -269,7 +278,17 @@ assert.deepEqual(toolNeeds("convert", { file: "Drafts", to: "pdf", outdir: "PDF"
   folderReads: ["Drafts"],
   folderExtensions: ["docx", "dotx", "docm"],
   folders: ["PDF"],
+  fonts: [],
 });
+// The pictures that an edit list adds are files that the host gives.
+assert.deepEqual(
+  toolNeeds("edit", {
+    file: "a.docx",
+    dry_run: true,
+    edits: [{ op: "add", at: "p1", pos: "after", inline: { file: "Pictures/chart.png", descr: "A" } }],
+  }).reads,
+  ["a.docx", "Pictures/chart.png"],
+);
 assert.equal(toolNeeds("new", { file: "a.docx" }).layout, "none");
 assert.equal(toolNeeds("report", { file: "a.docx" }).network, true);
 const made = await callTool("new", { file: "Drafts/blank.docx" });
@@ -322,6 +341,43 @@ try {
   assert.equal(drawn.failed, false, drawn.text);
   assert.deepEqual(drawn.blocks.map((block) => block.kind), ["image"]);
 
+  // An edit that adds an equation draws it with the math font: the renderer asks for it before
+  // the call, also in a dry run, and asks again after each font that it adds.
+  const equation = {
+    file: "Drafts/blank.docx",
+    dry_run: true,
+    edits: [
+      {
+        op: "add",
+        at: "p1",
+        pos: "after",
+        value:
+          '<w:p><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x</m:t></m:r></m:oMath></w:p>',
+      },
+    ],
+  };
+  assert.deepEqual(toolRenderer.toolNeeds("edit", equation).fonts, []);
+  assert.ok(
+    toolRenderer
+      .toolNeeds("edit", equation, { files: made.written })
+      .fonts.some((need) => need.family === "Cambria Math"),
+    "an edit that adds an equation needs the math font",
+  );
+  const asked = [];
+  const loaded = await loadFontsForCall(
+    toolRenderer,
+    "edit",
+    equation,
+    { files: made.written },
+    async (family) => {
+      asked.push(family);
+      return null;
+    },
+  );
+  assert.deepEqual(loaded, []);
+  assert.ok(asked.includes("Cambria Math"), asked.join(", "));
+  assert.equal(new Set(asked).size, asked.length, "each family is asked once");
+
   // A folder of the host: its Word files at any depth, by their paths under it.
   const folder = await toolRenderer.callTool(
     "convert",
@@ -361,7 +417,7 @@ const reported = await callTool(
       const reply =
         request.method === "POST"
           ? { id: "c1", manage_token: "t1", access_mode: "private" }
-          : { reference: { status: "ready" }, runs: [{ status: "ready", overall_ink_similarity: 0.99 }] };
+          : { reference: { status: "ready" }, runs: [{ status: "ready", mean_page_similarity_ratio: 0.99 }] };
       return new Response(JSON.stringify(reply), { status: request.method === "POST" ? 201 : 200 });
     },
   },

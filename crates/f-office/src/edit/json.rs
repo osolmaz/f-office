@@ -642,43 +642,23 @@ pub fn parse(
     }
     let value: Value =
         serde_json::from_slice(json).map_err(|error| ListError::Json(error.to_string()))?;
-    let (track_changes, entries) = match value {
-        Value::Array(entries) => (None, entries),
-        Value::Object(mut obj) => {
-            if let Some(unknown) = obj
-                .keys()
-                .find(|k| !matches!(k.as_str(), "track_changes" | "edits"))
-            {
-                return Err(ListError::Entry {
-                    index: 0,
-                    fault: EntryFault::UnknownField {
-                        object: None,
-                        field: unknown.clone(),
-                    },
-                });
-            }
-            let track_changes = match obj.remove("track_changes") {
-                None => None,
-                Some(Value::Object(tc)) => Some(
-                    parse_track_changes(&tc, context)
-                        .map_err(|fault| ListError::Entry { index: 0, fault })?,
-                ),
-                Some(_) => {
-                    return Err(ListError::Entry {
-                        index: 0,
-                        fault: EntryFault::NotAnObject {
-                            field: Some("track_changes"),
-                        },
-                    });
-                }
-            };
-            let Some(Value::Array(entries)) = obj.remove("edits") else {
-                return Err(ListError::NotAList);
-            };
-            (track_changes, entries)
+    let (track_changes, entries) = list_parts(&value)?;
+    let track_changes = match track_changes {
+        None => None,
+        Some(Value::Object(tc)) => Some(
+            parse_track_changes(tc, context)
+                .map_err(|fault| ListError::Entry { index: 0, fault })?,
+        ),
+        Some(_) => {
+            return Err(ListError::Entry {
+                index: 0,
+                fault: EntryFault::NotAnObject {
+                    field: Some("track_changes"),
+                },
+            });
         }
-        _ => return Err(ListError::NotAList),
     };
+    let entries = entries.ok_or(ListError::NotAList)?;
     if entries.len() > limits.max_edits {
         return Err(ListError::TooManyEdits {
             limit: limits.max_edits,
@@ -695,6 +675,61 @@ pub fn parse(
         track_changes,
         operations,
     })
+}
+
+/// The parts of the edit list `value` in either of its forms, an array of entries or an object
+/// with `edits` and, if it has one, `track_changes`: the value of `track_changes`, and the
+/// entries, none for an object without an array of `edits` and for a value of another kind.
+///
+/// # Errors
+///
+/// [`ListError::Entry`] for an object with another field.
+fn list_parts(value: &Value) -> Result<(Option<&Value>, Option<&Vec<Value>>), ListError> {
+    match value {
+        Value::Array(entries) => Ok((None, Some(entries))),
+        Value::Object(obj) => {
+            if let Some(unknown) = obj
+                .keys()
+                .find(|k| !matches!(k.as_str(), "track_changes" | "edits"))
+            {
+                return Err(ListError::Entry {
+                    index: 0,
+                    fault: EntryFault::UnknownField {
+                        object: None,
+                        field: unknown.clone(),
+                    },
+                });
+            }
+            let entries = match obj.get("edits") {
+                Some(Value::Array(entries)) => Some(entries),
+                _ => None,
+            };
+            Ok((obj.get("track_changes"), entries))
+        }
+        _ => Ok((None, None)),
+    }
+}
+
+/// The files that the edit list `list` names, which its caller reads, each once, in the order of
+/// the list: the `file` of an entry, whose bytes are a whole part, and the `file` of an `inline`
+/// picture. A list that does not read names none, and [`parse`] refuses it.
+#[must_use]
+pub fn list_files(list: &Value) -> Vec<String> {
+    let Ok((_, Some(entries))) = list_parts(list) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = Vec::new();
+    for entry in entries {
+        let inline = entry.get("inline").and_then(|inline| inline.get("file"));
+        for file in [entry.get("file"), inline].into_iter().flatten() {
+            if let Some(file) = file.as_str()
+                && !files.iter().any(|known| known == file)
+            {
+                files.push(file.to_owned());
+            }
+        }
+    }
+    files
 }
 
 /// Parses a `"track_changes"` object from the envelope form of an edit list.

@@ -32,7 +32,7 @@ use crate::quirks::{
     MissingComplexFont, MissingComplexOthers, MissingFontFallback, MissingFontSets,
     MissingWhiteSpaceGlyph, NonBreakingHyphen, ScriptPlacement, ScriptRoom, ScriptSize,
     ShapedGlyphText, SubstituteFaces, SuffixedFontNames, SymbolText, SyntheticBoldWidth,
-    TextOutlineColor, TextShadows, ThemeEastAsian, UnderlineForms, WrittenWidths,
+    TextOutlineColor, TextShadows, ThemeEastAsian, WrittenWidths,
 };
 use crate::styles::{
     EntrySet, FontClass, FontEntry, FullWidthSpacing, PunctuationKerning, Settings, SpaceBalance,
@@ -933,25 +933,10 @@ impl ShaperSettings {
         (under, through): (Option<Underline>, Option<Strike>),
         change_bar: bool,
     ) -> RunLines {
+        // quirk: UnderlineForms (src/quirks.rs)
         let forms = self.quirks.underline_forms;
-        let under = match under {
-            None | Some(Underline::None) => Underline::None,
-            Some(Underline::Wave | Underline::WavyHeavy | Underline::WavyDouble) => {
-                Underline::Single
-            }
-            Some(kind) => match forms {
-                UnderlineForms::AllSingle => Underline::Single,
-                // quirk: UnderlineForms::ByKind (src/quirks.rs)
-                UnderlineForms::ByKind => kind,
-            },
-        };
-        let through = match through {
-            None | Some(Strike::None) => Strike::None,
-            Some(kind) => match forms {
-                UnderlineForms::AllSingle => Strike::Single,
-                UnderlineForms::ByKind => kind,
-            },
-        };
+        let under = under.map_or(Underline::None, |kind| forms.under(kind));
+        let through = through.map_or(Strike::None, |kind| forms.through(kind));
         RunLines {
             under,
             under_color: None,

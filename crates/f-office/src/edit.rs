@@ -24,7 +24,7 @@ pub use f_office_docx::patch::{
 };
 pub use image::{ImageError, image_file};
 #[cfg(feature = "json")]
-pub use json::{EntryFault, ListContext, ListError, ParsedList, list_schema, parse};
+pub use json::{EntryFault, ListContext, ListError, ParsedList, list_files, list_schema, parse};
 
 use std::collections::HashMap;
 use std::fmt;

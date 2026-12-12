@@ -74,9 +74,10 @@ pub enum BlockFormat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ParagraphFormat {
-    /// The name of its paragraph style as the styles part writes it (`w:name`), such as
-    /// `heading 1`: of the style that its `w:pStyle` names where the part defines it, and else
-    /// of the default paragraph style.
+    /// The name, as the styles part writes it (`w:name`), such as `heading 1`, of the style
+    /// whose formatting it takes: the style that its `w:pStyle` names, or the default paragraph
+    /// style where it names none or where the target takes that one for the ID that it names,
+    /// such as an ID of no paragraph style.
     pub style_name: Option<String>,
     /// Its paragraph formatting.
     pub look: ParagraphLook,

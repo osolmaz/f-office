@@ -14,9 +14,9 @@ use wasm_bindgen::prelude::*;
 
 use crate::review::EditedDocx;
 use crate::source::{ChunkCallbackWriter, JsRandomAccessSource};
-use crate::{
-    Document, Error, FontNeed, OutlineEntry, Renderer, SearchMatch, SearchOptions, TextRun,
-};
+use f_office::FontNeed;
+
+use crate::{Document, Error, OutlineEntry, Renderer, SearchMatch, SearchOptions, TextRun};
 
 /// The JavaScript error of an error: its whole chain, since JavaScript sees only the message.
 fn js(error: &Error) -> JsError {
@@ -586,21 +586,12 @@ impl PageImage {
     pub fn pixels(&self) -> Uint8ClampedArray {
         Uint8ClampedArray::from(self.0.value.data())
     }
-
-    /// The pixels in gray, one byte each, row by row from the top left corner, as a comparison
-    /// with a gray page image reads them: each pixel's luma, 0.299 red, 0.587 green and 0.114
-    /// blue, rounded.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn gray(&self) -> Vec<u8> {
-        self.0.value.to_gray().into_data()
-    }
 }
 
 /// A font that a document's text asks for and the families that the target tries for it.
 #[wasm_bindgen(js_name = FontNeed)]
 #[derive(Debug)]
-pub struct JsFontNeed(FontNeed);
+pub struct JsFontNeed(pub(crate) FontNeed);
 
 #[wasm_bindgen(js_class = FontNeed)]
 impl JsFontNeed {
@@ -820,30 +811,6 @@ mod tests {
         assert_eq!((image.width(), image.height()), (266, 400));
         assert!(ink(&image.0.value) > 0);
         assert_eq!(image.warnings(), Vec::<String>::new());
-    }
-
-    /// The gray pixels of a drawn page are the luma of its RGBA pixels, as a gray page image of
-    /// the same page holds them.
-    #[test]
-    fn gives_the_pixels_in_gray() {
-        let mut renderer = JsRenderer::new();
-        renderer.add_font(CARLITO).unwrap();
-        let document = renderer
-            .open_docx(&docx(TWO_PAGES), None, None, None)
-            .unwrap();
-        let image = document.render_page(0, 96).unwrap();
-        let gray = image.gray();
-        let luma: Vec<u8> = image
-            .0
-            .value
-            .data()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&[r, g, b, _]| f_office_raster::luma(r, g, b))
-            .collect();
-        assert_eq!(gray, luma);
-        assert!(gray.iter().any(|&level| level < 128));
     }
 
     /// The viewer's calls give the sizes, text runs and outline of the Rust API, and the fonts

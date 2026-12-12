@@ -52,13 +52,14 @@ use crate::quirks::{
     BorderSides, BottomBorderSpaceAfter, BoxCorners, BoxLastLine, BoxOutlineLeft, BoxTextTop,
     CellLineTies, ColumnBalanceBefore15, ColumnSeparator, ColumnTopSpace, ColumnWidths,
     ContinuousSectionEnd, DeletedTableTop, FootBorderRoom, FrameFittedWidth, FrameLastBox,
-    FrameLeft, FromLine, HiddenHeaderFooterEnd, HiddenMarkBorders, KashidaJustification,
-    LastPageBalance, LeadingBreakBorders, LeadingBreakSpace, LineWrapBand, LonePageBreakBorders,
-    LowMultipleFoot, MovedBoxTop, MultipleBottomBorder, MultipleTopBorder, PageBreakBeforeSpace,
-    PageBreakEnd, PolygonPlace, PolygonWrap, RestartSide, RightToLeftEdge, RightToLeftEndSpace,
-    RightToLeftSectionColumns, SeenKashidas, SeparatorSpaceAfter, ShareSize, SmartArtLowSpacing,
-    StepEnd, StyleRefNoBreakSpace, StyleRefTrailingSpaces, TabPastEndBefore15, TableJoints,
-    TextBoxClip, TextBoxColumns, TurnedAcrossDots, UnsetCellMargins, VmlBoxOutline, WidowForecast,
+    FrameLastLine, FrameLeft, FrameTop, FrameTwips, FromLine, HiddenHeaderFooterEnd,
+    HiddenMarkBorders, KashidaJustification, LastPageBalance, LeadingBreakBorders,
+    LeadingBreakSpace, LineWrapBand, LonePageBreakBorders, LowMultipleFoot, MovedBoxTop,
+    MultipleBottomBorder, MultipleTopBorder, PageBreakBeforeSpace, PageBreakEnd, PolygonPlace,
+    PolygonWrap, RestartSide, RightToLeftEdge, RightToLeftEndSpace, RightToLeftSectionColumns,
+    SeenKashidas, SeparatorSpaceAfter, ShareSize, SmartArtLowSpacing, StepEnd,
+    StyleRefNoBreakSpace, StyleRefTrailingSpaces, TabPastEndBefore15, TableJoints, TextBoxClip,
+    TextBoxColumns, TurnedAcrossDots, UnsetCellMargins, VmlBoxOutline, WidowForecast,
     WordPerfectJustification,
 };
 use crate::quirks::{
@@ -2500,15 +2501,10 @@ impl SmartArtSpacing {
 
 /// How far the last line of a DrawingML text box's text moves down from the place of its spacing,
 /// from `lines`, the records of the box's lines, and the box's exact top `box_top`, its `height`
-/// and its bottom inset `bottom`: none under `BoxLastLine::Spaced`, and none unless every line of
-/// the box lies outside tables, in single spacing without space before or after, the last line is
-/// of the form [`super::BaselineForm::SingleTop`] or [`super::BaselineForm::SingleBottom`] and
-/// room lies below it. Under `BoxLastLine::RoomBelow` the last line sits below its rounded top
-/// (the exact top rounded to the nearest dot) by the larger of
-/// its exact ascent, rounded, and its bottom less its rounded descent: its bottom lies the
-/// rounded sum of its exact height and the room below it less that room rounded below its top,
-/// and the room runs to the box's text top ([`box_text_top`]) with the height cut to whole
-/// twips, less the bottom inset.
+/// and its bottom inset `bottom`: none under `BoxLastLine::Spaced`, and under
+/// `BoxLastLine::RoomBelow` the [`room_below_drop`] of the lines above the box's text bottom,
+/// which runs to the box's text top ([`box_text_top`]) with the height cut to whole twips, less
+/// the bottom inset.
 pub(in crate::layout) fn box_last_line_drop(
     quirks: &Quirks,
     device: &Device,
@@ -2519,39 +2515,106 @@ pub(in crate::layout) fn box_last_line_drop(
         BoxLastLine::Spaced => Length::ZERO,
         // quirk: BoxLastLine::RoomBelow (src/quirks.rs)
         BoxLastLine::RoomBelow => {
-            let Some(line) = lines.last() else {
-                return Length::ZERO;
-            };
-            let single = line.ascent + line.descent;
             let text_bottom = box_text_top(quirks, box_top)
                 + height.down_to_whole(Length::UNITS_PER_TWIP)
                 - bottom;
-            let room = text_bottom - (line.top + single);
-            let single_spaced = |line: &super::PlacedLine| {
-                line.area == super::LineArea::OutsideTables
-                    && line.spacing == LineSpacing::SINGLE
-                    && line.before == Length::ZERO
-                    && line.after == Length::ZERO
-            };
-            if !lines.iter().all(single_spaced) || room < Length::ZERO {
-                return Length::ZERO;
-            }
-            // Where the spacing puts the baseline below the line's rounded top.
-            let spaced = match line.baseline_form {
-                super::BaselineForm::SingleTop => {
-                    device.rounded_down_baseline((line.ascent, line.descent), single, false)
-                }
-                super::BaselineForm::SingleBottom => {
-                    line.top + line.baseline - device.snap(line.top)
-                }
-                _ => return Length::ZERO,
-            };
-            let line_bottom = device.snap(single + room) - device.snap(room);
-            let offset = device
-                .snap(line.ascent)
-                .max(line_bottom - device.snap(line.descent));
-            offset - spaced
+            room_below_drop(device, lines, text_bottom, Room::Exact)
         }
+    }
+}
+
+/// How far the last line of a frame with a height moves down from the place of its spacing,
+/// from `lines`, the records of the frame's lines, and `height_bottom`, the frame's top plus its
+/// height `w:h`, exact or at least, or `None` for a frame without a height: none under
+/// `FrameLastLine::Spaced` or for such a frame, and under `FrameLastLine::RoomOnDots` the
+/// [`room_below_drop`] of the lines above that bottom on the dots: none where they reach below
+/// it, and no move down where less than a dot of room lies below the line on the dots.
+pub(in crate::layout) fn frame_last_line_drop(
+    quirks: &Quirks,
+    device: &Device,
+    lines: &[super::PlacedLine],
+    height_bottom: Option<Length>,
+) -> Length {
+    match (quirks.frame_last_line, height_bottom) {
+        // quirk: FrameLastLine::RoomOnDots (src/quirks.rs)
+        (FrameLastLine::RoomOnDots, Some(bottom)) => {
+            room_below_drop(device, lines, bottom, Room::OnDots)
+        }
+        _ => Length::ZERO,
+    }
+}
+
+/// How far the last of `lines`, the records of the lines of a box of text that ends at
+/// `text_bottom`, moves down from the place of its spacing by the room below it: none unless
+/// every line lies outside tables, in single spacing ([`takes_single`]) without space before or
+/// after, the last line is of the form [`super::BaselineForm::SingleTop`] or
+/// [`super::BaselineForm::SingleBottom`] and room lies below it. The last line then sits below
+/// its rounded top (the exact top rounded to the nearest dot) by the larger of its exact ascent,
+/// rounded, and its bottom less its rounded descent: its bottom lies the rounded sum of its exact
+/// height and the room below it less that room rounded below its top. Under [`Room::OnDots`],
+/// a line moves down only where the room on the dots is at least a dot too.
+fn room_below_drop(
+    device: &Device,
+    lines: &[super::PlacedLine],
+    text_bottom: Length,
+    counted: Room,
+) -> Length {
+    let Some(line) = lines.last() else {
+        return Length::ZERO;
+    };
+    let single = line.ascent + line.descent;
+    let room = text_bottom - (line.top + single);
+    let single_spaced = |line: &super::PlacedLine| {
+        line.area == super::LineArea::OutsideTables
+            && takes_single(line.spacing, line.ascent + line.descent)
+            && line.before == Length::ZERO
+            && line.after == Length::ZERO
+    };
+    if !lines.iter().all(single_spaced) || room < Length::ZERO {
+        return Length::ZERO;
+    }
+    // Where the spacing puts the baseline below the line's rounded top, and the line's bottom on
+    // the dots.
+    let (spaced, dots_bottom) = match line.baseline_form {
+        super::BaselineForm::SingleTop => (
+            device.rounded_down_baseline((line.ascent, line.descent), single, false),
+            device.snap(line.top) + device.snap(single),
+        ),
+        super::BaselineForm::SingleBottom => (
+            line.top + line.baseline - device.snap(line.top),
+            device.snap(line.top + single),
+        ),
+        _ => return Length::ZERO,
+    };
+    let line_bottom = device.snap(single + room) - device.snap(room);
+    let offset = device
+        .snap(line.ascent)
+        .max(line_bottom - device.snap(line.descent));
+    let drop = offset - spaced;
+    if counted == Room::OnDots && device.snap(text_bottom) - dots_bottom < device.dots(1) {
+        return drop.min(Length::ZERO);
+    }
+    drop
+}
+
+/// Which room below a last line [`room_below_drop`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    /// Room below the line's exact bottom.
+    Exact,
+    /// Room below the line's exact bottom, and at least a dot between the line's bottom on the
+    /// dots and the bottom of the box of text rounded to the nearest dot for a line that the
+    /// room moves down.
+    OnDots,
+}
+
+/// Whether a line of the spacing `spacing` whose single height is `single` is a single line:
+/// one whole line of automatic spacing, or at-least spacing whose minimum is at most `single`,
+/// which leaves the line its single height.
+fn takes_single(spacing: LineSpacing, single: Length) -> bool {
+    match spacing {
+        LineSpacing::AtLeast(minimum) => minimum <= single,
+        _ => spacing == LineSpacing::SINGLE,
     }
 }
 
@@ -2684,6 +2747,29 @@ pub(in crate::layout) fn frame_last_box_bottom(
         // quirk: FrameLastBox::ToFrameBottom (src/quirks.rs)
         FrameLastBox::ToFrameBottom => height_bottom,
         FrameLastBox::ToLastLine => None,
+    }
+}
+
+/// How far a frame placed from `anchor` at an offset down lies above that offset: one twip from
+/// the page or the margin under `FrameTop::TwipHigher`, else none.
+pub(in crate::layout) fn frame_rise(quirks: &Quirks, anchor: Anchor) -> Length {
+    match (quirks.frame_top, anchor) {
+        // quirk: FrameTop::TwipHigher (src/quirks.rs)
+        (FrameTop::TwipHigher, Anchor::Page | Anchor::Margin) => {
+            Length::from_units(Length::UNITS_PER_TWIP)
+        }
+        _ => Length::ZERO,
+    }
+}
+
+/// Whether the cursor starts its twips rest at the top of a frame, as at the body's top at the
+/// top margin: under `FrameTwips::FromTop`, where the top lies at whole twips from the page's
+/// top ([`super::line::height::twips_rest`]); never under `FrameTwips::Unstarted`.
+pub(in crate::layout) fn frame_starts_twips(quirks: &Quirks) -> bool {
+    match quirks.frame_twips {
+        // quirk: FrameTwips::FromTop (src/quirks.rs)
+        FrameTwips::FromTop => true,
+        FrameTwips::Unstarted => false,
     }
 }
 

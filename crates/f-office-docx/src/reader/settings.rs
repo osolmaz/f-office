@@ -31,7 +31,7 @@ use crate::params::{
 };
 use crate::picture::Shape;
 use crate::properties::SavingApplication;
-use crate::props::{Gap, LineSpacing, LineStyle, ListLevel, ParaProps};
+use crate::props::{Gap, LineSpacing, LineStyle, ListLevel, ParaProps, Strike, Underline};
 use crate::quirks::{
     ArtPageBorders, AuthorColors, AutomaticHyphenation, BodyFieldResults, BuiltInList,
     ChartAutomaticTitle, ChartAxisCrossings, ChartAxisTitles, ChartBarVaryColors, ChartBlankPoints,
@@ -44,8 +44,8 @@ use crate::quirks::{
     LinkedStyles, ListLevelReading, Markup, MoveMarks, NumberForms, OwnSeparatorSpacing,
     PageWithoutSection, ParagraphStyleReference, ParagraphsInText, PictureAspect,
     PicturePageBorders, PictureTurns, Quirks, RepeatedNoteId, SavedDateWithoutPicture,
-    SmallPageSides, TemplateTheme, TocLinkStyle, VmlPictureRoom, VmlPreviewRoom, VmlTextPath,
-    ZeroFontSize,
+    SmallPageSides, TemplateTheme, TocLinkStyle, UnderlineForms, VmlPictureRoom, VmlPreviewRoom,
+    VmlTextPath, ZeroFontSize,
 };
 use crate::reader::PartReader;
 use crate::styles::{Styles, TemplateStyles, Theme};
@@ -68,6 +68,7 @@ pub(crate) struct ReaderSettings {
     font_sizes: FontSizes,
     text_children: TextChildren,
     border_styles: BorderStyles,
+    line_kinds: LineKinds,
     page_without_section: PageWithoutSection,
     small_page_sides: SmallPageSides,
     repeated_note_id: RepeatedNoteId,
@@ -117,6 +118,7 @@ impl ReaderSettings {
             font_sizes: FontSizes::of(quirks),
             text_children: TextChildren::of(quirks),
             border_styles: BorderStyles::of(quirks),
+            line_kinds: LineKinds::of(quirks),
             page_without_section: quirks.page_without_section,
             small_page_sides: quirks.small_page_sides,
             repeated_note_id: quirks.repeated_note_id,
@@ -296,6 +298,11 @@ impl ReaderSettings {
     /// How the reader reads the line style of a border side.
     pub(crate) const fn border_styles(self) -> BorderStyles {
         self.border_styles
+    }
+
+    /// How the target draws the kinds of underline and the double line through the text.
+    pub(crate) const fn line_kinds(self) -> LineKinds {
+        self.line_kinds
     }
 
     /// How the target draws a picture whose shape is rotated, and the box that it takes.
@@ -1574,6 +1581,43 @@ fn scale_steps() -> Option<NonZeroU16> {
     u16::try_from(VML_PICTURE_SCALE_STEPS)
         .ok()
         .and_then(NonZeroU16::new)
+}
+
+/// How a target draws the kinds of underline (`w:u`) and the double line through the text
+/// (`w:dstrike`), made from its resolved quirks, so that the reader warns of a kind that the
+/// target draws in another form. Other readers than that of a document's part draw every line
+/// as a single one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LineKinds(UnderlineForms);
+
+impl Default for LineKinds {
+    fn default() -> Self {
+        Self(UnderlineForms::AllSingle)
+    }
+}
+
+impl LineKinds {
+    /// The line kinds of a target under the resolved quirks `quirks`.
+    pub(crate) const fn of(quirks: &Quirks) -> Self {
+        Self(quirks.underline_forms)
+    }
+
+    /// The line kinds of a target whose quirk `UnderlineForms` is `forms`, as the tests choose
+    /// it.
+    #[cfg(test)]
+    pub(crate) const fn with_forms(forms: UnderlineForms) -> Self {
+        Self(forms)
+    }
+
+    /// The underline that the target draws for a run's underline `kind`.
+    pub(crate) const fn drawn_underline(self, kind: Underline) -> Underline {
+        self.0.under(kind)
+    }
+
+    /// The line through the text that the target draws for a run's line `kind`.
+    pub(crate) const fn drawn_strike(self, kind: Strike) -> Strike {
+        self.0.through(kind)
+    }
 }
 
 /// How the reader reads the line style of a border side on a target, made from its resolved

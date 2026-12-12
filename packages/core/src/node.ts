@@ -12,6 +12,7 @@ export {
   Document,
   Drawing,
   loadFontsFor,
+  loadFontsForCall,
   PageImage,
   redline,
   Renderer,

@@ -546,9 +546,24 @@ pub(crate) fn edit(
     if let Some(out) = &out {
         check_extension(out, "docx")?;
     }
+    let request = edit_request(arguments, out, context)?;
+    let done = edit::execute(&request, context, notes)?;
+    let blocks = match (&done.reply.file, done.reply.written) {
+        (Some(file), true) => vec![Block::file(file, DOCX_TYPE)],
+        _ => Vec::new(),
+    };
+    Answer::of(done, blocks)
+}
+
+/// The request of an `edit` call with `arguments` that writes `out`.
+fn edit_request(
+    arguments: EditArguments,
+    out: Option<PathBuf>,
+    context: &Context,
+) -> Result<EditRequest, Failure> {
     let list = serde_json::to_vec(&arguments.edits)
         .map_err(|error| Failure::new(ErrorKind::EditList, format!("edits: {error}")))?;
-    let request = EditRequest {
+    Ok(EditRequest {
         file: resolve(context, &arguments.file)?,
         list: ListInput::Json(list),
         out,
@@ -559,13 +574,7 @@ pub(crate) fn edit(
         date: arguments.date,
         enable_track_revisions: arguments.enable_track_revisions,
         refresh_fields: arguments.refresh_fields,
-    };
-    let done = edit::execute(&request, context, notes)?;
-    let blocks = match (&done.reply.file, done.reply.written) {
-        (Some(file), true) => vec![Block::file(file, DOCX_TYPE)],
-        _ => Vec::new(),
-    };
-    Answer::of(done, blocks)
+    })
 }
 
 /// `redline`: computes a tracked-change redline DOCX from `original` to `revised`.
@@ -576,7 +585,19 @@ pub(crate) fn redline(
 ) -> Result<Answer, Failure> {
     let out = resolve(context, &arguments.out)?;
     check_extension(&out, "docx")?;
-    let request = RedlineRequest {
+    let request = redline_request(arguments, out, context)?;
+    let done = redline::execute(&request, context, notes)?;
+    let blocks = vec![Block::file(&done.reply.file, DOCX_TYPE)];
+    Answer::of(done, blocks)
+}
+
+/// The request of a `redline` call with `arguments` that writes `out`.
+fn redline_request(
+    arguments: RedlineArguments,
+    out: PathBuf,
+    context: &Context,
+) -> Result<RedlineRequest, Failure> {
+    Ok(RedlineRequest {
         original: resolve(context, &arguments.original)?,
         revised: resolve(context, &arguments.revised)?,
         out,
@@ -584,10 +605,45 @@ pub(crate) fn redline(
         date: arguments.date,
         enable_track_revisions: arguments.enable_track_revisions,
         overwrite: arguments.overwrite,
-    };
-    let done = redline::execute(&request, context, notes)?;
-    let blocks = vec![Block::file(&done.reply.file, DOCX_TYPE)];
-    Answer::of(done, blocks)
+    })
+}
+
+/// The package that a call of `tool` with `arguments` makes and lays out, which no file that it
+/// reads holds: the file that `edit` makes of its file, also in a dry run, and the file with the
+/// tracked changes that `redline` makes; none for the other tools, which lay out only the files
+/// that they read. The warnings of the fonts go on `notes`.
+///
+/// # Errors
+///
+/// The error of the arguments when they are not those of the tool; inside, the failure of the
+/// making, as the call fails.
+pub(crate) fn made_package(
+    tool: DocumentTool,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+    context: &Context,
+    notes: &mut dyn Notes,
+) -> Result<Result<Option<Vec<u8>>, Failure>, serde_json::Error> {
+    Ok(match tool {
+        DocumentTool::Edit => {
+            let arguments = EditArguments::deserialize(arguments)?;
+            (edit_request(arguments, None, context))
+                .and_then(|request| edit::edited(&request, context, notes))
+                .map(Some)
+        }
+        DocumentTool::Redline => {
+            let arguments = RedlineArguments::deserialize(arguments)?;
+            let out = arguments.out.clone();
+            (redline_request(arguments, out, context))
+                .and_then(|request| redline::redlined(&request, context))
+                .map(|redlined| Some(redlined.value.docx))
+        }
+        DocumentTool::New
+        | DocumentTool::Read
+        | DocumentTool::Check
+        | DocumentTool::Diff
+        | DocumentTool::Convert
+        | DocumentTool::Report => Ok(None),
+    })
 }
 
 /// `check`: the findings of the package check.
@@ -969,7 +1025,10 @@ impl DocumentTool {
             Self::Edit => {
                 let arguments = EditArguments::deserialize(arguments)?;
                 let folder = arguments.out.as_deref().map(folder_of);
-                CallPaths::of([arguments.file], folder)
+                // The binary parts and the pictures that the list adds come from files.
+                let named =
+                    (f_office::edit::list_files(&arguments.edits).into_iter()).map(PathBuf::from);
+                CallPaths::of(std::iter::once(arguments.file).chain(named), folder)
             }
             Self::Redline => {
                 let arguments = RedlineArguments::deserialize(arguments)?;

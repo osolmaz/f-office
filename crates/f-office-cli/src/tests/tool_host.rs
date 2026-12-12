@@ -80,9 +80,9 @@ fn call(name: &str, arguments: &str, files: ToolFiles, layout: Option<ToolLayout
     done(call_tool(name, arguments, files, layout, noon()).unwrap())
 }
 
-/// What a call of `name` with `arguments` needs.
+/// What a call of `name` with `arguments` needs of a host that gives no files and no layout.
 fn needs(name: &str, arguments: &str) -> ToolNeeds {
-    tool_needs(name, arguments).unwrap()
+    tool_needs(name, arguments, &ToolFiles::new(), None).unwrap()
 }
 
 /// The needs of a call that stands to the layout as `layout`, sends no HTTP request, reads
@@ -96,6 +96,7 @@ fn expect(layout: LayoutNeed, reads: &[&str], folders: &[&str]) -> ToolNeeds {
         folder_reads: Vec::new(),
         folder_extensions: Vec::new(),
         folders: paths(folders),
+        fonts: Vec::new(),
     }
 }
 
@@ -226,16 +227,126 @@ fn tells_what_a_call_that_writes_needs_of_its_host() {
     );
 }
 
+/// The bytes of a PNG file of 96 by 48 pixels, whose header is all that an edit reads.
+fn png() -> Vec<u8> {
+    let mut bytes =
+        b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x60\0\0\0\x30\x08\x02\0\0\0\0\0\0\0".to_vec();
+    bytes.extend_from_slice(b"\0\0\0\0IEND\0\0\0\0");
+    bytes
+}
+
+/// The arguments of an `edit` of `a.docx` into `b.docx` that adds a picture from
+/// `Pictures/chart.png` after the first paragraph and a binary part from `logo.png`.
+const PICTURE_EDIT: &str = r#"{"file": "a.docx", "out": "b.docx", "edits": [
+    {"op": "add", "at": "p1", "pos": "after", "inline": {"file": "Pictures/chart.png", "descr": "A chart"}},
+    {"op": "add", "part": "word/media/logo.png", "file": "logo.png"},
+    {"op": "add", "part": "word/media/logo2.png", "file": "Pictures/chart.png"}
+]}"#;
+
+#[test]
+fn names_the_files_that_an_edit_list_reads_so_that_a_host_gives_them() {
+    let needed = needs("edit", PICTURE_EDIT);
+    assert_eq!(
+        needed,
+        expect(
+            LayoutNeed::Optional,
+            &["a.docx", "Pictures/chart.png", "logo.png"],
+            &[""]
+        )
+    );
+    let mut given = files("a.docx", docx(&paragraph("", "Before")));
+    given.files.push(ToolFile::new("Pictures/chart.png", png()));
+    given.files.push(ToolFile::new("logo.png", png()));
+    let result = call("edit", PICTURE_EDIT, given, None);
+    assert_eq!(reply(&result)["written"], true);
+    assert_eq!(
+        result
+            .written
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["b.docx"]
+    );
+}
+
+/// The arguments of an `edit` of `a.docx` that adds a paragraph of `inner` after the first one,
+/// with the further `options`.
+fn adding(inner: &str, options: &str) -> String {
+    let value = format!("<w:p>{inner}</w:p>");
+    let edits = serde_json::json!([{"op": "add", "at": "p1", "pos": "after", "value": value}]);
+    format!(r#"{{"file": "a.docx", "edits": {edits}, {options}}}"#)
+}
+
+/// An equation of one letter.
+const EQUATION: &str = r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x</m:t></m:r></m:oMath>"#;
+
+/// The families of the fonts that a call of `name` with `arguments` on `given` lays out with and
+/// that the test fonts lack.
+fn lacking(
+    name: &str,
+    arguments: &str,
+    given: &ToolFiles,
+    layout: Option<&ToolLayout>,
+) -> Vec<Option<String>> {
+    let needed = tool_needs(name, arguments, given, layout).unwrap();
+    needed.fonts.into_iter().map(|need| need.family).collect()
+}
+
+#[test]
+fn names_the_fonts_of_the_file_that_an_edit_makes_also_in_a_dry_run() {
+    let given = files("a.docx", docx(&paragraph("", "Before")));
+    let layout = layout();
+    let math = Some("Cambria Math".to_owned());
+    for options in [r#""out": "b.docx""#, r#""dry_run": true"#] {
+        let equation = adding(EQUATION, options);
+        assert!(
+            lacking("edit", &equation, &given, Some(&layout)).contains(&math),
+            "{options}"
+        );
+        let text = adding("<w:r><w:t>After</w:t></w:r>", options);
+        assert!(
+            !lacking("edit", &text, &given, Some(&layout)).contains(&math),
+            "{options}"
+        );
+        // Without the layout or the file, the host gives those first.
+        assert_eq!(
+            lacking("edit", &equation, &given, None),
+            Vec::<Option<String>>::new()
+        );
+        assert_eq!(
+            lacking("edit", &equation, &ToolFiles::new(), Some(&layout)),
+            Vec::<Option<String>>::new()
+        );
+    }
+}
+
+#[test]
+fn names_no_fonts_of_a_call_without_the_layout_and_those_of_the_files_of_one_with_it() {
+    let mut given = files("a.docx", docx(&paragraph("", "Before")));
+    given.files.push(ToolFile::new(
+        "b.docx",
+        docx(&format!("<w:p>{EQUATION}</w:p>")),
+    ));
+    let layout = layout();
+    let math = Some("Cambria Math".to_owned());
+    assert_eq!(
+        lacking("check", r#"{"file": "b.docx"}"#, &given, Some(&layout)),
+        Vec::<Option<String>>::new()
+    );
+    let diff = r#"{"before": "a.docx", "after": "b.docx"}"#;
+    assert!(lacking("diff", diff, &given, Some(&layout)).contains(&math));
+}
+
 #[test]
 fn refuses_an_unknown_tool_and_arguments_of_another_tool() {
     assert_eq!(
-        tool_needs("open", "{}"),
+        tool_needs("open", "{}", &ToolFiles::new(), None),
         Err(ToolCallError::UnknownTool("open".to_owned()))
     );
     for (name, arguments) in [("read", r#"{"path": "a.docx"}"#), ("read", "[]")] {
         assert!(
             matches!(
-                tool_needs(name, arguments),
+                tool_needs(name, arguments, &ToolFiles::new(), None),
                 Err(ToolCallError::Arguments(_))
             ),
             "{name} {arguments}"
@@ -251,7 +362,7 @@ fn refuses_an_unknown_tool_and_arguments_of_another_tool() {
 fn refuses_a_path_out_of_the_store_as_foffice_mcp_refuses_a_bad_path() {
     let arguments = r#"{"file": "../a.docx"}"#;
     assert!(matches!(
-        tool_needs("check", arguments),
+        tool_needs("check", arguments, &ToolFiles::new(), None),
         Err(ToolCallError::Arguments(_))
     ));
     let refused = call("check", arguments, ToolFiles::new(), None);
@@ -740,7 +851,7 @@ fn reports_through_the_requests_that_the_host_sends() {
 
     let ready = serde_json::json!({
         "reference": { "status": "ready", "word_producer": "16.0.20625.20174" },
-        "runs": [{ "status": "ready", "overall_ink_similarity": 0.9925 }]
+        "runs": [{ "status": "ready", "mean_page_similarity_ratio": 0.9925 }]
     });
     let result = done(again.respond(Ok(answered(200, &ready))));
     let reply = reply(&result);
@@ -758,7 +869,7 @@ fn reports_through_the_requests_that_the_host_sends() {
             &serde_json::json!("16.0.20625.20174")
         )
     );
-    assert!((reply["ink_similarity"].as_f64().unwrap() - 0.9925).abs() < 1e-9);
+    assert!((reply["mean_page_similarity"].as_f64().unwrap() - 0.9925).abs() < 1e-9);
     assert_eq!(result.written, Vec::<ToolFile>::new());
 }
 

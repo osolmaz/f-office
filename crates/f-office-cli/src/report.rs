@@ -84,9 +84,10 @@ pub(crate) struct ReportReply {
     pub(crate) page_count: Option<usize>,
     /// Current comparison status (`queued`, `ready`, `failed`, or `timed_out`).
     pub(crate) status: String,
-    /// Overall ink similarity against Word (`0.0..=1.0`) when `--wait` finished.
+    /// The mean page similarity of the pages against Word's (`0.0..=1.0`) when `--wait`
+    /// finished.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) ink_similarity: Option<f64>,
+    pub(crate) mean_page_similarity: Option<f64>,
     /// Microsoft Word producer string reported by the worker, if available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) word_producer: Option<String>,
@@ -264,7 +265,7 @@ impl Exchange {
                     document_sha256: sha,
                     page_count,
                     status: String::from("queued"),
-                    ink_similarity: None,
+                    mean_page_similarity: None,
                     word_producer: None,
                 };
                 if !wait {
@@ -508,7 +509,7 @@ struct PollReference {
 #[derive(Deserialize)]
 struct PollRun {
     status: String,
-    overall_ink_similarity: Option<f64>,
+    mean_page_similarity_ratio: Option<f64>,
 }
 
 /// The URL of the check of `reply`, which `--wait` polls.
@@ -538,7 +539,7 @@ fn apply_poll_result(parsed: &PollCheck, reply: &mut ReportReply) -> bool {
     }
     if let Some(run) = parsed.runs.iter().find(|r| r.status == "ready") {
         reply.status = String::from("ready");
-        reply.ink_similarity = run.overall_ink_similarity;
+        reply.mean_page_similarity = run.mean_page_similarity_ratio;
         return true;
     }
     false
@@ -574,37 +575,49 @@ fn write_agent_reply(reply: &ReportReply, out: &mut Out<'_>) {
 
 fn write_human_reply(reply: &ReportReply, out: &mut Out<'_>) {
     let p = out.palette();
-    out.data(format!("{} {}", p.dim("Check ID:    "), p.bold(&reply.id)));
-    out.data(format!("{} {}", p.dim("Access:      "), reply.access_mode));
     out.data(format!(
         "{} {}",
-        p.dim("Status:      "),
+        p.dim("Check ID:            "),
+        p.bold(&reply.id)
+    ));
+    out.data(format!(
+        "{} {}",
+        p.dim("Access:              "),
+        reply.access_mode
+    ));
+    out.data(format!(
+        "{} {}",
+        p.dim("Status:              "),
         p.accent(&reply.status)
     ));
     out.data(format!(
         "{} {}",
-        p.dim("View URL:    "),
+        p.dim("View URL:            "),
         p.success(&reply.view_url)
     ));
     out.data(format!(
         "{} {}",
-        p.dim("Manage URL:  "),
+        p.dim("Manage URL:          "),
         p.accent(&reply.manage_url)
     ));
-    out.data(format!("{} {}", p.dim("Manage token:"), reply.manage_token));
     out.data(format!(
         "{} {}",
-        p.dim("SHA-256:     "),
+        p.dim("Manage token:        "),
+        reply.manage_token
+    ));
+    out.data(format!(
+        "{} {}",
+        p.dim("SHA-256:             "),
         p.dim(&reply.document_sha256)
     ));
-    if let Some(score) = reply.ink_similarity {
+    if let Some(similarity) = reply.mean_page_similarity {
         out.data(format!(
             "{} {}",
-            p.dim("Ink match:   "),
-            p.success(format_args!("{:.2}%", score * 100.0))
+            p.dim("Mean page similarity:"),
+            p.success(format_args!("{:.2}%", similarity * 100.0))
         ));
     }
     if let Some(word) = &reply.word_producer {
-        out.data(format!("{} {word}", p.dim("Word version:")));
+        out.data(format!("{} {word}", p.dim("Word version:        ")));
     }
 }

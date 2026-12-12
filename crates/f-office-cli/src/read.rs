@@ -212,9 +212,10 @@ pub(crate) enum Block {
         pages: Option<PageRange>,
         /// The ID of its paragraph style (w:styleId), if it names one.
         style: Option<String>,
-        /// The name of the style that it takes, as the styles part writes it (w:name), such as
-        /// "heading 1", when it names a style: the default paragraph style's where the part
-        /// defines no style of that ID.
+        /// The name of the style whose formatting it takes, as the styles part writes it
+        /// (w:name), such as "heading 1", when it names a style: the style of that ID, or the
+        /// default paragraph style where the target takes that one for the ID, such as an ID of
+        /// no paragraph style.
         #[serde(skip_serializing_if = "Option::is_none")]
         style_name: Option<String>,
         /// Its text.

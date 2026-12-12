@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use f_office::MarkupMode;
-use f_office::edit::TrackChanges;
+use f_office::edit::{Edited, TrackChanges};
+use f_office::{MarkupMode, Warned};
 use serde::Serialize;
 
 use crate::Done;
@@ -78,6 +78,25 @@ pub(crate) fn run(args: &RedlineArgs, context: &Context, out: &mut Out<'_>) -> R
     Ok(())
 }
 
+/// The package with the tracked changes from the original file of `request` to its revised
+/// file, before the check and without writing it: the file that the call lays out in all markup.
+///
+/// # Errors
+///
+/// When a file cannot be read or the redline cannot be made.
+pub(crate) fn redlined(
+    request: &RedlineRequest,
+    context: &Context,
+) -> Result<Warned<Edited>, Failure> {
+    let original = document::read(&request.original, context)?;
+    let revised = document::read(&request.revised, context)?;
+    let mut track = TrackChanges::new(request.author.clone());
+    track.date.clone_from(&request.date);
+    track.enable_in_settings = request.enable_track_revisions;
+    f_office::redline(&original, &revised, &track, context.limits)
+        .map_err(|error| failure_of_edit(&request.original, &error))
+}
+
 /// Computes the tracked-changes redline from `request.original` to `request.revised` and writes
 /// `request.out`.
 ///
@@ -101,15 +120,7 @@ pub(crate) fn execute(
         Choice::Out,
     )?;
 
-    let original = document::read(&request.original, context)?;
-    let revised = document::read(&request.revised, context)?;
-    let mut track = TrackChanges::new(request.author.clone());
-    track.date.clone_from(&request.date);
-    track.enable_in_settings = request.enable_track_revisions;
-
-    let edited = f_office::redline(&original, &revised, &track, context.limits)
-        .map_err(|error| failure_of_edit(&request.original, &error))?;
-
+    let edited = redlined(request, context)?;
     let layered = context.layered()?;
     let fonts = context.layout_fonts(notes)?;
     let opened = document::opened_bytes(

@@ -1,8 +1,8 @@
 //! Tests of what a viewer reads from a document.
 
-use f_office::Options;
+use f_office::{FontNeed, Options, font_needs};
 
-use super::{FontNeed, OutlineEntry, RunGlyph, TextRun, font_needs};
+use super::{OutlineEntry, RunGlyph, TextRun};
 use crate::testing::{CARLITO, TWO_PAGES, docx};
 use crate::{Error, Renderer};
 
@@ -22,7 +22,7 @@ fn paragraph(ppr: &str, text: &str) -> String {
 #[test]
 fn says_once_each_font_that_the_text_asks_for_before_any_font_is_added() {
     let needs = Renderer::fonts_needed(&docx(TWO_PAGES), &Options::default()).unwrap();
-    let [FontNeed { family, tried }] = needs.as_slice() else {
+    let [FontNeed { family, tried, .. }] = needs.as_slice() else {
         panic!("{needs:?}");
     };
     assert_eq!(family.as_deref(), Some("Calibri"));

@@ -111,7 +111,7 @@ Add `f-office` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-f-office = "0.7"
+f-office = "0.8"
 ```
 
 ```rust

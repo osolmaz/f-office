@@ -15,6 +15,7 @@ import wasmInit, {
   type TextRun as RawTextRun,
   type ToolBlock as RawToolBlock,
   type ToolCall as RawToolCall,
+  type ToolNeeds as RawToolNeeds,
   type ToolResult as RawToolResult,
 } from "./wasm/f_office_wasm.js";
 
@@ -525,6 +526,29 @@ export class Renderer implements Disposable {
     );
   }
 
+  /**
+   * What a call of the base tool `name` of `foffice` with `args` on `files` needs of the host,
+   * as `toolNeeds()` gives it, with the fonts that its layout looks for and that this renderer
+   * lacks: those of the Word files of `files` and of the file that the call makes, such as the
+   * file of `edit`. The host gives the files of `reads`, adds a face of each font that it can get
+   * and asks again, until nothing that it can get is missing; `loadFontsForCall()` does it for
+   * the fonts. This rejects as `callTool()` does.
+   */
+  toolNeeds(
+    name: string,
+    args: Record<string, unknown>,
+    files?: ToolCallFiles,
+  ): ToolNeeds {
+    const rawFiles = rawToolFiles(files);
+    try {
+      return unwrapToolNeeds(
+        this.#raw.toolNeeds(name, JSON.stringify(args), rawFiles),
+      );
+    } finally {
+      rawFiles.free();
+    }
+  }
+
   /** Releases WebAssembly memory held by this renderer. */
   free(): void {
     this.#raw.free();
@@ -533,6 +557,48 @@ export class Renderer implements Disposable {
   [Symbol.dispose](): void {
     this.free();
   }
+}
+
+/**
+ * Fetches, for each need of `needs`, the first family of its `tried` list that `fetchFont` gives,
+ * and adds its faces to `renderer`, trying each family once across calls that share `attempted`;
+ * pushes each family that it added to `added` and gives how many it added.
+ */
+async function fetchFontNeeds(
+  renderer: Renderer,
+  needs: FontNeed[],
+  fetchFont: FontFetcher,
+  attempted: Set<string>,
+  added: string[],
+): Promise<number> {
+  let addedHere = 0;
+  for (const need of needs) {
+    for (const family of need.tried) {
+      const key = family.toLowerCase();
+      if (attempted.has(key)) {
+        continue;
+      }
+      attempted.add(key);
+      const result = await fetchFont(family);
+      if (!result) {
+        continue;
+      }
+      const files = Array.isArray(result) ? result : [result];
+      let loaded = false;
+      for (const bytes of files) {
+        if (bytes.byteLength > 0) {
+          renderer.addFont(bytes);
+          loaded = true;
+        }
+      }
+      if (loaded) {
+        added.push(family);
+        addedHere += 1;
+        break;
+      }
+    }
+  }
+  return addedHere;
 }
 
 /**
@@ -549,38 +615,13 @@ export async function loadFontsFor(
   const attempted = new Set<string>();
   const added: string[] = [];
 
-  const fetchNeeds = async (needs: FontNeed[]): Promise<number> => {
-    let addedHere = 0;
-    for (const need of needs) {
-      for (const family of need.tried) {
-        const key = family.toLowerCase();
-        if (attempted.has(key)) {
-          continue;
-        }
-        attempted.add(key);
-        const result = await fetchFont(family);
-        if (!result) {
-          continue;
-        }
-        const files = Array.isArray(result) ? result : [result];
-        let loaded = false;
-        for (const bytes of files) {
-          if (bytes.byteLength > 0) {
-            renderer.addFont(bytes);
-            loaded = true;
-          }
-        }
-        if (loaded) {
-          added.push(family);
-          addedHere += 1;
-          break;
-        }
-      }
-    }
-    return addedHere;
-  };
-
-  await fetchNeeds(Renderer.fontsNeeded(docx, target));
+  await fetchFontNeeds(
+    renderer,
+    Renderer.fontsNeeded(docx, target),
+    fetchFont,
+    attempted,
+    added,
+  );
 
   // Second pass catches fallback fonts requested for glyphs absent from the primary fonts.
   for (let pass = 0; pass < 3; pass += 1) {
@@ -594,13 +635,44 @@ export async function loadFontsFor(
     if (remaining.length === 0) {
       break;
     }
-    const newlyAdded = await fetchNeeds(remaining);
+    const newlyAdded = await fetchFontNeeds(
+      renderer,
+      remaining,
+      fetchFont,
+      attempted,
+      added,
+    );
     if (newlyAdded === 0) {
       break;
     }
   }
 
   return added;
+}
+
+/**
+ * Fetches the fonts that a call of the base tool `name` with `args` on `files` lays out with and
+ * that `renderer` lacks, each family once via `fetchFont`, and adds them to `renderer`: it asks
+ * `renderer.toolNeeds()` and fetches the fonts that it names, and asks again until it names no
+ * family that it has not tried. So the call draws with every font that it needs, also the fonts
+ * of the file that it makes, such as the math font of an equation that `edit` adds. Gives the
+ * families that it added.
+ */
+export async function loadFontsForCall(
+  renderer: Renderer,
+  name: string,
+  args: Record<string, unknown>,
+  files: ToolCallFiles | undefined,
+  fetchFont: FontFetcher,
+): Promise<string[]> {
+  const attempted = new Set<string>();
+  const added: string[] = [];
+  for (;;) {
+    const needs = renderer.toolNeeds(name, args, files).fonts;
+    if ((await fetchFontNeeds(renderer, needs, fetchFont, attempted, added)) === 0) {
+      return added;
+    }
+  }
 }
 
 /**
@@ -657,13 +729,18 @@ export function redline(
 /**
  * What a call of the base tool `name` of `foffice` with `args` needs of its host: how it stands to
  * the layout of the pages, which needs fonts, whether it sends HTTP requests, the files that it
- * reads and the folders that it may write into.
+ * reads and the folders that it may write into. Its fonts are none: `Renderer.toolNeeds()` gives
+ * them.
  */
 export function toolNeeds(
   name: string,
   args: Record<string, unknown>,
 ): ToolNeeds {
-  const raw = rawToolNeeds(name, JSON.stringify(args));
+  return unwrapToolNeeds(rawToolNeeds(name, JSON.stringify(args)));
+}
+
+/** The needs of `raw`, with the WebAssembly memory of `raw` released. */
+function unwrapToolNeeds(raw: RawToolNeeds): ToolNeeds {
   try {
     return {
       layout: layoutNeed(raw.layout),
@@ -672,6 +749,7 @@ export function toolNeeds(
       folderReads: raw.folderReads,
       folderExtensions: raw.folderExtensions,
       folders: raw.folders,
+      fonts: unwrapFontNeeds(raw.fonts),
     };
   } finally {
     raw.free();

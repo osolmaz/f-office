@@ -29,7 +29,8 @@ use crate::chart::MissingFlags;
 use crate::ns::{V, W};
 use crate::props::{ListRef, ParaProps};
 use crate::reader::settings::{
-    BorderStyles, FontSizes, ListLevels, NumberFormats, TextChildren, TurnedPictures, VmlSizes,
+    BorderStyles, FontSizes, LineKinds, ListLevels, NumberFormats, TextChildren, TurnedPictures,
+    VmlSizes,
 };
 use crate::styles::Styles;
 use crate::warnings::{
@@ -148,6 +149,11 @@ pub(crate) struct PartReader<'d> {
     /// for a part of a document ([`crate::parts::read_with`]), and with a large gap style as
     /// one line for other readers.
     border_styles: BorderStyles,
+    /// How the part's target draws the kinds of underline and the double line through the text,
+    /// which the reader warns of where the target draws another form: as the document's target
+    /// draws them, for a part of a document ([`crate::parts::read_with`]), and every one as a
+    /// single line for other readers.
+    line_kinds: LineKinds,
     /// How the part draws a picture whose shape is rotated, and the box that it takes: as the
     /// document's target does, for a part of a document ([`crate::parts::read_with`]), and by
     /// whole quarter turns in the frame's room for other readers.
@@ -242,6 +248,7 @@ impl<'d> PartReader<'d> {
             font_sizes: FontSizes::default(),
             text_children: TextChildren::default(),
             border_styles: BorderStyles::default(),
+            line_kinds: LineKinds::default(),
             turned_pictures: TurnedPictures::default(),
             saved_date_picture: None,
             missing_chart_flags: MissingFlags::Unknown,
@@ -406,6 +413,7 @@ impl<'d> PartReader<'d> {
             .with_font_sizes(self.font_sizes)
             .with_text_children(self.text_children)
             .with_border_styles(self.border_styles)
+            .with_line_kinds(self.line_kinds)
             .with_turned_pictures(self.turned_pictures)
             .with_saved_date_picture(self.saved_date_picture)
             .with_missing_chart_flags(self.missing_chart_flags)
@@ -582,6 +590,19 @@ impl<'d> PartReader<'d> {
     /// How the part reads the line style of a border side.
     pub(crate) const fn border_styles(&self) -> BorderStyles {
         self.border_styles
+    }
+
+    /// The reader, whose target draws the kinds of underline and the double line through the
+    /// text as `kinds` says.
+    #[must_use]
+    pub(crate) const fn with_line_kinds(mut self, kinds: LineKinds) -> Self {
+        self.line_kinds = kinds;
+        self
+    }
+
+    /// How the part's target draws the kinds of underline and the double line through the text.
+    pub(crate) const fn line_kinds(&self) -> LineKinds {
+        self.line_kinds
     }
 
     /// The reader, which draws a picture whose shape is rotated as `turns` says.

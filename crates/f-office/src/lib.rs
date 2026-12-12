@@ -12,6 +12,7 @@ mod block_formats;
 pub mod edit;
 mod export;
 mod fidelity;
+mod font_needs;
 mod incremental;
 mod outline;
 pub mod package_check;
@@ -30,6 +31,7 @@ pub use fidelity::{
     FidelityLevel, FidelityReport, FontMatchKind, FontStatus, MissingGlyphGroup, Omission,
     OmissionDetail, OmissionKind,
 };
+pub use font_needs::{FontNeed, font_needs};
 pub use incremental::{LayoutContinuation, LayoutProgress, PreparedDocument};
 pub use outline::OutlineEntry;
 pub use redline::redline;

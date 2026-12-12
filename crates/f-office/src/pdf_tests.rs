@@ -2,7 +2,7 @@
 //! `f-office-raster` draws.
 
 use f_office_docx::testing::{self, WordParts as _};
-use f_office_raster::{GrayPixmap, Pixmap};
+use f_office_raster::Pixmap;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -27,8 +27,8 @@ fn docx(body: &str) -> Vec<u8> {
     testing::docx(body).plain_styles().zip().unwrap()
 }
 
-/// Draws each page of a PDF with hayro at [`DPI`], in gray.
-fn draw_pdf(pdf: &[u8], render_settings: RenderSettings) -> Vec<GrayPixmap> {
+/// Draws each page of a PDF with hayro at [`DPI`] on white.
+fn draw_pdf(pdf: &[u8], render_settings: RenderSettings) -> Vec<Pixmap> {
     let pdf = Pdf::new(pdf.to_vec()).unwrap();
     let cache = RenderCache::new();
     let scale = 2.0;
@@ -42,33 +42,35 @@ fn draw_pdf(pdf: &[u8], render_settings: RenderSettings) -> Vec<GrayPixmap> {
         .map(|page| {
             let settings = InterpreterSettings::default();
             let drawn = hayro::render(page, &cache, &settings, &render_settings, &pixmap_settings);
-            let rgba = Pixmap::new(
+            Pixmap::new(
                 u32::from(drawn.width()),
                 u32::from(drawn.height()),
                 drawn.data_as_u8_slice().to_vec(),
             )
-            .unwrap();
-            rgba.to_gray()
+            .unwrap()
         })
         .collect()
 }
 
-/// The ink Jaccard of two images of one size: pixels with gray below 128 in both, divided by
-/// pixels with gray below 128 in either.
-fn ink_jaccard(first: &GrayPixmap, second: &GrayPixmap) -> f64 {
+/// The page similarity of two images of one size. The ink of a channel is 255 less its value;
+/// the similarity is the sum of the smaller ink of the two images over every pixel and every
+/// channel of red, green and blue, divided by the sum of the larger ink. Alpha is ignored.
+fn page_similarity(first: &Pixmap, second: &Pixmap) -> f64 {
     assert_eq!(
         (first.width(), first.height()),
         (second.width(), second.height())
     );
-    let ink = |gray: &u8| *gray < 128;
-    let pairs = first.data().iter().zip(second.data());
-    let (both, either) = pairs.fold((0_u32, 0_u32), |(both, either), (a, b)| {
-        (
-            both + u32::from(ink(a) && ink(b)),
-            either + u32::from(ink(a) || ink(b)),
-        )
+    let pairs = channel_inks(first).zip(channel_inks(second));
+    let (smaller, larger) = pairs.fold((0_u32, 0_u32), |(smaller, larger), (a, b)| {
+        (smaller + a.min(b), larger + a.max(b))
     });
-    f64::from(both) / f64::from(either)
+    f64::from(smaller) / f64::from(larger)
+}
+
+/// The ink of each red, green and blue value of an image, pixel by pixel: 255 less the value.
+fn channel_inks(pixmap: &Pixmap) -> impl Iterator<Item = u32> + '_ {
+    let pixels = pixmap.data().as_chunks::<4>().0.iter();
+    pixels.flat_map(|pixel| pixel[..3].iter().map(|&value| u32::from(255 - value)))
 }
 
 /// The one-page sample is 9,344 bytes, most of which is the subset of Carlito. The whole font
@@ -87,9 +89,9 @@ fn writes_the_pages_of_a_docx_file_with_a_font_subset() {
     assert_eq!(Pdf::new(pdf).unwrap().pages().len(), document.page_count());
 }
 
-/// Returns the ink Jaccard of each page as hayro draws the PDF with `settings` and as
+/// Returns the page similarity of each page as hayro draws the PDF with `settings` and as
 /// `f-office-raster` draws the display list, both at 144 DPI.
-fn jaccards_against_the_raster(settings: RenderSettings) -> Vec<f64> {
+fn similarities_against_the_raster(settings: RenderSettings) -> Vec<f64> {
     let fonts = carlito();
     let file = docx(&body());
     let document = Document::open(&file, &fonts, &Options::base())
@@ -103,26 +105,26 @@ fn jaccards_against_the_raster(settings: RenderSettings) -> Vec<f64> {
             let raster = f_office_raster::render_page(page, &fonts, DPI)
                 .unwrap()
                 .value;
-            ink_jaccard(&raster.to_gray(), from_pdf)
+            page_similarity(&raster, from_pdf)
         })
         .collect()
 }
 
-/// With hayro's default settings, the ink Jaccard against
-/// `f-office-raster` is 0.817 on the sample page, not 1, because the two rasterizers differ.
-/// hayro hints the glyph outlines and caches the pixels of each glyph, which both move glyph
-/// edges onto other pixels, while `f-office-raster` fills unhinted outlines at their exact
-/// positions. With hayro's hinting on and its cache off the Jaccard is 0.810, and with hinting
-/// off and the cache on it is 0.835.
+/// With hayro's default settings, the page similarity against `f-office-raster` is 0.822 on the
+/// sample page, not 1, because the two rasterizers differ. hayro hints the glyph outlines and
+/// caches the pixels of each glyph, which both move glyph edges onto other pixels, while
+/// `f-office-raster` fills unhinted outlines at their exact positions. With hayro's hinting on
+/// and its cache off the page similarity is 0.829, and with hinting off and the cache on it is
+/// 0.848.
 #[test]
 fn draws_like_the_raster_of_the_display_list_with_default_hayro_settings() {
-    for jaccard in jaccards_against_the_raster(RenderSettings::default()) {
-        assert!((0.78..0.86).contains(&jaccard), "{jaccard}");
+    for similarity in similarities_against_the_raster(RenderSettings::default()) {
+        assert!((0.78..0.86).contains(&similarity), "{similarity}");
     }
 }
 
 /// With hayro's hinting and glyph cache off, both rasterizers fill the same unhinted outlines at
-/// the same positions, and the ink Jaccard is 0.9998 on the sample page. This shows that the
+/// the same positions, and the page similarity is 0.9999 on the sample page. This shows that the
 /// PDF puts every glyph and rectangle where the display list puts it.
 #[test]
 fn draws_like_the_raster_of_the_display_list_without_hinting() {
@@ -131,8 +133,8 @@ fn draws_like_the_raster_of_the_display_list_without_hinting() {
         glyph_caching: false,
         ..RenderSettings::default()
     };
-    for jaccard in jaccards_against_the_raster(plain) {
-        assert!(jaccard > 0.995, "{jaccard}");
+    for similarity in similarities_against_the_raster(plain) {
+        assert!(similarity > 0.995, "{similarity}");
     }
 }
 
@@ -197,7 +199,7 @@ fn opens_and_renders_obfuscated_odttf_embedded_font_without_mutating_base_font_d
         f_office_raster::render_page(opened.value.page(0).unwrap(), opened.value.fonts(), DPI)
             .unwrap()
             .value;
-    assert!(ink_jaccard(&raster.to_gray(), &drawn[0]) > 0.995);
+    assert!(page_similarity(&raster, &drawn[0]) > 0.995);
 }
 
 #[test]
@@ -210,7 +212,7 @@ fn incremental_open_and_font_needs_use_embedded_odttf_fonts() {
     assert!(
         !needs
             .iter()
-            .any(|(asked, _)| asked.as_deref() == Some("Carlito")),
+            .any(|need| need.family.as_deref() == Some("Carlito")),
         "embedded font should not appear in font_needs: {needs:?}"
     );
 

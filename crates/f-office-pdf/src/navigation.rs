@@ -3,6 +3,8 @@
 
 use std::io::Write;
 
+#[cfg(feature = "development")]
+use f_office_paint::ContentHasher;
 use f_office_units::Length;
 use pdf_writer::types::{ActionType, AnnotationType};
 use pdf_writer::{Chunk, Finish, Name, Null, Rect, Ref, Str, TextStr};
@@ -128,6 +130,69 @@ impl PdfNavigation {
     #[must_use]
     pub const fn new(links: Vec<PdfLink>, outlines: Vec<PdfOutlineItem>) -> Self {
         Self { links, outlines }
+    }
+
+    /// Feeds every field of the links and the outline into `hasher` in canonical byte order,
+    /// as [`f_office_paint::DisplayList::feed_content`] feeds the pages, so that a digest of
+    /// both covers all that the writer takes from a laid-out document besides its fonts.
+    #[cfg(feature = "development")]
+    pub fn feed_content(&self, hasher: &mut impl ContentHasher) {
+        let Self { links, outlines } = self;
+        hasher.update_usize(links.len());
+        for link in links {
+            feed_link(hasher, link);
+        }
+        hasher.update_usize(outlines.len());
+        for item in outlines {
+            let PdfOutlineItem {
+                level,
+                title,
+                destination,
+            } = item;
+            hasher.update(&[*level]);
+            hasher.update_str(title);
+            feed_destination(hasher, *destination);
+        }
+    }
+}
+
+#[cfg(feature = "development")]
+fn feed_link(hasher: &mut impl ContentHasher, link: &PdfLink) {
+    let PdfLink { page, rect, target } = link;
+    hasher.update_usize(*page);
+    let PdfRect {
+        x,
+        y,
+        width,
+        height,
+    } = *rect;
+    for length in [x, y, width, height] {
+        hasher.update(&length.units().to_le_bytes());
+    }
+    match target {
+        PdfLinkTarget::Uri(uri) => {
+            hasher.update(&[0]);
+            hasher.update_str(uri);
+        }
+        PdfLinkTarget::Destination(destination) => {
+            hasher.update(&[1]);
+            feed_destination(hasher, *destination);
+        }
+    }
+}
+
+#[cfg(feature = "development")]
+fn feed_destination(hasher: &mut impl ContentHasher, destination: PdfDestination) {
+    let PdfDestination { page, left, top } = destination;
+    hasher.update_usize(page);
+    for length in [left, top] {
+        match length {
+            Some(length) => {
+                hasher.update(&[1]);
+                hasher.update(&length.units().to_le_bytes());
+            }
+            None => hasher.update(&[0]),
+        }
     }
 }
 

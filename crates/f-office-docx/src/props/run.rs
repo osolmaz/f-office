@@ -12,7 +12,7 @@ use super::color::{HIGHLIGHT, Highlight, parse_color, read_text_color, read_unde
 use super::{Color, SetIn, overlay, read_shading};
 use crate::ns::{W, W14};
 use crate::on_off::{self, off_also_for_none};
-use crate::reader::PartReader;
+use crate::reader::{PartReader, attribute};
 use crate::warnings::Feature;
 
 /// A font named directly or through the theme.
@@ -1659,6 +1659,7 @@ impl RunProps {
     /// `w:themeShade`) of a `w:u` element independently so omitted attributes inherit on overlay.
     fn read_underline(&mut self, reader: &mut PartReader, child: NodeId) {
         if let Some(under) = reader.enumeration(child, "val", UNDERLINE) {
+            warn_of_underline_form(reader, child, under);
             self.underline = Some(under);
         }
         if let Some(color) = read_underline_color(reader, child) {
@@ -1828,6 +1829,21 @@ fn font_ref(reader: &mut PartReader, node: NodeId, slot: &str) -> Option<FontRef
         })
 }
 
+/// Warns that the underline `kind` of the `w:u` element `node` is drawn as another value where
+/// the part's target draws it in another form, such as a single underline.
+fn warn_of_underline_form(reader: &mut PartReader, node: NodeId, kind: Underline) {
+    if reader.line_kinds().drawn_underline(kind) == kind {
+        return;
+    }
+    if let Some((_, spelling, _)) = reader
+        .doc
+        .attribute(node, Some(W), "val")
+        .and_then(|name| UNDERLINE.find(name))
+    {
+        reader.not_supported(node, attribute("val"), spelling);
+    }
+}
+
 /// A kind of underline (`ST_Underline`, ECMA-376 Part 1, 17.18.99). A target whose quirk
 /// `UnderlineForms` is `ByKind` draws each kind in its own form; the others draw every kind
 /// but `None` as a single underline.
@@ -1874,28 +1890,28 @@ pub enum Underline {
 }
 
 /// `ST_Underline` of a run's `w:u`. Text outside the type counts as missing, so the run takes
-/// its style's underline, where F-Office drew it as a single underline before. The kinds other
-/// than `single` and `none` read as drawn as another value, because only a target whose quirk
-/// `UnderlineForms` is `ByKind` draws them in their own form, and the waves on none.
+/// its style's underline, where F-Office drew it as a single underline before. The reader of a
+/// run warns of a kind that the part's target draws in another form, such as the waves, which
+/// every target draws as a single underline.
 pub(crate) const UNDERLINE: &Values<Underline> = &Values::new(&[
     own("single", Underline::Single),
     own("none", Underline::None),
-    another("words", Underline::Words),
-    another("double", Underline::Double),
-    another("thick", Underline::Thick),
-    another("dotted", Underline::Dotted),
-    another("dottedHeavy", Underline::DottedHeavy),
-    another("dash", Underline::Dash),
-    another("dashedHeavy", Underline::DashedHeavy),
-    another("dashLong", Underline::DashLong),
-    another("dashLongHeavy", Underline::DashLongHeavy),
-    another("dotDash", Underline::DotDash),
-    another("dashDotHeavy", Underline::DashDotHeavy),
-    another("dotDotDash", Underline::DotDotDash),
-    another("dashDotDotHeavy", Underline::DashDotDotHeavy),
-    another("wave", Underline::Wave),
-    another("wavyHeavy", Underline::WavyHeavy),
-    another("wavyDouble", Underline::WavyDouble),
+    own("words", Underline::Words),
+    own("double", Underline::Double),
+    own("thick", Underline::Thick),
+    own("dotted", Underline::Dotted),
+    own("dottedHeavy", Underline::DottedHeavy),
+    own("dash", Underline::Dash),
+    own("dashedHeavy", Underline::DashedHeavy),
+    own("dashLong", Underline::DashLong),
+    own("dashLongHeavy", Underline::DashLongHeavy),
+    own("dotDash", Underline::DotDash),
+    own("dashDotHeavy", Underline::DashDotHeavy),
+    own("dotDotDash", Underline::DotDotDash),
+    own("dashDotDotHeavy", Underline::DashDotDotHeavy),
+    own("wave", Underline::Wave),
+    own("wavyHeavy", Underline::WavyHeavy),
+    own("wavyDouble", Underline::WavyDouble),
 ]);
 
 /// The line through a run's text.
@@ -1968,7 +1984,8 @@ const EMPHASIS_MARKS: [&str; 4] = ["dot", "comma", "circle", "underDot"];
 /// The unsupported property of the run property `node`, a WordprocessingML element of the name
 /// `local`, if it is one, and whether it shows its feature: an outline, a shadow, an emboss or
 /// an imprint that is on (ECMA-376 Part 1, 17.3.2.23, 17.3.2.31, 17.3.2.13, 17.3.2.18), a
-/// double strike that is on (17.3.2.9), an emphasis mark (17.3.2.12), and two lines in one or
+/// double strike that is on where the part's target draws it as a single strike (17.3.2.9), an
+/// emphasis mark (17.3.2.12), and two lines in one or
 /// text turned in its line (17.3.2.10).
 fn unsupported_property(
     reader: &mut PartReader,
@@ -1983,7 +2000,10 @@ fn unsupported_property(
         "shadow" => (UnsupportedProperty::Shadow, on()),
         "emboss" => (UnsupportedProperty::Emboss, on()),
         "imprint" => (UnsupportedProperty::Imprint, on()),
-        "dstrike" => (UnsupportedProperty::DoubleStrike, on()),
+        "dstrike" => (
+            UnsupportedProperty::DoubleStrike,
+            on() && reader.line_kinds().drawn_strike(Strike::Double) != Strike::Double,
+        ),
         "em" => (
             UnsupportedProperty::Emphasis,
             value().is_some_and(|mark| EMPHASIS_MARKS.contains(&mark)),

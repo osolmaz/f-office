@@ -19,7 +19,9 @@ use f_office_raster::{Pixmap, RasterError, Rasterizer, Warned};
 /// while avoiding repeated image decodes across adjacent tiles and pages.
 const WASM_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
-use crate::content::{self, FontNeed, OutlineEntry, TextRun};
+use f_office::FontNeed;
+
+use crate::content::{self, OutlineEntry, TextRun};
 use crate::search::{self, SearchMatch, SearchOptions};
 
 /// Why a call failed.
@@ -341,11 +343,7 @@ impl Renderer {
     ) -> Result<Vec<FontNeed>, Error> {
         let prepared =
             f_office::PreparedDocument::open_source(source, options).map_err(Error::Docx)?;
-        Ok(prepared
-            .font_needs()
-            .into_iter()
-            .map(|(family, tried)| FontNeed { family, tried })
-            .collect())
+        Ok(prepared.font_needs())
     }
 
     /// Returns the fonts that a DOCX file asks for under the target of `options`, for its text,
@@ -360,11 +358,7 @@ impl Renderer {
     /// Returns an error when the data is not a DOCX file that F-Office can read.
     pub fn fonts_needed(docx: &[u8], options: &Options) -> Result<Vec<FontNeed>, Error> {
         let prepared = f_office::PreparedDocument::open(docx, options).map_err(Error::Docx)?;
-        Ok(prepared
-            .font_needs()
-            .into_iter()
-            .map(|(family, tried)| FontNeed { family, tried })
-            .collect())
+        Ok(prepared.font_needs())
     }
 }
 
@@ -399,7 +393,7 @@ impl Document {
     /// once the needs give no font that it has not added.
     #[must_use]
     pub fn font_needs(&self) -> Vec<FontNeed> {
-        content::font_needs(&self.warnings)
+        f_office::font_needs(&self.warnings)
     }
 
     /// Returns the number of pages.

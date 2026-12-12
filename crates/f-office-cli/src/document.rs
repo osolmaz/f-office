@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use f_office::{
-    BlockFormats, CommentInfo, Document, FontDatabase, MarkupMode, Options, Page, RandomAccessRead,
-    Revision, TextBlock, UnlaidDocument, Warned,
+    BlockFormats, CommentInfo, Document, FontDatabase, FontNeed, MarkupMode, Options, Page,
+    RandomAccessRead, Revision, TextBlock, UnlaidDocument, Warned,
 };
 
 use crate::configuration::Layered;
@@ -165,6 +165,22 @@ pub(crate) fn opened_bytes(
         Some(fonts) => Document::open(bytes, fonts, &options).map(|laid| laid.map(Opened::laid)),
         None => UnlaidDocument::open(bytes, &options).map(|unlaid| unlaid.map(Opened::Unlaid)),
     }
+}
+
+/// The fonts that the layout of the DOCX file `bytes` looks for, in any markup mode, and that
+/// `fonts` lacks, each once: first those that its text asks for, then, when `fonts` has a face
+/// of each, those that its layout with `fonts` looks for. The configuration `layered` and the
+/// host of `context` give the options of the engine.
+///
+/// # Errors
+///
+/// When the document does not open.
+pub(crate) fn fonts_lacking(
+    bytes: &[u8],
+    fonts: &FontDatabase,
+    host: (&Layered, &Context),
+) -> Result<Vec<FontNeed>, f_office::Error> {
+    Document::fonts_lacking(bytes, fonts, &options(host, MarkupMode::NoMarkup))
 }
 
 /// The options of the engine for the configuration `layered` under `markup_mode`, with the

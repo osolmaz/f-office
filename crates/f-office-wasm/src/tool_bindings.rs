@@ -14,7 +14,7 @@ use f_office_cli::{
 use js_sys::Array;
 use wasm_bindgen::prelude::*;
 
-use crate::bindings::JsRenderer;
+use crate::bindings::{JsFontNeed, JsRenderer};
 
 /// The files that a host gives a call: those that it reads, and the other paths in the folders
 /// that it writes into, as `toolNeeds` names them.
@@ -106,6 +106,16 @@ impl JsToolNeeds {
     #[must_use]
     pub fn folders(&self) -> Vec<String> {
         self.0.folders.clone()
+    }
+
+    /// The fonts that the layout of the call looks for and that the renderer lacks, each once:
+    /// none from `toolNeeds`, which has no fonts, none while a file of `reads` is missing, and
+    /// none when the call lays out no pages. The host adds a face of each that it can get and
+    /// asks `Renderer.toolNeeds` again, until the answer names no family that it has not tried.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn fonts(&self) -> Vec<JsFontNeed> {
+        self.0.fonts.iter().cloned().map(JsFontNeed).collect()
     }
 }
 
@@ -343,14 +353,15 @@ impl JsToolCall {
     }
 }
 
-/// What a call of the tool `name` with `arguments`, a JSON object, needs of its host.
+/// What a call of the tool `name` with `arguments`, a JSON object, needs of a host without
+/// fonts: its fonts are none, and `Renderer.toolNeeds` gives them.
 ///
 /// # Errors
 ///
 /// Throws when no tool is named `name`, or `arguments` are not its arguments.
 #[wasm_bindgen(js_name = toolNeeds)]
 pub fn tool_needs(name: &str, arguments: &str) -> Result<JsToolNeeds, JsError> {
-    f_office_cli::tool_needs(name, arguments)
+    f_office_cli::tool_needs(name, arguments, &ToolFiles::default(), None)
         .map(JsToolNeeds)
         .map_err(JsError::from)
 }
@@ -388,6 +399,33 @@ pub fn call_tool(
 
 #[wasm_bindgen(js_class = Renderer)]
 impl JsRenderer {
+    /// What a call of the tool `name` with `arguments`, a JSON object, on `files` needs of the
+    /// host, with the fonts that its layout looks for and that the renderer lacks. The host adds
+    /// the files of `reads` and a face of each font that it can get, and asks again, until
+    /// nothing that it can get is missing; then `callTool` reads every file and draws with every
+    /// font that the call needs, also for an edit that adds text in another font, such as an
+    /// equation.
+    ///
+    /// # Errors
+    ///
+    /// Throws when the renderer adds a font, no tool is named `name`, `arguments` are not its
+    /// arguments, or a file, a folder or a taken path has no path of the store.
+    #[wasm_bindgen(js_name = toolNeeds)]
+    pub fn tool_needs(
+        &self,
+        name: &str,
+        arguments: &str,
+        files: &JsToolFiles,
+    ) -> Result<JsToolNeeds, JsError> {
+        let layout = self
+            .0
+            .tool_layout()
+            .map_err(|error| JsError::new(&f_office::error_chain(&error)))?;
+        f_office_cli::tool_needs(name, arguments, &files.0, Some(&layout))
+            .map(JsToolNeeds)
+            .map_err(JsError::from)
+    }
+
     /// Starts a call of the tool `name` with `arguments`, a JSON object, on `files`, laid out
     /// with the renderer's fonts and hyphenation patterns, at the time `now_ms`, in milliseconds
     /// after 1970, which `edit` writes as the date of the comments and the tracked changes that

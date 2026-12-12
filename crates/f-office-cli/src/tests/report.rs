@@ -113,7 +113,7 @@ fn assert_report_reply(reply: &serde_json::Value, endpoint: &str) {
             Some("16.0.20625.20174"),
         ),
     );
-    assert!((reply["ink_similarity"].as_f64().unwrap() - 0.9925).abs() < 1e-6);
+    assert!((reply["mean_page_similarity"].as_f64().unwrap() - 0.9925).abs() < 1e-6);
 }
 
 fn assert_report_requests(reqs: &[RecordedRequest]) {
@@ -145,7 +145,7 @@ fn report_uploads_multipart_form_with_agent_user_agent_and_polls_when_wait_is_se
     .to_string();
     let polled = serde_json::json!({
         "reference": { "status": "ready", "word_producer": "16.0.20625.20174" },
-        "runs": [{ "status": "ready", "overall_ink_similarity": 0.9925 }]
+        "runs": [{ "status": "ready", "mean_page_similarity_ratio": 0.9925 }]
     })
     .to_string();
 

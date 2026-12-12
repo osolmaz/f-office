@@ -350,6 +350,14 @@ export interface ToolNeeds {
   folderExtensions: string[];
   /** The folders that the call may write files into; the root is the empty path. */
   folders: string[];
+  /**
+   * The fonts that the layout of the call looks for and that the renderer lacks, each once, with
+   * the families that the target tries for each: those of the Word files that the call reads and
+   * of the file that it makes, such as the file of `edit`, also in a dry run. None from
+   * `toolNeeds()`, which has no fonts, none while a file of `reads` is missing, and none when the
+   * call lays out no pages. `loadFontsForCall()` fetches them.
+   */
+  fonts: FontNeed[];
 }
 
 /**

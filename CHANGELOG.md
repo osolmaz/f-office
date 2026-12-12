@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-12
+
+### Added
+
+- **The fonts that a call needs (`f-office-cli`, `f-office-wasm`, `@f-office/core`)**: A host without a file system asks what a call needs before it runs it. `Renderer#toolNeeds(name, args, files)` of `@f-office/core` and of the WebAssembly renderer answers with `fonts` beside the other needs: the fonts that the call's layout looks for and that the renderer lacks, found in each Word file of the call and in the file that `edit` or `redline` makes, also in a dry run. `loadFontsForCall(renderer, name, args, files, fetchFont)` asks, fetches and asks again until nothing that the host can get is missing. Before, a host laid out a call with the fonts that it had before the call, so an edit that adds an equation drew it in the text font instead of the math font. `ToolNeeds` has the field `fonts`, which the standalone `toolNeeds(name, args)` leaves empty. In Rust, `FontNeed`, `font_needs` and `Document::fonts_lacking` (`f-office`) name the fonts that a file's text asks for, without a layout.
+
+### Changed
+
+- **`PreparedDocument::font_needs` (`f-office`)**: It returns `FontNeed` values in place of pairs of a family and the families that the target tries. To migrate, read `need.family` and `need.tried` where you read `need.0` and `need.1`. `FontNeed` moves from `f-office-wasm` to `f-office`, which `f-office-wasm` re-exports.
+- **The arguments of `tool_needs` (`f-office-cli`)**: `tool_needs(name, arguments, files, layout)` takes the host's files and, when it has them, its fonts and hyphenation patterns.
+- **The page similarity in `report` (`f-office-cli`)**: The reply of `foffice report` and of the MCP tool `report` gives `mean_page_similarity`, the mean similarity in color of the pages against Word's, in place of `ink_similarity`, a measure in gray that it no longer gives. Read the new field where you read the old one.
+- **The gray images (`f-office-raster`, `f-office-wasm`)**: `GrayPixmap` and `Pixmap::to_gray` of `f-office-raster` and the `gray` getter of the WebAssembly `PageImage` are removed. Take the gray of a pixel from the color pixels with `luma(r, g, b)` of `f-office-raster`.
+
+### Fixed
+
+- **The files of an edit list in `tool_needs` (`f-office-cli`)**: The `reads` of an `edit` call named only its Word file. They now also name the files that its edit list names: the `file` of an entry that adds a part and the `file` of an `inline` picture. A host without a file system did not give them, so an edit that adds a picture failed there.
+- **The size of a display's integral (`f-office-fonts`, `f-office-docx`)**: In a display equation, an n-ary operator takes the first size variant whose height in the math font's variant table is at least the font's `DelimitedSubFormulaMinHeight`, as Word for Windows does. F-Office had compared that height with `DisplayOperatorMinHeight`, so in Cambria Math it drew an integral one size smaller, about 0.6 times Word's height, and every line below it stood higher on the page. No other operator of Cambria Math changes.
+- **Warnings of underline kinds and double strikes (`f-office-docx`)**: A run's underline kind warns that it is drawn in another form, and a double strike that it is drawn as a single line, only where the target does so. On Word for Windows a double underline and a double strike are drawn as such and warn no more; a wave underline still warns, since it is drawn as a single underline.
+- **Frames placed down the page on Word for Windows (`f-office-docx`)**: A frame placed from the page or the top margin now lies one twip above its offset, as Word for Windows places it. The last line of a frame of an exact or at-least height moves down by the room below it only when a whole dot of room lies below it, and the lines of a frame count their rest of a twip from the frame's top.
+- **The style name of a paragraph in `read` (`f-office-cli`)**: A paragraph whose `w:pStyle` names a character or table style takes, on Word for Windows, the formatting of the default paragraph style, and `read` now gives that style's name, the name of the style whose formatting it shows. It gave the name of the character or table style.
+
 ## [0.7.1] - 2026-12-12
 
 ### Added
@@ -287,7 +308,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - CLI commands `foffice convert` (PDF and PNG), `foffice read` (paragraph/table addresses and page spans), `foffice edit` (atomic JSON edit lists), and `foffice diff` (cropped changed regions), bundling metric-compatible open fonts from Compatifont (`OFL-1.1`).
 - Prebuilt binaries for macOS (`aarch64`, `x86_64`), Linux (`x86_64`, `aarch64`), and Windows (`x86_64`) with `SHA256SUMS.txt`.
 
-[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/osolmaz/f-office/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/osolmaz/f-office/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/osolmaz/f-office/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/osolmaz/f-office/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/osolmaz/f-office/compare/v0.5.2...v0.6.0
